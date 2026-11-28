@@ -81,9 +81,9 @@ Fan-out costs 10–30 s per worker plus integration. Do it yourself when the tas
    | Lead runs in | Run | Read |
    | --- | --- | --- |
    | herdr (`HERDR_ENV=1`) | `herdr pane split <your pane> --direction down --no-focus` once, then `herdr pane run <pane> "npm test"` | `herdr pane wait-output <pane> --regex "passed\|failed" --timeout 600000`, then `herdr pane read <pane> --source recent-unwrapped --lines 120` |
-   | herdr-core (`HC_TERMINAL_ID`) | `hc run --name omh-test --cwd <root> -- npm test` (waits like a shell and returns its exit code); for a server, `hc run --bg --no-notify --name omh-dev -- npm run dev` | `hc wait <t>`, then `hc read <t>`; `hc kill <t>` when done |
+   | herdr-core (`HC_TERMINAL_ID`) | `hc run --name omh-test --cwd <root> -- npm test` (waits like a shell and returns its exit code); for a server, `hc run --bg --no-notify --name omh-dev -- npm run dev` | `hc wait <t>`, then `hc read <t>` |
 
-   Keep one terminal for checks and reuse it. A one-second check (`git diff --stat`, a single grep) stays in your shell tool.
+   Keep one terminal for checks and reuse it while you verify. **Close it once you have read what you need**, before you dispatch the next wave or end your turn: `herdr pane close <pane>`, or `hc kill <t>; hc rm <t>`. A server you started stays up only while you still use it. A one-second check (`git diff --stat`, a single grep) stays in your shell tool.
 8. **Gate.** When every task of the wave is verified or abandoned, run the gate's check (typically a `reviewer` task in the next wave, plus the test suite) and `omh_status` with `action: "gate"`. The next wave can't be dispatched until then.
 9. **Finish.** All gates passed → final acceptance check, tell the user what changed, the evidence it works, and what's still open. Then `omh_teardown` unless they want the workers kept. Then call `omh_status` with `action: "finish"`; it refuses open gates and only records state. The user closes the run with `/omh close [run] [force]`: workers torn down and the session unbound. omh never touches git or worktrees: commit, merge or remove them yourself if asked.
 

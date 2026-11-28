@@ -166,7 +166,7 @@ export function scoutsText(rows: readonly ScoutRow[]): string {
     ...rows.map(r => `| ${r.id} | ${r.worker} | ${r.state} | ${r.detail.replace(/\|/g, '/').slice(0, 120)} |`),
     '',
     'Next:',
-    ...(reported.length > 0 ? [`- \`omh_collect\` each one (${reported.join(', ')}); collecting closes the scout and frees its worker. Spot-check the file:line evidence before you rely on it.`] : []),
+    ...(reported.length > 0 ? [`- \`omh_collect\` each one (${reported.join(', ')}); collecting closes the scout and its worker's pane. Spot-check the file:line evidence before you rely on it.`] : []),
     ...(other.length > 0 ? [`- Without a report: ${other.join(', ')}. Dispatch it again, or \`omh_status\` action \`abandon\` with a one-line quality note.`] : []),
     '- Then keep planning: send more scouts if something is still unclear, or draft the plan (`omh_status` action `draft`, with a `name` for the work) and end your turn for the user\'s approval.',
   ].join('\n')
@@ -200,7 +200,7 @@ export function ulwPrompt(goal: string, subagents: string[] | null = null, host:
     '3. Draft the plan in prose with `omh_status` action `draft` and a short `name` for this work, which starts its run in .omh/runs/<date>-<name>/ (goal, findings with file:line, approach, tasks with acceptance checks, risks, open questions). Summarise it for me and END YOUR TURN: I read it and approve it with /omh approve, or ask for changes (draft again without `name`).',
     '4. Once approved, derive the waves from the run\'s plan.md with `omh_status` action `plan`: waves of tasks, each task with the files it owns and a category from the config (not the intent); a gate per wave.',
     '5. Dispatch the current wave with `omh_dispatch` (intent, category, a one-line rationale, the brief). Do not wait or poll: you will be woken when the wave settles or a worker needs you.',
-    `6. When woken: \`omh_collect\`, verify each result yourself, mark it \`verified\` or \`abandon\` with a one-line quality note, run the gate, mark it, then dispatch the next wave. Run test suites, builds and servers in a herdr pane (\`herdr pane run\`) or an hc terminal (\`hc run\`) rather than inside your ${h.shell} call, so I can watch them; then read the result.`,
+    `6. When woken: \`omh_collect\`, verify each result yourself, mark it \`verified\` or \`abandon\` with a one-line quality note, run the gate, mark it, then dispatch the next wave. Run test suites, builds and servers in a herdr pane (\`herdr pane run\`) or an hc terminal (\`hc run\`) rather than inside your ${h.shell} call, so I can watch them; then read the result and close that pane or terminal (\`herdr pane close\`, \`hc kill\` + \`hc rm\`) once you are done with it.`,
     '7. Finish with the full acceptance check, a short report, and `omh_teardown`.',
   ].join('\n')
 }

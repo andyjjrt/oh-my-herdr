@@ -115,7 +115,7 @@ Shape:
 }
 ```
 - `opencode` is a pane worker profile, not a category member by default: add `"opencode"` to a category only when the user wants opencode workers. `oc-subagent` is the opt-in child-session profile, also not routed by default.
-- Pane workers open in `omh-workers` tabs of the lead's own workspace, so a new tab lands after the lead's tabs (herdr appends; it has no call to place a tab elsewhere). A tab takes `max_panes_per_tab` panes (default 4: the root, then splits right and down in turn); the next worker opens `omh-workers-2`, and so on. A pane freed by `omh_teardown` is used again. Subagent workers take no pane.
+- Pane workers open in `omh-workers` tabs of the lead's own workspace, so a new tab lands after the lead's tabs (herdr appends; it has no call to place a tab elsewhere). A tab takes `max_panes_per_tab` panes (default 4, laid out as an even grid: 2x2); the next worker opens `omh-workers-2`, and so on. A pane closed by `omh_teardown` is opened again in its place. Subagent workers take no pane.
 - `agent`: a launch definition name. Built in (`assets/agents.json`): `claude`, `senpi`, `opencode`, `subagent` (Claude Code subagent) and `oc-subagent` (opencode child session).
 - `model`, `subagent_type` (subagent profiles only): the model alias or id (left out: the agent's own, else the lead's) and the agent type (`general-purpose` by default; `Explore` and `Plan` are read-only, which is fine: a subagent's final reply is saved as its result.md).
 - `args`: passed unchanged to that agent's CLI — model, reasoning level, approval flags.

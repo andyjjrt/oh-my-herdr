@@ -76,7 +76,7 @@ const TOOLS = [
   },
   {
     name: 'omh_collect',
-    description: 'Read a task\'s result.md. It is the worker\'s claim: verify it yourself before marking the task verified. For a scout (`scout-*`), collecting also closes it and frees its worker.',
+    description: 'Read a task\'s result.md. It is the worker\'s claim: verify it yourself before marking the task verified. For a scout (`scout-*`), collecting also closes it and its worker\'s pane.',
     inputSchema: { type: 'object', properties: { task: { type: 'string' } }, required: ['task'] },
   },
   {

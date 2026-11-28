@@ -156,9 +156,10 @@ With hc:
 ## Worker tabs
 
 Pane workers open in `omh-workers` tabs in the lead's own workspace; herdr adds a new tab after the
-workspace's other tabs. A tab takes `max_panes_per_tab` panes (default 4): its first pane, then
-splits of the last pane, right and down in turn. The next worker opens `omh-workers-2`, and so on.
-A pane freed by `/omh teardown` is used again. (With hc, see
+workspace's other tabs. A tab takes `max_panes_per_tab` panes (default 4) laid out as an even
+grid (4: 2x2; 6: 3x2; 9: 3x3): its first pane, then splits right for the columns, then splits down
+for the rows. The next worker opens `omh-workers-2`, and so on. A pane closed by `/omh teardown`
+is opened again in its place. (With hc, see
 [Where workers run](#where-workers-run-herdr-or-herdr-core).)
 
 ## Worktrees

@@ -34,6 +34,7 @@ States: `working`, `blocked` (approval/question UI on screen), `idle`, `done` (i
 herdr pane run <pane> "npm test"
 herdr pane wait-output <pane> --regex "passed|failed" --timeout 120000
 herdr pane read <pane> --source recent-unwrapped --lines 80
+herdr pane close <pane>                                 # once you have read it
 ```
 
 With herdr-core (the lead in an hc terminal), the same with `hc`:
@@ -42,7 +43,7 @@ hc run --name omh-test --cwd /repo -- npm test          # waits like a shell; ex
 hc run --bg --no-notify --name omh-dev -- npm run dev   # a server: comes back at once
 hc wait <t>                                             # until it stops working
 hc read <t>                                             # its screen and history
-hc kill <t>
+hc kill <t>; hc rm <t>                                  # once you have read it
 ```
 
 ## Errors you will see

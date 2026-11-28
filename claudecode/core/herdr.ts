@@ -72,8 +72,10 @@ export async function readScreen($: Engine, pane: string, lines = 80): Promise<s
   return res.exitCode === 0 ? res.stdout : ''
 }
 
-export async function splitPane($: Engine, anchor: string, direction: 'right' | 'down', cwd: string): Promise<string> {
-  const r = await herdr($, ['pane', 'split', anchor, '--direction', direction, '--cwd', cwd, '--env', 'OMH_ROLE=worker', '--no-focus'])
+/** Split `anchor`; it keeps `ratio` of its space (herdr's `--ratio`), the new pane takes the rest. */
+export async function splitPane($: Engine, anchor: string, direction: 'right' | 'down', cwd: string, ratio = 0.5): Promise<string> {
+  const share = String(Math.round(ratio * 10_000) / 10_000)
+  const r = await herdr($, ['pane', 'split', anchor, '--direction', direction, '--ratio', share, '--cwd', cwd, '--env', 'OMH_ROLE=worker', '--no-focus'])
   const id = rec(rec(r.result).pane).pane_id
   if (typeof id !== 'string') throw new HerdrError('pane split returned no pane id', null, JSON.stringify(r))
   return id

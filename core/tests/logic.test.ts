@@ -14,7 +14,7 @@ import { newWorker, step, type SettleFacts } from '../settle'
 import { scoutsText, statusBrief, statusText, ulwPrompt } from '../text'
 import { endStatusOf, isSubagentWorker, settleStatusOf, subagentIdOf, subagentPane, subagentScreen } from '../subagent'
 import { configProblems, isSubagentProfile } from '../config'
-import { place } from '../layout'
+import { grid, gridCell, place } from '../layout'
 import { bindRun, decodeWake, encodeWake, flushWake, host, liveWorkersAll, paths, queueWake, reconcile, refreshRun, rt, unbindRun, type WakeSpec } from '../runtime'
 import { fakeHost as makeFakeHost } from '../testing/fake-host'
 import type { OmhQuota } from '../types'
@@ -575,27 +575,52 @@ describe('markdown answers', () => {
 })
 
 describe('worker pane layout', () => {
-  const tab = (id: string, count: number | null, freeRoot: string | null = null) => ({ tab: id, freeRoot, count, lastPane: count ? `${id}:last` : null })
+  // A tab whose first n positions hold panes `<id>:0` … (null for a gone tab); `holes` marks closed ones.
+  const tab = (id: string, n: number | null, freeRoot: string | null = null, holes: number[] = []) => ({
+    tab: id,
+    freeRoot,
+    panes: n === null ? null : Array.from({ length: n }, (_, i) => (holes.includes(i) ? null : `${id}:${i}`)),
+  })
+  const split = (t: string, anchor: number, direction: 'right' | 'down', ratio: number, index: number) => ({ kind: 'split', tab: t, anchor: `${t}:${anchor}`, direction, ratio, index })
+  test('grid sizes: square, wider than tall', () => {
+    expect([1, 2, 3, 4, 5, 6, 9].map(grid)).toEqual([
+      { cols: 1, rows: 1 }, { cols: 2, rows: 1 }, { cols: 2, rows: 2 }, { cols: 2, rows: 2 },
+      { cols: 3, rows: 2 }, { cols: 3, rows: 2 }, { cols: 3, rows: 3 },
+    ])
+  })
   test('no tab yet: open omh-workers', () => {
     expect(place([], 4)).toEqual({ kind: 'new-tab', label: 'omh-workers' })
   })
   test('a fresh tab hands out its root pane first', () => {
-    expect(place([tab('t1', 1, 'w1:p9')], 4)).toEqual({ kind: 'root', tab: 't1', pane: 'w1:p9' })
+    expect(place([tab('t1', 1, 't1:0')], 4)).toEqual({ kind: 'root', tab: 't1', pane: 't1:0' })
   })
-  test('then splits the last pane, right and down in turn', () => {
-    expect(place([tab('t1', 1)], 4)).toEqual({ kind: 'split', tab: 't1', anchor: 't1:last', direction: 'right' })
-    expect(place([tab('t1', 2)], 4)).toEqual({ kind: 'split', tab: 't1', anchor: 't1:last', direction: 'down' })
-    expect(place([tab('t1', 3)], 4)).toEqual({ kind: 'split', tab: 't1', anchor: 't1:last', direction: 'right' })
+  test('4 panes make a 2x2 grid: the column, then each column halved', () => {
+    expect(place([tab('t1', 1)], 4)).toEqual(split('t1', 0, 'right', 0.5, 1))
+    expect(place([tab('t1', 2)], 4)).toEqual(split('t1', 0, 'down', 0.5, 2))
+    expect(place([tab('t1', 3)], 4)).toEqual(split('t1', 1, 'down', 0.5, 3))
+  })
+  test('9 panes make a 3x3 grid with equal shares', () => {
+    const steps = [1, 2, 3, 4, 5, 6, 7, 8].map(i => gridCell(i, 9))
+    expect(steps.map(s => [s.from, s.direction, Math.round(s.ratio * 1000) / 1000])).toEqual([
+      [0, 'right', 0.333], [1, 'right', 0.5],
+      [0, 'down', 0.333], [1, 'down', 0.333], [2, 'down', 0.333],
+      [3, 'down', 0.5], [4, 'down', 0.5], [5, 'down', 0.5],
+    ])
   })
   test('a full tab sends the next worker to the next tab with room, else a new one', () => {
-    expect(place([tab('t1', 4), tab('t2', 2)], 4)).toEqual({ kind: 'split', tab: 't2', anchor: 't2:last', direction: 'down' })
+    expect(place([tab('t1', 4), tab('t2', 2)], 4)).toEqual(split('t2', 0, 'down', 0.5, 2))
     expect(place([tab('t1', 4)], 4)).toEqual({ kind: 'new-tab', label: 'omh-workers-2' })
     expect(place([tab('t1', 4), tab('t2', 4)], 4)).toEqual({ kind: 'new-tab', label: 'omh-workers-3' })
   })
-  test('room freed by a torn-down worker is used again; a closed tab is skipped', () => {
-    expect(place([tab('t1', 3), tab('t2', 4)], 4).kind === 'split' && (place([tab('t1', 3), tab('t2', 4)], 4) as any).tab).toBe('t1')
-    expect(place([tab('t1', null), tab('t2', 1)], 4)).toEqual({ kind: 'split', tab: 't2', anchor: 't2:last', direction: 'right' })
+  test('a closed pane is opened again in its place; a closed tab is skipped', () => {
+    expect(place([tab('t1', 4, null, [3]), tab('t2', 1)], 4)).toEqual(split('t1', 1, 'down', 0.5, 3))
+    expect(place([tab('t1', 4, null, [1])], 4)).toEqual(split('t1', 0, 'right', 0.5, 1))
+    expect(place([tab('t1', null), tab('t2', 1)], 4)).toEqual(split('t2', 0, 'right', 0.5, 1))
     expect(place([tab('t1', null)], 4)).toEqual({ kind: 'new-tab', label: 'omh-workers' })
+  })
+  test('without its grid anchor, the last live pane is halved', () => {
+    // The root (position 0) closed: nothing to cut it from.
+    expect(place([tab('t1', 2, null, [0])], 4)).toEqual(split('t1', 1, 'right', 0.5, 0))
   })
   test('a cap of 1 gives every worker a tab of its own', () => {
     expect(place([tab('t1', 1)], 1)).toEqual({ kind: 'new-tab', label: 'omh-workers-2' })

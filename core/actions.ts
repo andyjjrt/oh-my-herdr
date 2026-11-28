@@ -253,7 +253,8 @@ async function startHcWorker(
   return { pane, started: { ok: false, status: ready.status, reason: ready.reason, screen: await readScreen($, pane, 40).catch(() => '') } }
 }
 
-type TabRecord = { tab: string; root_pane: string; used?: boolean }
+/** `panes`: the tab's worker panes in the order they opened (the grid's positions), null where one closed. */
+type TabRecord = { tab: string; root_pane: string; used?: boolean; panes?: (string | null)[] }
 
 /**
  * A pane for a new worker: in an omh-workers tab of the lead's workspace with room (fewer than
@@ -269,9 +270,12 @@ async function workerPane(maxPanes: number, cwd: string): Promise<string> {
   for (const r of records) {
     const panes = await tabPanes($, r.tab)
     if (panes === null) continue
+    // Keep the positions; a pane closed since leaves a hole the next worker fills.
+    r.panes = (r.panes ?? [r.root_pane]).map(id => (id !== null && panes.includes(id) ? id : null))
+    while (r.panes.length > 0 && r.panes[r.panes.length - 1] === null) r.panes.pop()
     live.push(r)
     const freeRoot = !r.used && panes.includes(r.root_pane) ? r.root_pane : null
-    slots.push({ tab: r.tab, freeRoot, count: panes.length, lastPane: panes[panes.length - 1] ?? null })
+    slots.push({ tab: r.tab, freeRoot, panes: r.panes })
   }
   const at = place(slots, maxPanes)
   let pane: string
@@ -279,11 +283,13 @@ async function workerPane(maxPanes: number, cwd: string): Promise<string> {
     pane = at.pane
     for (const r of live) if (r.tab === at.tab) r.used = true
   } else if (at.kind === 'split') {
-    pane = await splitPane($, at.anchor, at.direction, cwd)
+    pane = await splitPane($, at.anchor, at.direction, cwd, at.ratio)
+    const r = live.find(x => x.tab === at.tab)!
+    r.panes![at.index] = pane
   } else {
     const home = rt.selfPane === null ? null : await paneHome($, rt.selfPane)
     const t = await createTab($, at.label, cwd, home?.workspace ?? null)
-    live.push({ tab: t.tab, root_pane: t.pane, used: true })
+    live.push({ tab: t.tab, root_pane: t.pane, used: true, panes: [t.pane] })
     pane = t.pane
   }
   await writeJson($, p.tab, { tabs: live })
@@ -934,7 +940,7 @@ export async function status(form: 'full' | 'brief' = 'full'): Promise<Answer> {
   return ok((form === 'brief' ? statusBrief : statusText)(view, await workers()))
 }
 
-/** Close a scout: mark it collected (or abandoned, with a quality note) and free its worker. */
+/** Close a scout: mark it collected (or abandoned, with a quality note) and close its worker's pane. */
 async function closeScout(given: string, quality: string | null): Promise<Answer | null> {
   const $ = host()
   const p = paths()
@@ -947,8 +953,9 @@ async function closeScout(given: string, quality: string | null): Promise<Answer
   const closing: Closing = { at: await $.clock.now(), quality: quality ?? 'collected' }
   await writeJson($, p.collected(SCOUT_RUN, taskId), closing)
   if (quality !== null) await recordHistory(SCOUT_RUN, taskId, closing, 'abandoned')
-  if (holder) await freeWorker(holder)
-  return quality === null ? null : ok(`scout ${taskId} abandoned; its worker is free.`)
+  // A scout's worker has nothing more to do: close its pane rather than leave it idle.
+  if (holder) await teardown([holder.name])
+  return quality === null ? null : ok(`scout ${taskId} abandoned; its worker's pane is closed.`)
 }
 
 export async function collect(taskId: string): Promise<Answer> {
@@ -968,7 +975,7 @@ export async function collect(taskId: string): Promise<Answer> {
         `===== scout ${taskId} (${file}) =====`,
         text,
         '=====',
-        'Scout closed and its worker freed. Its findings are claims: spot-check the file:line evidence you build the plan on.',
+        'Scout closed and its worker\'s pane closed. Its findings are claims: spot-check the file:line evidence you build the plan on.',
       ].join('\n'),
     )
   }
