@@ -16,6 +16,7 @@ import { installCompaction, type CompactionHost } from './compaction'
 import { installContinue, type ContinueHost } from './continue'
 import { createEngine, ENV_NAMES, stateCells } from './engine'
 import { installGuards, type GuardHost } from './guards'
+import { installShells, type ShellsHost } from './shells'
 import { claimLead } from './lead'
 import { createSubagentCapability, type SubagentHost } from './subagent'
 import { installTools, type ToolHost } from './tools'
@@ -189,6 +190,7 @@ export default Plugin.define({
     console.error(`[oh-my-herdr] tools: ${registered.join(', ')}`)
     await installGuards(context as unknown as GuardHost)
     await installContinue(context as unknown as ContinueHost, engine)
+    await installShells(context as unknown as ShellsHost, engine)
     await installCompaction(context as unknown as CompactionHost, engine)
     const timers = await startTimers(context, engine)
     const cleanup = async () => {

@@ -12,6 +12,7 @@ import { agentCallRule, kindText, routedSubagents } from '../core/config'
 import { loadPlan, dropLostBinding, otherLiveLead, writeLeadFile, config, flushWake, host, onSubagentEnd, optionsOf, reconcile, refreshQuota, refreshRun, rt, workers } from '../core/runtime'
 import type { Engine, Options } from '../core/host'
 import { subagentIdOf } from '../core/subagent'
+import { backgroundIdOf, leftoverShells, leftoverText, selfMatchingPgrep, selfMatchText, ShellLedger, wrapsCommand } from '../core/shells'
 import { ACTIVE } from '../core/settle'
 import { statusText, ulwPrompt } from '../core/text'
 import { progressPanel, statusTail } from './lib/statusbar'
@@ -458,6 +459,31 @@ export const register: Register = (on, options) => {
     }
   }).catch(($, e, next) => (next.called ? next(e) : { deny: 'oh-my-herdr: the file-ownership guard failed; try again' }))
 
+  // ---------------------------------------------------------------- background shells
+  // A `pgrep -f` that finds its own zsh never ends; a subagent that reports with a command still
+  // in the background leaves it running for good. Deny the first; stop the second at the end.
+
+  on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
+    if (!live() || e.tool !== 'Bash') return next(e)
+    const shell = await shellOf($)
+    const hit = wrapsCommand(shell) ? selfMatchingPgrep(e.command) : null
+    if (hit !== null) return { deny: selfMatchText(hit, shell) }
+    const result = await next(e)
+    if (e.agentId !== undefined && 'result' in result) {
+      const id = backgroundIdOf(result.result, result.text)
+      if (id !== null) shells.add(e.agentId, id)
+    }
+    return result
+  }).catch(($, e, next) => next(e))
+
+  // Before a subagent ends: its own shells still running send it back once to stop them.
+  on('classic.SubagentStop', async ($, e, next) => {
+    const result = await next(e)
+    if (!live() || e.stop_hook_active || result.block !== undefined) return result
+    const left = leftoverShells(shells.of(e.agent_id), e.background_tasks)
+    return left.length === 0 ? result : { ...result, block: leftoverText(left, 'TaskStop') }
+  }).catch(($, e, next) => next(e))
+
   // ---------------------------------------------------------------- compaction and continuing
 
   on('session.compact', async ($, e, next) => {
@@ -498,10 +524,37 @@ export const register: Register = (on, options) => {
     const result = await next(e)
     // A worker subagent's run ended: its answer is its report.
     if (live() && e.agentId !== undefined) void onSubagentEnd(e.agentId, e.reason, e.answer).catch(() => undefined)
+    // Whatever it left in the background is stopped now: nothing else would.
+    if (live() && e.agentId !== undefined) await stopShells($, e.agentId, shells.take(e.agentId))
     if (!live() || !rt.options.autoContinue || e.agentId !== undefined || e.reason !== 'answer') return result
     void maybeContinue().catch(() => undefined)
     return result
   })
+}
+
+/** Each subagent's background shells, by agent id. A reload forgets them: the stop is best-effort. */
+const shells = new ShellLedger()
+let loginShell: string | null = null
+
+/** The shell Bash runs commands in (Claude Code's override, else the login shell), read once. */
+async function shellOf($: EngineInterface): Promise<string> {
+  loginShell ??= (await $.env.get('CLAUDE_CODE_SHELL')) || (await $.env.get('SHELL')) || ''
+  return loginShell
+}
+
+/** Stop a finished subagent's background shells; one that already ended answers an error, which is fine. */
+async function stopShells($: EngineInterface, agentId: string, ids: readonly string[]): Promise<void> {
+  if (ids.length === 0) return
+  const outcomes = await Promise.all(
+    ids.map(id =>
+      $.tool
+        .call({ tool: 'TaskStop', task_id: id })
+        .then(r => ('deny' in r && r.deny !== undefined) || ('isError' in r && r.isError === true) ? null : id)
+        .catch(() => null),
+    ),
+  )
+  const stopped = outcomes.filter((id): id is string => id !== null)
+  if (stopped.length > 0) $.ui.log(`oh-my-herdr: stopped ${stopped.length} background command${stopped.length === 1 ? '' : 's'} subagent ${agentId} left running (${stopped.join(', ')})`)
 }
 
 async function maybeContinue(): Promise<void> {

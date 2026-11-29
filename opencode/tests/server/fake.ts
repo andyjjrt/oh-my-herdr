@@ -83,6 +83,7 @@ export async function fakeContext(options: Record<string, unknown> = {}): Promis
       scan: async () => ({ entries: [] }),
     },
     permission: { hook: async () => undefined },
+    shell: { hook: async () => undefined },
     event: { subscribe: async function* () {} },
     rpc: { register: async () => undefined },
     plugin: { list: async () => [] },

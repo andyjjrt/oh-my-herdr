@@ -12,12 +12,12 @@ import type { Engine } from '../../../core/host'
 import type { ServerContext } from '../../src/server/index'
 import { setup, waitFor, type Fake } from '../server/fake'
 
-type Hooks = Record<'tool' | 'permission' | 'session', Map<string, Array<(event: any) => Promise<void>>>>
+type Hooks = Record<'tool' | 'permission' | 'session' | 'shell', Map<string, Array<(event: any) => Promise<void>>>>
 export type Captured = Hooks
 
 export function capture(ctx: ServerContext): Captured {
-  const hooks: Hooks = { tool: new Map(), permission: new Map(), session: new Map() }
-  for (const domain of ['tool', 'permission', 'session'] as const) {
+  const hooks: Hooks = { tool: new Map(), permission: new Map(), session: new Map(), shell: new Map() }
+  for (const domain of ['tool', 'permission', 'session', 'shell'] as const) {
     const target = (ctx as any)[domain]
     target.hook = async (name: string, fn: (event: any) => Promise<void>) => {
       const list = hooks[domain].get(name) ?? []
