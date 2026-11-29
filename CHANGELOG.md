@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.5.0-beta3 — 2026-11-29
+
+### Added
+
+- **Self-matching `pgrep -f` is refused.** A command runs inside a wrapper shell (`zsh -c '…'`,
+  `bash -c '…'`) whose command line holds the whole command, so `pgrep -f <pattern>` always finds
+  that shell: a wait loop on it never ends, and `pkill -f` kills the wrapper. Both hosts refuse
+  such a command before it runs (loops inside `sh -c` and `eval` included) and say how to wait
+  instead: the completion notice, a loop bounded by `timeout`, or a bracketed letter (`[p]ytest`).
+- **Shells a subagent leaves running are stopped (Claude Code).** A subagent that finishes with
+  its own background commands still running is sent back once to stop them, and whatever it
+  leaves is stopped with `TaskStop` when its run ends. In opencode, a subagent session that goes
+  idle with its own shells running is told once; the plugin API cannot stop a shell itself.
+
+### Changed
+
+- **One progress line for both hosts.** The status line, the panel and the opencode TUI footer
+  draw the same line from `core/progress.ts`: the run's name, progress, wave, active and reported
+  workers, alerts, and a quota hint when a provider is near or at its limit.
+- **Worker tabs are an even grid.** Panes fill columns first, then rows (4: 2×2, 9: 3×3), with
+  equal cells; a closed pane opens again in its place.
+- **Scout and check panes close when done.** Collecting or abandoning a scout tears its worker
+  down, and the lead is told to close the pane it ran tests and checks in once it has read the
+  result.
+
 ## 0.5.0-beta2 — 2026-11-28
 
 ### Added
