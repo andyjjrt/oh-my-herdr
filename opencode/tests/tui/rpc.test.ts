@@ -99,7 +99,7 @@ describe('TUI /omh over RPC', () => {
       expect(await runOmh(api, 'bogus', 'ses_1')).toMatchObject({ kind: 'text', ok: false, text: expect.stringContaining('usage: /omh') })
       expect(await runOmh(api, 'teardown', undefined)).toMatchObject({ ok: false, text: '/omh teardown needs an open session' })
       const teardown = await runOmh(api, 'teardown', 'ses_1')
-      expect(teardown).toMatchObject({ kind: 'text', ok: true })
+      expect(teardown).toMatchObject({ kind: 'toast', title: '/omh teardown' })
       expect(fake.synthetic).toHaveLength(1)
       expect(fake.synthetic[0].sessionID).toBe('ses_1')
     } finally {

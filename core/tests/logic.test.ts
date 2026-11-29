@@ -7,6 +7,7 @@ import { diagnose } from '../diagnose'
 import { currentRunId, openRunId, Paths, runWorkerName } from '../files'
 import { ownerOf, relativeTo } from '../guards'
 import { closestName, draftDigest, findTask, isApproved, isScout, parsePlan, planningStatusFile, planRunId, SCOUT_ID, runView, statusFile, taskStatus, unknownCategory, waveProgress, type TaskFacts } from '../plan'
+import { progressLine, quotaHint } from '../progress'
 import { evaluate, formatQuota, parseClaude, parseCommandQuota, parseOpencodeGo, probe, providerOf, providersOf, quotaAllows } from '../quota'
 import { cell, table } from '../md'
 import { isUsualPair, pickProfile } from '../route'
@@ -17,7 +18,7 @@ import { configProblems, isSubagentProfile } from '../config'
 import { grid, gridCell, place } from '../layout'
 import { bindRun, decodeWake, encodeWake, flushWake, host, liveWorkersAll, paths, queueWake, reconcile, refreshRun, rt, unbindRun, type WakeSpec } from '../runtime'
 import { fakeHost as makeFakeHost } from '../testing/fake-host'
-import type { OmhQuota } from '../types'
+import type { OmhQuota, OmhRunView } from '../types'
 import { CLAUDE_USAGE, OPENCODE_GO_USAGE } from './fixtures/quota'
 
 const AGENTS = {
@@ -284,6 +285,50 @@ describe('plan', () => {
     // Every gate passed: nothing to show, and the mod removes the file.
     const gates = new Set(view.waves.map(w => w.id))
     expect(statusFile(runView('r1', '/x', r.plan, gates, () => none), new Date())).toBe(null)
+  })
+})
+
+describe('progress line', () => {
+  const quota = (provider: string, used: number): OmhQuota => ({
+    provider,
+    checkedAt: 0,
+    windows: [{ name: '5h', usedPercent: used, resetsAt: null, scope: null }],
+    limitReached: false,
+    error: null,
+    source: null,
+  })
+  const run: OmhRunView = {
+    id: '20261127-demo',
+    dir: '/tmp/x/.omh/runs/20261127-demo',
+    goal: 'Port omh to opencode',
+    current: 1,
+    waves: [
+      {
+        id: 1,
+        gate: 'tui works',
+        gatePassed: false,
+        tasks: [
+          { id: 'T1', title: 'server', category: 'deep', status: 'working', worker: 'w1', profile: 'claude-sonnet', note: null },
+          { id: 'T2', title: 'docs', category: 'writing', status: 'reported', worker: 'w2', profile: null, note: null },
+          { id: 'T3', title: 'tui', category: 'visual', status: 'alert', worker: 'w3', profile: null, note: 'exited' },
+        ],
+      },
+      { id: 2, gate: 'review', gatePassed: false, tasks: [] },
+    ],
+  }
+
+  test('a run: bar, wave, task states and quota', () => {
+    expect(progressLine(run, { a: quota('claude', 92) })).toBe('omh demo ░░░░░░ 0/3 · W1/2 · ●1 ◆1 ⚠1 · quota claude 92%')
+  })
+
+  test('nothing to show with no run or no current wave', () => {
+    expect(progressLine(null)).toBeNull()
+    expect(progressLine({ ...run, current: null })).toBeNull()
+  })
+
+  test('a malformed quota entry is ignored', () => {
+    const malformed = (over: Record<string, unknown>) => ({ provider: 'broken', checkedAt: 0, windows: [], limitReached: false, error: null, source: null, ...over }) as unknown as OmhQuota
+    expect(quotaHint({ a: quota('claude', 92), b: null as unknown as OmhQuota, c: malformed({ error: 'boom' }), d: malformed({ windows: null }) })).toBe('quota claude 92%')
   })
 })
 

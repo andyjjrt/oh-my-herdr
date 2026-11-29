@@ -1,11 +1,11 @@
 // Where the run's progress shows, as the `display` option says:
 //
 //   statusline  added to the end of Claude Code's own hint line under the prompt, while a run is open —
-//                 ⏵⏵ auto mode on · esc to interrupt · omh ██░░░░ 2/5 ⚠1
+//                 ⏵⏵ auto mode on · esc to interrupt · omh demo ██░░░░ 2/5 · W1/2 · ●2 ◆1 ⚠1 · quota claude 92%
 //               The engine keeps drawing its line (mode pill, background tasks, …); the mod only adds
 //               its `tail`, which the terminal draws dim and cuts where the row ends.
 //   panel       one row above the prompt while a run is open —
-//                 omh ██░░░░ 2/5 · W2/3 · ⚠1
+//                 omh demo ██░░░░ 2/5 · W1/2 · ●2 ◆1 ⚠1 · quota claude 92%
 //   off         neither.
 //
 // Anything else (model, folder, branch, usage) belongs in Claude Code's own status line; the mod
@@ -14,49 +14,54 @@
 import { atom, read } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
 
-import type { OmhRunView } from '../../core/types'
-import { runProgress } from '../../core/plan'
+import { progressLine, progressSegments, type Segment, type Tone } from '../../core/progress'
+import type { OmhQuota, OmhRunView } from '../../core/types'
 
 export { displayOf } from '../../core/config'
 export type { Display } from '../../core/host'
+export { progressBar } from '../../core/progress'
 
-// The run the mod keeps (core/runtime.ts); a read must name a const of its own file, and reading
-// it while drawing redraws when the run changes.
+// The run and quota the mod keeps (core/runtime.ts); a read must name a const of its own file, and
+// reading either while drawing redraws when it changes.
 const RUN = atom({ plugin: 'oh-my-herdr', key: 'run' } as const, null, { shape: 'run-1' })
+const QUOTA = atom({ plugin: 'oh-my-herdr', key: 'quota' } as const, {}, { shape: 'quota-1' })
 
-export function progressBar(done: number, total: number, width = 6): string {
-  const filled = total > 0 ? Math.max(0, Math.min(width, Math.round((done / total) * width))) : 0
-  return '█'.repeat(filled) + '░'.repeat(width - filled)
-}
-
-/** omh ██░░░░ 2/5, then ⚠1 while a task needs you; null with no open run. */
-export function progressText(run: OmhRunView | null): string | null {
-  const prog = run ? runProgress(run) : null
-  if (!prog) return null
-  return `omh ${progressBar(prog.done, prog.total)} ${prog.done}/${prog.total}${prog.alerts > 0 ? ` ⚠${prog.alerts}` : ''}`
+/** omh <run> ██░░░░ 2/5 · W1/2 · ●2 ◆1 ⚠1 · quota claude 92%; null with no open run. */
+export function progressText(run: OmhRunView | null, quota: Record<string, OmhQuota> = {}): string | null {
+  return progressLine(run, quota)
 }
 
 /** `display: statusline`: what to add to the engine's hint line, or null to leave it as it is. */
 export async function statusTail($: EngineInterface): Promise<string | null> {
-  return progressText(await read($, RUN))
+  const run = await read($, RUN)
+  const quota = await read($, QUOTA)
+  return progressText(run, quota ?? {})
 }
+
+/** Tone → the props the engine's Text takes for it. */
+const TONE = {
+  accent: { color: 'claude' },
+  muted: { dimColor: true },
+  warning: { color: 'warning' },
+  error: { color: 'error' },
+  success: { color: 'success' },
+  info: { color: 'suggestion' },
+  base: {},
+} satisfies Record<Tone, Record<string, unknown>>
 
 /** `display: panel`: one row above the prompt while a run is open; null otherwise. */
 export async function progressPanel($: EngineInterface, el: { Box: any; Text: any }): Promise<unknown> {
   const run = await read($, RUN)
-  const prog = run ? runProgress(run) : null
-  if (run === null || prog === null) return null
+  const quota = await read($, QUOTA)
+  const segs = progressSegments(run, quota ?? {})
+  if (segs === null) return null
   const { Box, Text } = el
-  const cells = progressBar(prog.done, prog.total)
   return (
     <Box flexDirection="row" flexWrap="nowrap">
       <Text wrap="truncate-end">
-        <Text color="claude" bold>omh </Text>
-        <Text color={prog.alerts > 0 ? 'warning' : 'claude'}>{cells.replace(/░/g, '')}</Text>
-        <Text dimColor>{cells.replace(/█/g, '')}</Text>
-        <Text> {prog.done}/{prog.total}</Text>
-        <Text dimColor> · W{run.current}/{run.waves.length}</Text>
-        {prog.alerts > 0 ? <Text color="warning"> · ⚠{prog.alerts}</Text> : ''}
+        {segs.map((seg: Segment, i: number) => (
+          <Text key={i} {...TONE[seg.tone]} bold={seg.bold}>{seg.text}</Text>
+        ))}
       </Text>
     </Box>
   )

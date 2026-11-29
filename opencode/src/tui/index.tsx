@@ -203,6 +203,10 @@ export default Plugin.define({
               return
             }
             void poll()
+            if (reply.kind === 'toast') {
+              context.ui.toast.show({ title: reply.title, message: reply.text, variant: 'info' })
+              return
+            }
             if (showReply(reply.title, reply.text)) return
             await context.ui.dialog.alert({ title: reply.title, message: reply.text }).catch(() =>
               context.ui.toast.show({ title: reply.title, message: reply.text, variant: reply.ok ? 'info' : 'warning', duration: 15_000 }),
