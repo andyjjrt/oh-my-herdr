@@ -22,7 +22,7 @@ export function quotaHint(quota: Record<string, OmhQuota>, threshold = 80): stri
   const hot: string[] = []
   for (const q of Object.values(quota ?? {})) {
     if (!q || q.error || !Array.isArray(q.windows)) continue
-    const used = Math.round(Math.max(0, ...q.windows.filter(w => w.scope === null).map(w => w.usedPercent)))
+    const used = Math.round(Math.max(0, ...q.windows.map(w => w.usedPercent)))
     if (q.limitReached) hot.push(`${q.provider} limit`)
     else if (used >= threshold) hot.push(`${q.provider} ${used}%`)
   }

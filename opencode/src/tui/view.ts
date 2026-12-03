@@ -94,7 +94,7 @@ export function boardLines(snap: Snapshot | null): Line[] {
   if (qs.length > 0) {
     lines.push({ text: ' ', tone: 'base' })
     lines.push({
-      text: `quota: ${qs.map(q => (q.error ? `${q.provider} ?` : `${q.provider} ${Math.round(Math.max(0, ...q.windows.filter(w => w.scope === null).map(w => w.usedPercent)))}%`)).join(' · ')}`,
+      text: `quota: ${qs.map(q => (q.error ? `${q.provider} ?` : `${q.provider} ${Math.round(Math.max(0, ...q.windows.map(w => w.usedPercent)))}%`)).join(' · ')}`,
       tone: 'muted',
     })
   }

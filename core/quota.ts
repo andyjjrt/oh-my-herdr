@@ -127,12 +127,15 @@ export function providerOf(profile: Profile): Provider | null {
 
 export type QuotaEval = { status: 'ok' | 'exhausted' | 'unknown'; max: number | null; reason: string }
 
-/** Judge one provider's snapshot for a model (the profile's args, for per-model windows). */
-export function evaluate(q: OmhQuota | undefined, threshold: number, modelHint: string): QuotaEval {
+/**
+ * Judge one provider's snapshot for a model (the profile's args, for per-model windows), or with
+ * `null` for the whole provider: every window, scoped or not (the /omh quota table).
+ */
+export function evaluate(q: OmhQuota | undefined, threshold: number, modelHint: string | null): QuotaEval {
   if (q === undefined) return { status: 'unknown', max: null, reason: 'not checked yet' }
   if (q.error !== null) return { status: 'unknown', max: null, reason: q.error }
-  const hint = modelHint.toLowerCase()
-  const ws = q.windows.filter(w => w.scope === null || hint.includes(w.scope))
+  const hint = modelHint?.toLowerCase() ?? null
+  const ws = q.windows.filter(w => w.scope === null || hint === null || hint.includes(w.scope))
   const max = ws.length > 0 ? Math.max(...ws.map(w => w.usedPercent)) : null
   if (q.limitReached) return { status: 'exhausted', max, reason: 'provider reports limit reached' }
   const hot = ws.filter(w => w.usedPercent >= threshold)
@@ -221,6 +224,32 @@ const REQUESTS: Record<Exclude<Builtin, 'agy'>, { url: string; headers: Record<s
   },
 }
 
+/** How long a provider that answered 429 is left alone (the host's fetch gives no Retry-After). */
+export const RATE_LIMIT_BACKOFF_MS = 5 * 60_000
+
+/** A last good read older than this is not kept over a failure: it says "unknown" instead. */
+export const STALE_MAX_MS = 60 * 60_000
+
+/**
+ * A fresh read replacing a cached one. A failed read keeps the last good windows (up to an hour old),
+ * marked stale with the error, so one 429 or network blip does not turn a known 67% into "unknown".
+ */
+export function mergeProbe(prev: OmhQuota | undefined, next: OmhQuota): OmhQuota {
+  if (next.error === null) return next
+  const keep = prev !== undefined && prev.error === null && prev.windows.length > 0 && next.checkedAt - prev.checkedAt <= STALE_MAX_MS
+  return keep ? { ...prev, stale: next.error, triedAt: next.checkedAt, retryAt: next.retryAt ?? null } : next
+}
+
+/**
+ * Whether a cached read is still good enough: within the TTL of the last try (unless forced), and
+ * never before a rate limit's `retryAt`, forced or not.
+ */
+export function quotaFresh(q: OmhQuota | undefined, now: number, ttlMs: number, force: boolean): boolean {
+  if (q === undefined) return false
+  if (typeof q.retryAt === 'number' && now < q.retryAt) return true
+  return !force && now - (q.triedAt ?? q.checkedAt) < ttlMs
+}
+
 export async function probe($: Engine, provider: Provider, command?: string): Promise<OmhQuota> {
   const checkedAt = await $.clock.now()
   const base = { provider, checkedAt, windows: [], limitReached: false, source: null }
@@ -238,6 +267,7 @@ export async function probe($: Engine, provider: Provider, command?: string): Pr
   if (res.status === 401 || res.status === 403) {
     return { ...base, error: `auth rejected (HTTP ${res.status}, credentials from ${cred.source})` }
   }
+  if (res.status === 429) return { ...base, error: 'usage endpoint HTTP 429 (rate limited)', retryAt: checkedAt + RATE_LIMIT_BACKOFF_MS }
   if (!res.ok) return { ...base, error: `usage endpoint HTTP ${res.status}` }
   try {
     const parsed = req.parse(JSON.parse(res.text))
@@ -279,8 +309,10 @@ export function formatQuota(cfg: Config, quota: Record<string, OmhQuota>): strin
   const rows = providersOf(cfg).map(p => {
     if (cfg.quota.providers[p]?.enabled === false) return [p, '· disabled', '', '']
     const q = quota[p]
-    const e = evaluate(q, cfg.quota.threshold, '')
-    return [p, QUOTA_MARK[e.status] ?? e.status, e.reason, q?.source ?? '']
+    const e = evaluate(q, cfg.quota.threshold, null)
+    const stale = q?.stale ? ` · stale since ${new Date(q.checkedAt).toISOString().slice(11, 16)} UTC: ${q.stale}` : ''
+    const wait = typeof q?.retryAt === 'number' ? ` · next try ${new Date(q.retryAt).toISOString().slice(11, 16)} UTC` : ''
+    return [p, QUOTA_MARK[e.status] ?? e.status, `${e.reason}${stale}${wait}`, q?.source ?? '']
   })
   return [
     `Quota · skip a provider at ${cfg.quota.threshold}% · cached ${cfg.quota.cacheSeconds}s · unknown usage: ${cfg.quota.onUnknown}`,

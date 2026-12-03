@@ -8,7 +8,7 @@ import { currentRunId, openRunId, Paths, runWorkerName } from '../files'
 import { ownerOf, relativeTo } from '../guards'
 import { closestName, draftDigest, findTask, isApproved, isScout, parsePlan, planningStatusFile, planRunId, SCOUT_ID, runView, statusFile, taskStatus, unknownCategory, waveProgress, type TaskFacts } from '../plan'
 import { progressLine, quotaHint } from '../progress'
-import { evaluate, formatQuota, parseAgy, parseClaude, parseCommandQuota, parseOpencodeGo, probe, providerOf, providersOf, quotaAllows } from '../quota'
+import { evaluate, formatQuota, mergeProbe, parseAgy, parseClaude, parseCommandQuota, parseOpencodeGo, probe, providerOf, providersOf, quotaAllows, quotaFresh, RATE_LIMIT_BACKOFF_MS, STALE_MAX_MS } from '../quota'
 import { cell, table } from '../md'
 import { isUsualPair, pickProfile } from '../route'
 import { newWorker, step, type SettleFacts } from '../settle'
@@ -19,7 +19,7 @@ import { grid, gridCell, place } from '../layout'
 import { bindRun, decodeWake, encodeWake, flushWake, host, liveWorkersAll, paths, queueWake, reconcile, refreshRun, rt, unbindRun, type WakeSpec } from '../runtime'
 import { fakeHost as makeFakeHost } from '../testing/fake-host'
 import type { OmhQuota, OmhRunView } from '../types'
-import { AGY_USAGE, CLAUDE_USAGE, OPENCODE_GO_USAGE } from './fixtures/quota'
+import { AGY_USAGE, AGY_USAGE_TWO_GROUPS, CLAUDE_USAGE, OPENCODE_GO_USAGE } from './fixtures/quota'
 
 const AGENTS = {
   claude: { launch: 'herdr-kind', kind: 'claude', bin: 'claude' },
@@ -407,6 +407,52 @@ describe('quota', () => {
     const q = snap('claude', { windows: [...claude.windows, { name: '7d-opus', usedPercent: 99, resetsAt: null, scope: 'opus' }], limitReached: false })
     expect(evaluate(q, 95, '--model sonnet').status).toBe('ok')
     expect(evaluate(q, 95, '--model opus').status).toBe('exhausted')
+  })
+  test('agy with two model groups: per-model for dispatch, every window in the /omh table', () => {
+    const q = snap('agy', parseAgy(AGY_USAGE_TWO_GROUPS))
+    expect(q.windows.map(w => w.name)).toEqual(['gemini-weekly', 'gemini-5h', 'claude-weekly', 'claude-5h'])
+    expect(evaluate(q, 95, '--model gemini-4-neon-medium --mode auto')).toMatchObject({ status: 'ok', reason: 'gemini-weekly 2%, gemini-5h 2%' })
+    expect(evaluate(q, 95, '')).toMatchObject({ status: 'unknown' }) // a hint naming no group sees nothing
+    expect(evaluate(q, 95, null)).toMatchObject({ status: 'ok', reason: 'gemini-weekly 2%, gemini-5h 2%, claude-weekly 0%, claude-5h 0%' })
+    const cfg = { ...CFG, quota: { ...CFG.quota, providers: { ...CFG.quota.providers, agy: { enabled: true } } } }
+    expect(formatQuota(cfg, { agy: q })).toContain('| agy | ✅ ok | gemini-weekly 2%, gemini-5h 2%, claude-weekly 0%, claude-5h 0% | test |')
+    const hot = snap('agy', { windows: [...q.windows, { name: 'claude-5h', usedPercent: 99, resetsAt: null, scope: 'claude' }], limitReached: false })
+    expect(evaluate(hot, 95, null).status).toBe('exhausted')
+    expect(evaluate(hot, 95, '--model gemini-4-neon-high').status).toBe('ok')
+  })
+  test('a 429 backs off; a failed read keeps the last good windows, marked stale', async () => {
+    const engine = (status: number, text = '') =>
+      ({
+        clock: { now: async () => 1_000 },
+        env: { get: async () => '/home/u' },
+        fs: { read: async () => JSON.stringify({ claudeAiOauth: { accessToken: 't', expiresAt: 9e15 } }), exists: async () => true },
+        process: { run: async () => ({ exitCode: 1, stdout: '', stderr: '' }) },
+        http: { fetch: async () => ({ status, ok: status < 300, text }) },
+      }) as never
+    const limited = await probe(engine(429), 'claude')
+    expect(limited.error).toBe('usage endpoint HTTP 429 (rate limited)')
+    expect(limited.retryAt).toBe(1_000 + RATE_LIMIT_BACKOFF_MS)
+
+    const good: OmhQuota = { ...snap('claude', claude), checkedAt: 0 }
+    const kept = mergeProbe(good, limited)
+    expect(kept).toMatchObject({ error: null, windows: good.windows, checkedAt: 0, stale: limited.error, triedAt: 1_000, retryAt: limited.retryAt })
+    expect(evaluate(kept, 95, '--model opus').status).toBe('ok')
+    expect(formatQuota(CFG, { claude: kept })).toMatch(/\| claude \| ✅ ok \| 5h 29%.* · stale since 00:00 UTC: usage endpoint HTTP 429 \(rate limited\) · next try 00:05 UTC \|/)
+    // Without a good read to keep (none, an error, or over an hour old), the failure stands.
+    expect(mergeProbe(undefined, limited)).toBe(limited)
+    expect(mergeProbe({ ...good, checkedAt: 1_000 - STALE_MAX_MS - 1 }, limited)).toBe(limited)
+    // A good read replaces a stale one.
+    const back = { ...good, checkedAt: 2_000 }
+    expect(mergeProbe(kept, back)).toBe(back)
+
+    // Re-read: never before retryAt (even forced), otherwise after the TTL from the last try.
+    expect(quotaFresh(kept, limited.retryAt! - 1, 120_000, true)).toBe(true)
+    expect(quotaFresh(kept, limited.retryAt!, 120_000, false)).toBe(false)
+    const netFail = mergeProbe(good, { ...limited, error: 'network error', retryAt: undefined })
+    expect(quotaFresh(netFail, 1_000 + 60_000, 120_000, false)).toBe(true)
+    expect(quotaFresh(netFail, 1_000 + 60_000, 120_000, true)).toBe(false)
+    expect(quotaFresh(good, 60_000, 120_000, false)).toBe(true)
+    expect(quotaFresh(undefined, 0, 120_000, false)).toBe(false)
   })
   test('providers and permission', () => {
     expect(providerOf(CFG.profiles['go-deepseek']!)).toBe('opencode-go')

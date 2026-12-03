@@ -14,7 +14,7 @@ import { agentStatus, paneExists, readScreen, watchArgv } from './backend'
 import { isHcPane } from './hc'
 import { notify, tabPanes } from './herdr'
 import { type OmhStatusFile, type Plan, parsePlan, planningStatusFile, runView, SCOUT_RUN, statusFile, type TaskFacts } from './plan'
-import { probe, providerOf, providersOf, quotaAllows, type Provider } from './quota'
+import { mergeProbe, probe, providerOf, providersOf, quotaAllows, quotaFresh, type Provider } from './quota'
 import { ACTIVE, newWorker, type SettleEffect, type SettleEvent, step } from './settle'
 import { endStatusOf, isSubagentPane, isSubagentWorker, settleStatusOf, subagentIdOf, subagentScreen } from './subagent'
 import { alertText, type ScoutRow, scoutsText, settleText } from './text'
@@ -958,8 +958,8 @@ export async function refreshQuota(only?: readonly Provider[], force = false): P
     providers.map(async p => {
       if (cfg?.quota.providers[p]?.enabled === false) return
       const q = cached[p]
-      if (!force && q && now - q.checkedAt < ttl) return
-      fresh[p] = await probe($, p, cfg?.quota.providers[p]?.command)
+      if (quotaFresh(q, now, ttl, force)) return
+      fresh[p] = mergeProbe(q, await probe($, p, cfg?.quota.providers[p]?.command))
     }),
   )
   if (Object.keys(fresh).length === 0) return cached

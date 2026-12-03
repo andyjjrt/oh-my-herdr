@@ -84,5 +84,11 @@ export type OmhQuota = {
   limitReached: boolean
   error: string | null
   source: string | null
+  /** The last read failed (this error); windows are from the read before it, at `checkedAt`. */
+  stale?: string | null
+  /** When that failed read was made (a stale snapshot's checkedAt is its last good read). */
+  triedAt?: number | null
+  /** Do not ask the provider again before this time, even when forced (it rate-limited us). */
+  retryAt?: number | null
 }
 

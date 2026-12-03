@@ -1088,7 +1088,7 @@ export async function check(): Promise<Answer> {
     pr.subagentType !== undefined ? `${pr.subagentType} · ${pr.model ?? 'inherit'}` : pr.args.length > 0 ? code(pr.args.join(' ')) : '',
   ])
   const categories = Object.entries(cfg.categories).map(([n, c]) => [n, c.profiles.join(' → ')])
-  await refreshQuota(undefined, true)
+  await refreshQuota()
   const text = [
     `oh-my-herdr check · config ${code(cfg.file)} · ${problems.length === 0 ? 'no problems' : `${problems.length} problem${problems.length === 1 ? '' : 's'}`}`,
     '',

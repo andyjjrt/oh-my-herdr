@@ -74,7 +74,7 @@ export function boardView(el: Elements, run: OmhRunView | null, workers: Record<
       <Text dimColor>
         quota:{' '}
         {qs
-          .map(q => (q.error ? `${q.provider} ?` : `${q.provider} ${Math.round(Math.max(0, ...q.windows.filter(w => w.scope === null).map(w => w.usedPercent)))}%`))
+          .map(q => (q.error ? `${q.provider} ?` : `${q.provider} ${Math.round(Math.max(0, ...q.windows.map(w => w.usedPercent)))}%`))
           .join(' · ')}
       </Text>,
     )
