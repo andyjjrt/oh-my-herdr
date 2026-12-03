@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 245" width="900" height="245" role="img" aria-label="Dispatch pipeline: omh_dispatch passes through Intent Gate and Route, branches to Pane worker or Host subagent, and delivers brief.md">
+  <defs>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#1e293b"/>
+    </pattern>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="indigoGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#312e81"/>
+      <stop offset="100%" stop-color="#1e1b4b"/>
+    </linearGradient>
+    <linearGradient id="amberGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#451a03"/>
+      <stop offset="100%" stop-color="#291205"/>
+    </linearGradient>
+    <linearGradient id="skyGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0c4a6e"/>
+      <stop offset="100%" stop-color="#082f49"/>
+    </linearGradient>
+    <linearGradient id="purpleGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#4c1d95"/>
+      <stop offset="100%" stop-color="#2e1065"/>
+    </linearGradient>
+    <linearGradient id="emeraldGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#064e3b"/>
+      <stop offset="100%" stop-color="#022c22"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#64748b"/>
+    </marker>
+    <marker id="arrowSky" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrowPurple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#c084fc"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#34d399"/>
+    </marker>
+    <style>
+      .title { font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #f8fafc; }
+      .sub { font: 400 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #94a3b8; }
+      .mono { font: 600 12px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #e0e7ff; }
+      .badge { font: 600 10px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; letter-spacing: 0.06em; text-transform: uppercase; fill: #94a3b8; }
+      .edge { font: 500 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    </style>
+  </defs>
+
+  <rect x="1" y="1" width="898" height="243" rx="16" fill="url(#bg)" stroke="#1e293b" stroke-width="1.5"/>
+  <rect x="1" y="1" width="898" height="243" rx="16" fill="url(#grid)" opacity="0.7"/>
+
+  <text x="28" y="28" class="badge">DISPATCH PIPELINE</text>
+
+  <!-- Step 1: omh_dispatch -->
+  <rect x="24" y="95" width="114" height="54" rx="12" fill="url(#indigoGrad)" stroke="#6366f1" stroke-width="1.5"/>
+  <text x="81" y="126" text-anchor="middle" class="mono">omh_dispatch</text>
+
+  <line x1="138" y1="122" x2="164" y2="122" stroke="#64748b" stroke-width="1.75" marker-end="url(#arrow)"/>
+
+  <!-- Step 2: Intent Gate -->
+  <rect x="168" y="88" width="136" height="68" rx="12" fill="url(#amberGrad)" stroke="#f59e0b" stroke-width="1.5"/>
+  <text x="236" y="114" text-anchor="middle" class="title" style="fill:#fde68a">Intent Gate</text>
+  <text x="236" y="133" text-anchor="middle" class="sub" style="fill:#fcd34d">intent · category · why</text>
+
+  <line x1="304" y1="122" x2="330" y2="122" stroke="#64748b" stroke-width="1.75" marker-end="url(#arrow)"/>
+
+  <!-- Step 3: Route -->
+  <rect x="334" y="80" width="174" height="84" rx="12" fill="#1e293b" stroke="#818cf8" stroke-width="1.5"/>
+  <text x="421" y="103" text-anchor="middle" class="title">Route</text>
+  <text x="421" y="121" text-anchor="middle" class="sub">category profiles in order</text>
+  <text x="421" y="136" text-anchor="middle" class="sub">skip exhausted quota</text>
+  <text x="421" y="151" text-anchor="middle" class="sub">avoid reviewed family</text>
+
+  <!-- Branch top: Pane worker -->
+  <path d="M 508 106 C 534 106, 534 74, 560 74" fill="none" stroke="#38bdf8" stroke-width="1.75" marker-end="url(#arrowSky)"/>
+  <text x="534" y="64" text-anchor="middle" class="edge" fill="#7dd3fc">pane</text>
+
+  <rect x="564" y="42" width="154" height="64" rx="12" fill="url(#skyGrad)" stroke="#38bdf8" stroke-width="1.5"/>
+  <text x="641" y="67" text-anchor="middle" class="title" style="fill:#e0f2fe">Pane worker</text>
+  <text x="641" y="84" text-anchor="middle" class="sub" style="fill:#bae6fd">reuse free worker or</text>
+  <text x="641" y="97" text-anchor="middle" class="sub" style="fill:#bae6fd">open pane (layout.ts)</text>
+
+  <!-- Branch bottom: Host subagent -->
+  <path d="M 508 138 C 534 138, 534 172, 560 172" fill="none" stroke="#c084fc" stroke-width="1.75" marker-end="url(#arrowPurple)"/>
+  <text x="534" y="189" text-anchor="middle" class="edge" fill="#d8b4fe">subagent</text>
+
+  <rect x="564" y="140" width="154" height="64" rx="12" fill="url(#purpleGrad)" stroke="#a855f7" stroke-width="1.5"/>
+  <text x="641" y="167" text-anchor="middle" class="title" style="fill:#f3e8ff">Host subagent</text>
+  <text x="641" y="186" text-anchor="middle" class="sub" style="fill:#d8b4fe">spawn one per task</text>
+
+  <!-- Converge to brief.md -->
+  <path d="M 718 74 C 736 74, 736 112, 750 112" fill="none" stroke="#34d399" stroke-width="1.75" marker-end="url(#arrowGreen)"/>
+  <path d="M 718 172 C 736 172, 736 132, 750 132" fill="none" stroke="#34d399" stroke-width="1.75" marker-end="url(#arrowGreen)"/>
+
+  <rect x="754" y="80" width="126" height="84" rx="12" fill="url(#emeraldGrad)" stroke="#10b981" stroke-width="1.5"/>
+  <text x="817" y="103" text-anchor="middle" class="mono" style="fill:#a7f3d0">brief.md</text>
+  <text x="817" y="121" text-anchor="middle" class="sub" style="fill:#6ee7b7">preamble + brief</text>
+  <text x="817" y="136" text-anchor="middle" class="sub" style="fill:#6ee7b7">owned files</text>
+  <text x="817" y="151" text-anchor="middle" class="sub" style="fill:#6ee7b7">report contract</text>
+</svg>

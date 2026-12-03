@@ -1,62 +1,71 @@
 # Quota
 
-Before every dispatch, oh-my-herdr checks how much of each subscription is used and routes around
-a provider that is nearly out. A category lists profiles in order; the first one whose provider
-still has quota gets the task.
+Nobody likes watching a wave stall halfway through because a subscription hit its rate limit. Before dispatching any task, `oh-my-herdr` checks how much quota each provider has used and automatically routes around any provider that's nearly full — picking the first profile in the category's list that still has room.
 
-```mermaid
-flowchart LR
-  P[provider] --> R[read usage] --> W["windows<br/>name · used %"]
-  W --> E{"any window<br/>≥ threshold?"}
-  E -->|yes| X[exhausted: routing skips it]
-  E -->|no| OK[ok: may take work]
-  R -->|failed| U[unknown: on_unknown decides]
-```
+![Quota check flow before dispatch](../assets/diagrams/quota-flow.svg)
+
+---
 
 ## Settings
+
+Configure quota behavior under `"quota"` in your `config.json`:
 
 ```jsonc
 "quota": {
   "enabled": true,
-  "threshold": 95,          // a usage window at or above this % counts as exhausted
-  "cache_seconds": 120,     // how long a reading is reused
-  "on_unknown": "allow",    // or "block": a failed reading counts as exhausted
+  "threshold": 95,          // treat a provider as exhausted once any window reaches this %
+  "cache_seconds": 120,     // reuse readings for this many seconds
+  "on_unknown": "allow",    // "allow" or "block" if a usage check fails
   "providers": {
-    "opencode-go": { "enabled": false },                       // turn one provider's check off
-    "openrouter": "~/.config/oh-my-herdr/quota/openrouter.sh"  // a provider of your own (below)
+    "opencode-go": { "enabled": false },                       // disable checks for one provider
+    "openrouter": "~/.config/oh-my-herdr/quota/openrouter.sh"  // custom provider script (see below)
   }
 }
 ```
 
-`/omh quota` shows the current reading of every provider; `/omh check` shows which provider each
-profile bills. Both read afresh, skipping the cache.
+- Run `/omh quota` anytime to see live usage across every provider.
+- Run `/omh check` to see which provider each profile bills.
+- Both commands always fetch fresh readings, bypassing `cache_seconds`.
+
+---
 
 ## Built-in providers
 
-| Provider | Usage from | Credentials | Billed by |
+`oh-my-herdr` knows how to read usage from three providers out of the box:
+
+| Provider | What it reads | Where credentials come from | Auto-matched profiles |
 | --- | --- | --- | --- |
-| `claude` | Anthropic's usage endpoint: 5-hour, 7-day and per-model windows | the Claude Code login (`~/.claude/.credentials.json`), or `CLAUDE_CODE_OAUTH_TOKEN` | agent `claude`, every subagent profile, `--provider anthropic` |
-| `opencode-go` | OpenCode Go's usage endpoint: rolling, weekly, monthly | `OPENCODE_GO_API_KEY` / `OPENCODE_API_KEY`, or senpi's / pi's / OpenCode's `auth.json` | `--provider opencode-go` in a profile's args |
-| `agy` | `agy usage --json`: each model group's weekly and 5-hour buckets (percent used = 1 − remaining fraction) | the `agy` login; the CLI reads it itself | agent `agy` |
+| `claude` | Anthropic's usage endpoint (5-hour, 7-day, and per-model windows) | Claude Code login (`~/.claude/.credentials.json`) or `CLAUDE_CODE_OAUTH_TOKEN` | `agent: "claude"`, all Claude subagent profiles, or `--provider anthropic` |
+| `opencode-go` | OpenCode Go's usage endpoint (rolling, weekly, monthly) | `OPENCODE_GO_API_KEY` / `OPENCODE_API_KEY`, or `auth.json` from `senpi`, `pi`, or OpenCode | `--provider opencode-go` in profile `args` |
+| `agy` | `agy usage --json` (weekly and 5-hour buckets per model group; `used % = 1 − remaining`) | Your `agy` login (handled by the CLI itself) | `agent: "agy"` |
 
-Per-model windows (Claude's `7d-opus`, say) only count against profiles that run that model. When
-`agy usage` lists several model groups, each group's buckets count only for models whose name
-starts with the group's first word (`Gemini Models` → `gemini-…`).
+**Per-model windows:** Model-specific windows only affect matching profiles — for example, Claude's `7d-opus` window only counts against Opus profiles. Similarly, when `agy usage` returns multiple model groups, each group's buckets only apply to models whose name starts with that group's first word (e.g. `Gemini Models` → `gemini-…`).
 
-## A provider of your own
+---
 
-Any other provider is a **shell command** that prints the percent used. Give it a name under
-`quota.providers`, and name that provider on the profiles it bills:
+## Adding your own provider
+
+You can track quota for any other provider with a small **shell command** that prints the percentage used. Register it under `quota.providers`, then point your profile's `"quota"` field to that name:
 
 ```jsonc
-"quota": { "providers": { "openrouter": "~/.config/oh-my-herdr/quota/openrouter.sh" } },
+"quota": {
+  "providers": {
+    "openrouter": "~/.config/oh-my-herdr/quota/openrouter.sh"
+  }
+},
 "profiles": {
-  "or-qwen": { "agent": "senpi", "family": "qwen", "quota": "openrouter",
-               "args": ["--provider", "openrouter", "--model", "qwen3-coder"] }
+  "or-qwen": {
+    "agent": "senpi",
+    "family": "qwen",
+    "quota": "openrouter",
+    "args": ["--provider", "openrouter", "--model", "qwen3-coder"]
+  }
 }
 ```
 
-The command prints either one number, or one number per window:
+### Expected output format
+
+Your command can print either a single percentage number, or a JSON object with one percentage per window:
 
 ```text
 42
@@ -66,8 +75,9 @@ The command prints either one number, or one number per window:
 { "daily": 42, "weekly": 9 }
 ```
 
-An example: credits used on OpenRouter. Check the endpoint's fields against the provider's docs;
-the script, not the config, holds the key.
+### Example: OpenRouter credits
+
+Keep your API keys in your shell environment or script — never in `config.json`. (Double-check the exact response fields against your provider's API docs.)
 
 ```sh
 #!/bin/sh
@@ -76,20 +86,19 @@ curl -fsS -H "Authorization: Bearer $OPENROUTER_API_KEY" https://openrouter.ai/a
   jq '.data | {credits: (100 * .total_usage / .total_credits)}'
 ```
 
-### Rules
+### How custom commands are handled
 
-| When | Then |
+| Situation | Result |
 | --- | --- |
-| a window is at `threshold` or above (100 = all used) | exhausted: routing skips the provider's profiles |
-| the command exits non-zero, takes over 15 s, or prints something that is not usage | unknown, with the first stderr line as the reason; `on_unknown` decides |
-| a profile's `quota` names a provider with no command | `/omh check` lists it as a problem |
-| `"quota": null` on a profile | that profile is never checked |
+| Any window is `>= threshold` (`100` = fully used) | Marked **exhausted** — routing skips this provider's profiles. |
+| Command exits non-zero, times out (> 15 s), or prints invalid output | Marked **unknown** (first line of stderr is shown as the reason); `on_unknown` decides whether to allow or block. |
+| Profile's `quota` names a provider with no command | Flagged as an issue by `/omh check`. |
+| Profile sets `"quota": null` | Quota checks are skipped for that profile. |
 
-The command runs with `sh -c`, so `~` and environment variables work. It is cached like the
-built-in providers (`cache_seconds`) and runs again on `/omh quota` and `/omh check`.
+Commands run through `sh -c`, so `~` and environment variables work as expected. Results are cached using `cache_seconds` just like built-in providers, and refreshed live on `/omh quota` and `/omh check`.
 
-## Without a usage reading
+---
 
-A provider nobody reads (no command, or `"quota": null`) is still guarded after the fact: when a
-worker's screen shows a rate limit (`usage limit`, `429`, …), its diagnosis is `quota-exhausted`
-and the lead re-dispatches the task without naming a worker, so routing picks another profile.
+## Fallback without a usage check
+
+Even if a provider has no quota script (or has `"quota": null`), you're still covered after the fact: if a worker hits a rate limit on screen (`usage limit`, `429`, etc.), `oh-my-herdr` diagnoses it as `quota-exhausted` and wakes the lead to re-dispatch the task to a different profile.

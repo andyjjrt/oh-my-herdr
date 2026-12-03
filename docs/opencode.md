@@ -1,134 +1,92 @@
-# opencode
+# Using oh-my-herdr with opencode
 
-oh-my-herdr runs as an [opencode](https://opencode.ai) V2 plugin. The lead is an opencode session;
-the workers are the same herdr panes as in Claude Code, plus opt-in opencode child sessions. Both
-hosts share `core/`, the `skills/oh-my-herdr/` skill, the `.omh/` files and the `omh_*` tools.
+`oh-my-herdr` also runs as an [opencode](https://opencode.ai) V2 plugin. Your opencode session acts as the lead, while workers run in the same `herdr` panes as Claude Code — plus optional opencode child sessions if you turn them on.
+
+Both hosts share the exact same `core/` engine, `skills/oh-my-herdr/` workflow, `.omh/` files, and `omh_*` tools. You can even switch between Claude Code and opencode mid-run.
+
+---
 
 ## Setup
 
-Requirements:
+**Requirements:**
+- **opencode 2.4.2 or newer** (built against `@opencode/plugin` 2.4.2; auto-continue uses the `experimental.idle` hook added in 2.4).
+- **[herdr](https://herdr.dev)** with your worker agents installed and integrated (e.g. `herdr integration install claude`).
 
-- **opencode 2.4.2 or newer.** The plugin is built against `@opencode/plugin` 2.4.2, and
-  auto-continue uses the `experimental.idle` hook added in 2.4.
-- **[herdr](https://herdr.dev)**, with the worker agents you route to installed and integrated
-  (`herdr integration install claude`, for example). Workers start as herdr panes.
-- The plugin's dependencies: run `bun install` once in the repository's `opencode/` directory.
+**Steps:**
 
-Add the plugin to the project's `opencode.json`:
+1. Install the plugin's dependencies once from your local checkout:
+   ```sh
+   cd /path/to/oh-my-herdr/opencode && bun install
+   ```
+2. Register the plugin in your project's `opencode.json` (the package `oh-my-herdr-opencode` isn't on npm yet, so point `package` to your local checkout):
+   ```json
+   {
+     "plugins": [
+       {
+         "package": "/path/to/oh-my-herdr/opencode",
+         "options": { "display": "statusline" }
+       }
+     ]
+   }
+   ```
+3. Start `opencode` inside a `herdr` pane in your project directory.
+4. Run `/omh check` to verify your setup and quotas, then start a run:
+   ```text
+   /ulw paginate the orders API and add tests
+   ```
 
-```json
-{
-  "plugins": [
-    {
-      "package": "/path/to/oh-my-herdr/opencode",
-      "options": { "display": "statusline" }
-    }
-  ]
-}
-```
+**Good to know:**
+- Any opencode pane started as a worker (`OMH_ROLE=worker`) stays dormant and loads no `oh-my-herdr` tools.
+- The built-in config includes an `opencode` pane worker profile, though no category uses it by default — add `"opencode"` to a category if you want opencode pane workers. (It reports status on `herdr` only, so it's skipped on the `hc` backend.)
+- Unlike Claude Code, opencode doesn't require `herdr` just to boot — you can draft and approve a run headlessly, though dispatching pane workers still requires a pane backend.
 
-`package` is the path to the checkout's `opencode/` directory for now. The package is named
-`oh-my-herdr-opencode`; it is not on npm yet.
-
-Start `opencode` in a herdr pane in the project, then:
-
-```text
-/ulw paginate the orders API and add tests
-```
-
-`/omh check` shows the config in effect, the agents it needs and quota per profile. A pane started
-as an opencode worker (`OMH_ROLE=worker`) loads no tools and stays dormant.
-
-Workers are the same pane profiles as in Claude Code. The default config also defines an `opencode`
-pane profile (opencode as a worker, `OMH_ROLE=worker`) but routes no category to it; add
-`"opencode"` to a category when you want opencode workers. It reports status on herdr only, so it
-is not used on the hc backend. To run a task in an opencode child session instead, see
-[opt-in opencode child sessions](#opt-in-opencode-child-sessions).
-
-Booting does not require herdr (unlike the Claude Code mod): a headless `opencode` can draft and
-approve a run. Dispatching workers still needs a pane backend; without one, dispatch reports the
-backend error.
+---
 
 ## Options
 
-The options are the Claude Code plugin's options, read from `ctx.options`: the `options` object on
-the plugin entry in `opencode.json`, normalized by `optionsOf` in `core/runtime.ts`.
+Configure plugin options in the `options` object of your `opencode.json` plugin entry (normalized by `optionsOf` in `core/runtime.ts`):
 
-| Option | Default | Description |
+| Option | Default | What it does |
 | --- | --- | --- |
-| `display` | `statusline` | Where the TUI draws the run's progress: `statusline` (its status line), `panel` (a row above the composer), or `off` |
-| `backend` | `auto` | Where new pane workers start: `auto` (herdr when the lead runs in herdr, else hc terminals), `herdr`, `hc` |
-| `wakeOnSettle` | on | Wake the lead when a wave settles or a worker needs it |
-| `notifyHuman` | on | Also send you a herdr notification |
-| `autoContinue` | off | When the run is not finished and no worker is busy, prompt the lead to keep going |
-| `autoContinueMax` | 3 | Most auto-continues in a row; any prompt you type resets the count |
-| `verbose` | off | Claude Code only: show `omh_*` tool calls and results in full. opencode draws its own tool rows, so this option has no effect there |
+| `display` | `statusline` | Where the TUI draws progress: `statusline`, `panel` (a row above the composer), or `off`. |
+| `backend` | `auto` | Where new pane workers start: `auto` (`herdr` when inside herdr, else `hc`), `herdr`, or `hc`. |
+| `wakeOnSettle` | `true` | Automatically wake the lead when a wave settles or a worker needs attention. |
+| `notifyHuman` | `true` | Also send a `herdr` notification when attention is needed. |
+| `autoContinue` | `false` | Prompt the lead to keep going if the run isn't finished and no workers are busy. |
+| `autoContinueMax` | `3` | Max consecutive auto-continues (any message you type resets the count). |
+| `verbose` | `false` | *Claude Code only.* opencode renders its own tool rows, so this option has no effect here. |
 
-A non-`auto` `backend` in `.omh/config.json` (or `~/.config/oh-my-herdr/config.json`) overrides the
-plugin option for that config (`core/actions.ts`). The other options are read only from
-`opencode.json`.
+> Note: A non-`auto` `backend` in `.omh/config.json` (or `~/.config/oh-my-herdr/config.json`) overrides `options.backend`. All other options are read only from `opencode.json`.
 
-## What differs from Claude Code
+---
+
+## Key differences from Claude Code
 
 | | Claude Code | opencode |
 | --- | --- | --- |
-| Lead identity | the session in the herdr pane | the session that runs `/ulw` or an `omh_*` tool |
-| Tools | `mcp__oh-my-herdr__omh_*` | `omh_*` |
-| Wake | a prompt the mod submits | `session.synthetic`, queued |
-| `/omh` output | printed immediately | queued into the session; read-only subcommands answer immediately in the TUI |
-| Tool rows | compact rows (`verbose` expands) | opencode's own rows; results are capped at 12,000 characters |
-| Lead's own subagents | Claude Code subagents (`Agent`) | the `subagent` tool, denied unless a category routes to an `oc-subagent` profile |
-| Auto-continue trigger | `turn.complete` | `experimental.idle` |
+| **Lead identity** | The session inside the herdr pane | The session that runs `/ulw` or an `omh_*` tool |
+| **Tool names** | `mcp__oh-my-herdr__omh_*` | `omh_*` |
+| **Wake-ups** | Prompt submitted by the mod | Queued synthetic message (`session.synthetic`) |
+| **`/omh` output** | Printed immediately | Instant in the TUI for read-only commands; queued into the session otherwise |
+| **Tool rows** | Compact rows (`verbose` expands) | opencode's native rows (results capped at 12,000 chars) |
+| **Built-in subagents** | Claude Code `Agent` tool | `subagent` tool (blocked unless a category routes to an `oc-subagent` profile) |
+| **Auto-continue hook** | `turn.complete` | `experimental.idle` |
 
-### The lead and wake-ups
+---
 
-Every `/ulw` and every `omh_*` tool call claims the calling session as the lead; `/omh` claims it
-only when no session has claimed it yet. When a run is open, `runs/<run>/lead.json` records the
-opencode `session` beside `pane` and `root`.
+### The TUI
 
-Wake-ups are synthetic user-role messages queued into the lead's session (`session.synthetic` with
-`delivery: "queue"`). Every `prompt.submit` gets a fresh `msg_` id, so two settlements with identical
-text (the same worker blocking twice, or two runs printing the same table) both wake the lead. If a
-submit fails, its sections go back into the host's wake cell and the next flush retries them; the lead
-session is restored from `runs/<run>/lead.json` at boot so a restart does not strand a waiting wave.
+In opencode's TUI, `oh-my-herdr` integrates right alongside your conversation:
+- **Progress bar:** Shown in the status line (or above the composer with `display: "panel"`), staying quiet when no run is active.
+- **Panels & toasts:** Opens the full board and `plan.md` in a side panel, and pops up toasts when a worker blocks or a wave settles.
+- **Instant read-only commands:** `/omh status`, `quota`, `check`, `runs`, `plan`, and `board` answer immediately over plugin RPC without triggering a model turn.
+- **State-changing commands:** `approve`, `close`, and `teardown` run through the server command. Non-`approve` server replies use `resume: false` so they don't trigger an unnecessary model turn; `approve` wakes the lead so it can split the plan into waves.
 
-### Guards
-
-While the server is live and the calling session is the claimed lead:
-
-- `edit` and `write` are refused for a file that a running task owns when the session is bound to a
-  run. The message is the same as Claude Code's, naming the task, the worker and the file.
-- `patch` has no single path, so it is denied through opencode's `permission.evaluate` hook, which
-  carries the patch's resources.
-- `subagent` is held to the config whenever the lead is live, even before a run is bound: its
-  `agent` input is matched against the subagent profiles the categories route to (opencode's bare
-  `general` maps to `general-purpose`). With the default config no category routes to an opencode
-  subagent, so the tool is denied and the message points at `omh_dispatch` scouts. Route a category
-  to an `oc-subagent` profile to allow it. A rule that supplies no model strips `input.model`.
-
-The guard is inactive until the session has claimed the lead, and a worker or child session is not
-the lead, so it is not blocked.
-
-### Auto-continue
-
-The idle hook (`experimental.idle`) can continue the run when the lead ends a turn with open tasks
-or gates. It fires only for the lead session, with `autoContinue` on, below `autoContinueMax`, no
-active worker, no background job, and no question tool in the last assistant turn. A prompt you type
-resets the count; synthetic prompts (`/ulw`, wake-ups and auto-continue itself) do not. Each send
-gets a fresh id, so a repeated "auto-continue 1/2" after a reset is not suppressed as a duplicate
-wake.
-
-### Board after compaction
-
-On `compaction`, the lead's run board is appended as a user message after the compaction has been
-built, so the lead sees the live wave, task and worker state instead of a stale summary. The append
-uses `resume: false`, so it is context rather than a fresh model turn. This is the opencode
-counterpart of the Claude Code `session.compact` append.
+---
 
 ### Opt-in opencode child sessions
 
-An `oc-subagent` profile runs a task in an opencode child session instead of a herdr pane. It is
-never the default. Define a profile that uses the `oc-subagent` agent, then route a category to it:
+If you'd like fast tasks to run in an opencode child session instead of opening a `herdr` pane, you can opt in by defining a profile with `"agent": "oc-subagent"` and adding it to a category:
 
 ```jsonc
 {
@@ -141,106 +99,67 @@ never the default. Define a profile that uses the `oc-subagent` agent, then rout
 }
 ```
 
-You can also force it for one dispatch with `omh_dispatch`'s `profile` argument
-(`"profile": "oc-subagent-deep"`).
+You can also force it for a single task by passing `"profile": "oc-subagent-deep"` to `omh_dispatch`.
 
-The agent is defined in `skills/oh-my-herdr/assets/agents.json` as
-`{ "launch": "subagent", "host": "opencode", "kind": "general", "model": "opencode-go/deepseek-v4.1-flash" }`.
-A profile's `subagent_type` picks another opencode agent; its `model` overrides the default model.
+- **Default definition:** In `skills/oh-my-herdr/assets/agents.json`, `oc-subagent` defaults to `{ "launch": "subagent", "host": "opencode", "kind": "general", "model": "opencode-go/deepseek-v4.1-flash" }`. Override `subagent_type` or `model` on the profile if you want a different agent or model.
+- **How it runs:** The child session is created with a fixed agent/model and no `parentID` (so opencode doesn't double-notify on top of `oh-my-herdr`'s wake-up). Progress is tracked via `session.execution.*` events, and on completion its final assistant message is saved as `result.md`. Failed or interrupted children settle as `gone`; if the event stream drops early, the plugin checks `session.get` for the real outcome.
+- **Host isolation:** Subagent definitions declare `"host": "claudecode"` (default) or `"opencode"`. Each host automatically filters out the other's subagent profiles so a single config works cleanly on both.
 
-A child is created with the profile's agent and model (the model is fixed at creation), prompted
-with the task brief, and watched through `session.execution.*` events. There is no `parentID`, so
-opencode does not send its own background result on top of our wake-up. On success its final
-assistant message is saved as the task's `result.md` and fed to the normal settle state machine; a
-failed or interrupted child settles `gone` with no result. If the event stream ends or errors
-without a terminal event, the backend asks `session.get` for the real outcome; if the prompt is
-rejected, it aborts the subscription, removes the child session and rethrows.
+---
 
-An agent whose `launch` is `"subagent"` carries a `host` (`claudecode` by default, or `opencode`).
-A config filters the subagent profiles of the other host out of the categories, so Claude Code
-subagent profiles never run in opencode and `oc-subagent` profiles never run in Claude Code.
+## Switching between Claude Code and opencode
 
-### The TUI
+Because both hosts read and write the exact same `.omh/` files, you can hand off an active run between them inside the same `herdr` pane:
 
-The opencode TUI part draws the run beside the conversation: the progress line in the status line
-(or a row above the composer with `display: "panel"`), the full board and `plan.md` in a panel, and
-toasts when a worker is blocked or a wave settles. `/omh status`, `quota`, `check`, `runs`, `plan`
-and `board` answer immediately there over the plugin's RPC, with no model turn. `approve`, `close`
-and `teardown` change state and still go through the server command. With no run open, the TUI shows
-a quiet empty state. `/omh` server answers that are not `approve` use `resume: false`, so a read-only
-status/quota/check/plan/runs/board answer does not start a model turn; `approve` still wakes the lead
-so the plan can be split into waves.
+1. Start a run in **Claude Code** and dispatch a wave of pane workers.
+2. Quit `claude`, then start `opencode` in the **same pane** (keeping the same `HERDR_PANE_ID`).
+3. Run `/omh approve <id>` — because `lead.json` already names this pane, it binds without `force`, adopts the live workers, and routes the next wave settlement straight to opencode.
+4. You can switch back to Claude Code the exact same way — no host-specific state is required.
 
-## Shared service and project isolation
+You can also run a Claude Code lead in one worktree and an opencode lead in another against the same `.omh/` directory; each keeps its own run, workers, wakes, and scouts.
 
-Run each lead with its own `opencode` process in its herdr pane. Do not attach a lead TUI to a shared
-`opencode serve --service`: the service inherits the environment of the pane that first started it.
-If that pane was a worker, `OMH_ROLE=worker` makes the server part dormant for every project (boot
-logs a loud warning); if it was a lead pane, every later session records the wrong `HERDR_PANE_ID`.
-The per-lead storage keeps separate projects' state apart, but the service still has one
-process-wide core runtime/lead. Wake-ups and the board are restored from the project's own
-`lead.json`/`.omh` at boot.
+---
 
-opencode's `ctx.storage` is shared by every project in the user data directory. Every state cell is
-keyed by `sha256(omh + "\0" + root + "\0" + pane)` (or `sha256(omh + "\0" + root)` when
-there is no herdr/hc pane), so two panes in one checkout, and the main checkout and its worktrees on
-one `.omh`, have separate bound runs, workers, wake sections, continue counters and quota caches.
-A second lead cannot approve a run whose `lead.json` names another live pane without `force`.
+## Under the hood
 
-## Switching hosts
+### Lead claiming and wake-ups
+Every `/ulw` or `omh_*` tool call claims that session as the lead (and `/omh` claims it if no session has claimed it yet). Active runs record the opencode `session` alongside `pane` and `root` in `runs/<run>/lead.json`.
 
-Claude Code and opencode are front ends of the same `.omh` backend. A run can move between them in
-one herdr pane:
+Wake-ups are delivered as queued synthetic user messages (`session.synthetic`, `delivery: "queue"`), each with a fresh `msg_` ID so repeated identical alerts aren't deduplicated away. Failed submits are re-queued for the next flush, and the lead session is restored from `lead.json` on restart so waiting waves aren't stranded.
 
-1. Claude Code is leading a run mid-wave with a live pane worker.
-2. Quit `claude`; start `opencode` in the same pane (same `HERDR_PANE_ID`).
-3. `/omh approve <id>`:
-   `lead.json` names this pane, so it binds without `force`; `reconcile` adopts the live worker by
-   its `lead` pane; the worker's next settle wakes the opencode lead; `/omh status` shows the same
-   board.
-4. Reverse the direction: quit `opencode`, start `claude` in the same pane, and approve the run
-   again. Every file the first host wrote (`lead.json` with or without `session`, `dispatch.json`,
-   `agents/*`, approvals, `current-run`, scout tags, history) is read by the other; no host-only
-   state is required to resume.
+### Guards
+Once a session has claimed the lead:
+- **File ownership:** While bound to a run, `edit` and `write` are blocked on files owned by running tasks; `patch` is guarded via `permission.evaluate`. Worker and child sessions are not the lead, so they aren't blocked.
+- **Subagent guard:** Even before a run is bound, the built-in `subagent` tool is restricted to `oc-subagent` profiles configured in your categories (mapping opencode's `general` to `general-purpose`). With the default config, it's denied and points the lead to `omh_dispatch` scouts instead.
 
-Two hosts can also run side by side: a Claude Code lead in one worktree and an opencode lead in
-another, on one `.omh`. Each keeps its own run, workers, wakes and scouts; approving a run held by
-the other live pane is refused without `force`.
+### Auto-continue and compaction
+- **Auto-continue (`experimental.idle`):** Fires when the lead goes idle with open tasks/gates, `autoContinue` is enabled, the count is below `autoContinueMax`, no worker or background job is active, and the last turn wasn't a question tool. Typing any user message resets the counter; synthetic prompts do not.
+- **Compaction:** After context compaction, `oh-my-herdr` appends the live run board with `resume: false` so the lead keeps accurate wave/worker state without starting a new turn.
+
+### Process isolation (avoid shared services)
+Run each lead as its own `opencode` process inside its `herdr` pane — **do not** attach a lead TUI to a shared `opencode serve --service`. A shared service inherits the environment of whichever pane started it first (if that was a worker pane with `OMH_ROLE=worker`, the plugin stays dormant for every project; if it was another lead pane, every session gets the wrong `HERDR_PANE_ID`).
+
+Because opencode's `ctx.storage` is shared across projects, `oh-my-herdr` keys every state cell by `sha256(omh + "\0" + root + "\0" + pane)` (or without `pane` outside herdr/hc), isolating bound runs, workers, wakes, continue counters, and quota caches across panes and worktrees.
+
+---
 
 ## Known limits
 
-- **One lead per opencode server process.** The core runtime and plugin state are process-wide, so
-  two sessions in one server share the lead. Run one `opencode` process per pane/worktree lead, not
-  a shared service; distinct panes/roots then have separate per-lead state. Within a server, the
-  latest session to call an `omh_*` tool becomes the lead, and `/omh approve` always claims it.
-- **A restart keeps the old lead until the new session acts.** The lead session is restored from
-  `lead.json` at boot (so queued wakes are not lost). If the TUI opens a new session in the pane,
-  the new one becomes lead only after `/ulw`, `/omh approve`, or an `omh_*` tool call. Continue the
-  previous session, or run one of those, to move the lead.
-- **No pane outside herdr.** If the server did not inherit `HERDR_PANE_ID`, `lead.json` records
-  `pane: null`. Wake-ups still work through the recorded session, but the pane-based check that
-  detects another live lead cannot see another opencode lead.
-- **The file guard starts at the claim.** Until the session has claimed the lead (`/ulw`, `/omh` or an
-  `omh_*` tool) and is bound to a run, there is no ownership to enforce, so edits are allowed. The
-  `subagent` rule is live as soon as the lead is claimed, even before a run is bound. `/omh approve`
-  always claims the lead as part of binding the run.
-- **Plugin options are not read from `.omh/config.json`.** Apart from `backend`, the options come
-  only from the `options` object on the plugin entry in `opencode.json`; the `.omh` fallback the
-  design mentioned is not implemented.
-- **No compact tool rows.** opencode renders the whole `omh_*` input and output. Results are capped
-  at 12,000 characters with a truncation marker; use `/omh status` and task results for detail.
-- **`/omh` is asynchronous outside the TUI.** The server command has no return channel, so it
-  answers by queueing a synthetic message into the session. Only the TUI answers the read-only
-  subcommands immediately; headless `opencode run` gets the queued answer.
-- **Child sessions end with the server.** A child's completion comes from an in-process event
-  subscription, so a server restart ends the watch. A `result.md` already written is safe; an
-  in-flight answer can be lost.
-- **A blocked child may not report as blocked.** Completion uses `session.execution.*` events, not a
-  status stream; a child waiting on a permission prompt can fail before it is shown as blocked.
+- **One lead per opencode server process:** Runtime state is process-wide, so run one `opencode` process per lead pane/worktree rather than a shared service. Within a server, the latest session to call an `omh_*` tool (or `/omh approve`) becomes the lead.
+- **Restarts keep the previous lead until you act:** On boot, the lead session is restored from `lead.json` so queued wakes aren't lost. If you open a brand-new session in the TUI, run `/ulw`, `/omh approve`, or an `omh_*` tool (or continue the previous session) to claim lead.
+- **No pane detection outside herdr:** Without `HERDR_PANE_ID`, `lead.json` stores `pane: null`. Wake-ups still work via the session ID, but pane-based conflict checks can't detect another live opencode lead.
+- **File guard activates once claimed and bound:** Edits aren't guarded until the session claims the lead and binds to a run (the `subagent` guard activates as soon as the lead is claimed).
+- **Plugin options live in `opencode.json` only:** Aside from `backend`, options aren't read from `.omh/config.json`.
+- **No compact tool rows:** opencode displays full `omh_*` tool inputs/outputs; results are capped at 12,000 characters with a truncation marker.
+- **Headless `/omh` is asynchronous:** Outside the TUI (e.g. `opencode run`), `/omh` replies via a queued synthetic message instead of answering immediately.
+- **Child sessions don't survive server restarts:** Completion is watched in-process via event subscriptions. Any `result.md` already written is safe, but an in-flight child answer can be lost on restart.
+- **Blocked child sessions:** Because completion uses `session.execution.*` events rather than a live status stream, a child stuck on a permission prompt may fail before reporting as `blocked`.
+
+---
 
 ## See also
 
-- [Configuration](configuration.md): profiles, categories, agents and the config search order.
-- [Quota](quota.md): how routing skips a provider that is out.
-- [Architecture](architecture.md): the shared core and the two host adapters.
-- [README](../README.md): install for Claude Code and the development commands.
+- [Configuration](configuration.md) — profiles, categories, agents, and config search order
+- [Quota](quota.md) — quota-aware routing and custom provider scripts
+- [Architecture](architecture.md) — the shared core and host adapters
+- [README](../README.md) — quick start and development commands

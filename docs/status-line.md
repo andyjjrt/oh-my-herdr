@@ -1,26 +1,26 @@
 # Status line
 
-While a run is open, the mod shows its progress (`omh ██░░░░ 2/5`, `⚠1` while a task needs you)
-where the `display` option (in `/plugin`; in opencode, in `opencode.json`) says:
+Whenever a run is active, `oh-my-herdr` displays a compact progress indicator — for example `omh ██░░░░ 2/5` (plus `⚠1` if a worker needs your attention).
 
-- **`statusline`** (default): at the end of Claude Code's own hint line under the prompt, e.g.
-  `⏵⏵ auto mode on · esc to interrupt · omh ██░░░░ 2/5`. Claude Code keeps drawing the rest.
-- **`panel`**: one row above the prompt, with the wave: `omh ██░░░░ 2/5 · W2/3 · ⚠1`.
-- **`off`**: neither.
+You can choose where it appears with the `display` option (in `/plugin` → `oh-my-herdr` → configure for Claude Code, or in `opencode.json` for opencode):
 
-`/omh board` opens the whole board in a pane: every wave, task, worker and quota.
+- **`statusline`** *(default)* — Appended to the end of the hint line under the prompt (e.g. `⏵⏵ auto mode on · esc to interrupt · omh ██░░░░ 2/5`).
+- **`panel`** — Drawn as its own row right above the prompt, including the current wave: `omh ██░░░░ 2/5 · W2/3 · ⚠1`.
+- **`off`** — Hidden (useful if you integrate progress into your own custom status line below).
 
-In opencode the same option is read from `opencode.json` and the TUI draws the line; its board and
-`plan.md` open in a panel ([opencode.md](opencode.md#options)). `.omh/status.json` below is written
-by both hosts.
+Want the full breakdown? Run `/omh board` anytime to open the live board with every wave, task, worker, and quota.
 
-## Your own status line
+*(In opencode, the TUI reads `display` from `opencode.json` and opens the board and `plan.md` in a panel — see [opencode.md](opencode.md#options). Both hosts write the same `.omh/status.json` file described below.)*
+
+---
+
+## Adding progress to your own Claude Code status line
 
 ![A custom status line ending in the run's progress](../assets/statusline.png)
 
-Whatever `display` says, the mod writes the run's progress to `.omh/status.json` for a
-[custom status line](https://code.claude.com/docs/en/statusline) to show. To add it to yours, paste
-this to Claude Code (then you may set `display` to `off`):
+Regardless of your `display` setting, `oh-my-herdr` always keeps `.omh/status.json` up to date so you can wire it into a [custom Claude Code status line](https://code.claude.com/docs/en/statusline).
+
+The fastest way to set this up is to paste the prompt below straight into Claude Code (and then set `display` to `off` if you don't want it shown twice):
 
 > Add the oh-my-herdr run progress to my status line. Find where the oh-my-herdr plugin is
 > installed and call its `claudecode/statusline/omh-wave` with the status line input's
@@ -29,30 +29,44 @@ this to Claude Code (then you may set `display` to `off`):
 > ` · `. If I have no status line yet, make one: model with context %, folder, git branch, and that
 > progress. Set `"refreshInterval": 5` on `statusLine` in `~/.claude/settings.json`.
 
-`refreshInterval` matters: Claude Code otherwise reruns the status line only after each reply, so
-workers finishing while the lead is idle wouldn't show.
+> **Why `refreshInterval` matters:** Without it, Claude Code only refreshes your status line after each assistant reply — so you wouldn't see workers finishing while the lead is idle.
 
-## With several runs
+---
 
-`.omh/status.json` is a summary: the top-level fields are the unbound session's run, and `runs`
-lists every active run. A bound lead writes its own `.omh/runs/<run>/status.json` instead.
-`claudecode/statusline/omh-wave` picks its run by `runs/*/lead.json`: the newest not-closed run whose `root`
-equals the current git toplevel, in the main checkout or in a worktree you made, so each lead's
-line shows its own run. When none matches it falls back to the summary. A finished run's status
-file is removed, so it falls back to the summary too. Two leads in one checkout both show the most
-recent binding in that root. `omh-wave --runs [dir]` (and `--field runs`) always reads the summary, in any checkout, and prints
-one line per active run (`<id> <state> <done>/<total> <goal>`, needs `jq`). `OMH_DIR` is honoured.
+## Multiple runs and git worktrees
 
-## The API
+If you run several leads at once (for example, in separate git worktrees), each checkout automatically shows its own run's progress:
 
-- `claudecode/statusline/omh-wave [dir]` prints the ready line (`██░░░░ 2/5`, then `⚠1` while a task needs
-  you), or nothing when no run is open. It reads the nearest `.omh/status.json` at or above `dir`.
-  `--field <name>` prints one field; `--json` the whole file. It always exits 0.
-- `.omh/status.json` fields: `version` (1), `run`, `goal`, `wave`, `waves`, `done`, `total`,
-  `alerts`, `wave_done`, `wave_total`, `line`, `updated_at`, `stage`. `done`/`total`/`alerts` count
-  the whole run (done = its wave's gate has passed, so a run waiting on its last gate shows 4/5,
-  not 5/5); `wave_done`/`wave_total` the current wave (done = reported or closed). `stage` is
-  `draft` while the plan waits for `/omh approve` (`line` is `✎ plan draft`), `approved` until the
-  waves are saved (`✓ plan approved`), then `running`; the counts are 0 before `running`. The mod
-  rewrites it whenever the run changes and removes it once every gate has passed. Fields are only
-  ever added.
+- `.omh/status.json` holds the **summary** (the unbound session's run at top level, plus a `runs` list of all active runs).
+- Each **bound** lead also writes its own `.omh/runs/<run>/status.json`.
+- `claudecode/statusline/omh-wave` checks `runs/*/lead.json` for the newest open run whose `root` matches your current git directory, and falls back to the summary if none matches (or once a run finishes and its status file is removed).
+- If two leads share the same checkout, both show the most recently bound run for that directory.
+- To see *every* active run from any checkout, run `omh-wave --runs [dir]` (or `--field runs`, requires `jq`). It prints one line per run: `<id> <state> <done>/<total> <goal>`.
+- `OMH_DIR` is respected everywhere.
+
+---
+
+## Helper CLI & JSON format
+
+If you want to build your own status integration, here's the exact contract:
+
+### `claudecode/statusline/omh-wave [dir]`
+- Prints the formatted progress string (`██░░░░ 2/5`, plus `⚠1` when a task needs attention), or prints nothing when no run is active.
+- Searches for the nearest `.omh/status.json` at or above `dir`.
+- Flags: `--field <name>` prints a single field; `--json` prints the raw JSON; `--runs` lists all active runs.
+- Always exits `0` (safe to call from status-line scripts).
+
+### `.omh/status.json` fields
+
+| Field | Description |
+| --- | --- |
+| `version` | Schema version (currently `1`). Future updates only add fields. |
+| `run`, `goal` | Active run ID and goal text. |
+| `stage` | `draft` (waiting for `/omh approve`, `line` is `✎ plan draft`), `approved` (waiting for waves, `line` is `✓ plan approved`), or `running`. Counts are `0` until `running`. |
+| `wave`, `waves` | Current wave number and total wave count. |
+| `done`, `total`, `alerts` | Whole-run counts. A task counts as `done` once its wave's gate has passed (so a run waiting on its final gate shows e.g. `4/5`, not `5/5`). |
+| `wave_done`, `wave_total` | Current wave counts (`done` = reported or closed). |
+| `line` | Ready-to-display progress string. |
+| `updated_at` | Timestamp of the last update. |
+
+The file is updated whenever run state changes and removed once every gate has passed.
