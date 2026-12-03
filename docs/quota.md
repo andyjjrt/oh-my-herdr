@@ -24,8 +24,9 @@ Configure quota behavior under `"quota"` in your `config.json`:
 ```
 
 - Run `/omh quota` anytime to see live usage across every provider.
-- Run `/omh check` to see which provider each profile bills.
-- Both commands always fetch fresh readings, bypassing `cache_seconds`.
+- Run `/omh check` to see which provider each profile bills. It reuses readings younger than `cache_seconds`.
+- `/omh quota` always fetches fresh readings, bypassing `cache_seconds` — except for a provider that just answered **HTTP 429**, which is left alone for 5 minutes.
+- **A failed reading keeps the last good one.** If a provider's check fails (a 429, a network error) and a good reading less than an hour old exists, that reading stays in use, marked *stale* in `/omh quota` with the error and the time of the next try. With nothing to fall back on, the provider is **unknown** and `on_unknown` decides.
 
 ---
 
@@ -39,7 +40,7 @@ Configure quota behavior under `"quota"` in your `config.json`:
 | `opencode-go` | OpenCode Go's usage endpoint (rolling, weekly, monthly) | `OPENCODE_GO_API_KEY` / `OPENCODE_API_KEY`, or `auth.json` from `senpi`, `pi`, or OpenCode | `--provider opencode-go` in profile `args` |
 | `agy` | `agy usage --json` (weekly and 5-hour buckets per model group; `used % = 1 − remaining`) | Your `agy` login (handled by the CLI itself) | `agent: "agy"` |
 
-**Per-model windows:** Model-specific windows only affect matching profiles — for example, Claude's `7d-opus` window only counts against Opus profiles. Similarly, when `agy usage` returns multiple model groups, each group's buckets only apply to models whose name starts with that group's first word (e.g. `Gemini Models` → `gemini-…`).
+**Per-model windows:** Model-specific windows only affect matching profiles — for example, Claude's `7d-opus` window only counts against Opus profiles. Similarly, when `agy usage` returns multiple model groups, each group's buckets only apply to models whose name starts with that group's first word (e.g. `Gemini Models` → `gemini-…`). The `/omh quota` table lists every window, named `<group>-<window>` (`gemini-5h`, `claude-weekly`), and marks a provider exhausted when any of them is.
 
 ---
 
@@ -95,7 +96,7 @@ curl -fsS -H "Authorization: Bearer $OPENROUTER_API_KEY" https://openrouter.ai/a
 | Profile's `quota` names a provider with no command | Flagged as an issue by `/omh check`. |
 | Profile sets `"quota": null` | Quota checks are skipped for that profile. |
 
-Commands run through `sh -c`, so `~` and environment variables work as expected. Results are cached using `cache_seconds` just like built-in providers, and refreshed live on `/omh quota` and `/omh check`.
+Commands run through `sh -c`, so `~` and environment variables work as expected. Results are cached using `cache_seconds` just like built-in providers, and refreshed live on `/omh quota`.
 
 ---
 
