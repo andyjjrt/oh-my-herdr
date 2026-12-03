@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.5.0-beta4 — 2026-12-03
+
+### Added
+
+- **Antigravity (`agy`) workers, with quota.** A built-in `agy` agent (`herdr agent start --kind
+  agy`, status on herdr only) and two Gemini 4 Neon profiles (family `gemini`): `agy-gemini`
+  (medium) as a worker in deep, visual-engineering, writing, explore, quick and librarian, and
+  `agy-review` (high) in reviewer (after `claude-review`) and oracle. `agy` is a built-in quota
+  provider: it runs `agy usage --json` and counts each bucket's used share (weekly, 5-hour) against the threshold,
+  so `/omh quota` shows it and routing skips `agy` profiles when it runs out.
+
+### Changed
+
+- **The lead runs tests as background jobs.** The ulw prompt and the skill no longer send test
+  suites, builds and servers to a herdr pane or hc terminal; the lead runs them as a background
+  shell (`run_in_background` in Claude Code, a background `shell` in opencode) and reads the output
+  when it is told they finished.
+
 ## 0.5.0-beta3 — 2026-11-29
 
 ### Added
