@@ -37,8 +37,11 @@ profile bills. Both read afresh, skipping the cache.
 | --- | --- | --- | --- |
 | `claude` | Anthropic's usage endpoint: 5-hour, 7-day and per-model windows | the Claude Code login (`~/.claude/.credentials.json`), or `CLAUDE_CODE_OAUTH_TOKEN` | agent `claude`, every subagent profile, `--provider anthropic` |
 | `opencode-go` | OpenCode Go's usage endpoint: rolling, weekly, monthly | `OPENCODE_GO_API_KEY` / `OPENCODE_API_KEY`, or senpi's / pi's / OpenCode's `auth.json` | `--provider opencode-go` in a profile's args |
+| `agy` | `agy usage --json`: each model group's weekly and 5-hour buckets (percent used = 1 − remaining fraction) | the `agy` login; the CLI reads it itself | agent `agy` |
 
-Per-model windows (Claude's `7d-opus`, say) only count against profiles that run that model.
+Per-model windows (Claude's `7d-opus`, say) only count against profiles that run that model. When
+`agy usage` lists several model groups, each group's buckets count only for models whose name
+starts with the group's first word (`Gemini Models` → `gemini-…`).
 
 ## A provider of your own
 

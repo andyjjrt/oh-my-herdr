@@ -38,7 +38,7 @@ family for a review.
 
 | Profile field | Meaning |
 | --- | --- |
-| `agent` | How the worker starts: `claude`, `pi`, `senpi`, `opencode`, `subagent` or `oc-subagent` built in ([agents.json](../skills/oh-my-herdr/assets/agents.json)), or one of `agents` |
+| `agent` | How the worker starts: `claude`, `pi`, `senpi`, `opencode`, `agy`, `subagent` or `oc-subagent` built in ([agents.json](../skills/oh-my-herdr/assets/agents.json)), or one of `agents` |
 | `args` | Passed unchanged to that agent's CLI: model, reasoning level, permission flags |
 | `family` | Any label; a reviewer is routed outside the reviewed task's family |
 | `model`, `subagent_type` | Subagent profiles only: the model alias or id, and the agent type. `general-purpose` by default in Claude Code; `oc-subagent` takes its `kind` (`general`) and `model` from the agent definition unless the profile overrides them ([opencode.md](opencode.md#opt-in-opencode-child-sessions)) |
@@ -77,13 +77,14 @@ The built-in config mixes them:
 
 | Category | Profiles, first usable wins (◆ subagent) |
 | --- | --- |
-| explore | ◆ sub-explore → go-fast → go-deepseek |
-| quick | ◆ sub-haiku → go-fast → go-deepseek |
-| librarian | ◆ sub-haiku → go-fast → go-deepseek |
-| oracle, reviewer | claude-review → ◆ sub-review → go-deepseek |
-| deep | go-deepseek → claude-sonnet → ◆ sub-sonnet |
-| visual-engineering | claude-sonnet → ◆ sub-sonnet → go-deepseek |
-| writing | go-deepseek → ◆ sub-sonnet → claude-sonnet |
+| explore | ◆ sub-explore → go-fast → agy-gemini → go-deepseek |
+| quick | ◆ sub-haiku → go-fast → agy-gemini → go-deepseek |
+| librarian | ◆ sub-haiku → go-fast → agy-gemini → go-deepseek |
+| oracle | claude-review → ◆ sub-review → agy-review → go-deepseek |
+| reviewer | claude-review → agy-review → ◆ sub-review → go-deepseek |
+| deep | go-deepseek → agy-gemini → claude-sonnet → ◆ sub-sonnet |
+| visual-engineering | claude-sonnet → agy-gemini → ◆ sub-sonnet → go-deepseek |
+| writing | go-deepseek → agy-gemini → ◆ sub-sonnet → claude-sonnet |
 
 In opencode the Claude Code subagent profiles are hidden, so these categories fall through to their
 pane profiles.
@@ -91,6 +92,12 @@ pane profiles.
 The built-in config also defines an `opencode` pane profile (opencode as a worker in a herdr pane,
 started with `OMH_ROLE=worker`). No category routes to it; add `"opencode"` to a category when you
 want opencode workers. It reports status on herdr only, so routing skips it on the hc backend.
+
+The `agy-*` profiles run Antigravity (`agy`) on Gemini 4 Neon (family `gemini`) in herdr panes:
+`agy-gemini` (medium) as a worker in every coding, explore and writing category, and `agy-review`
+(high) as a reviewer — when the reviewed task was written by a Claude profile, its review goes
+there instead of to `claude-review`. They report status on herdr only, so routing skips them on
+the hc backend. Their quota is read from `agy usage --json` ([quota.md](quota.md)).
 
 ### The lead's own subagents
 

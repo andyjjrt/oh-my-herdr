@@ -36,3 +36,16 @@ export const OPENCODE_GO_USAGE = {
     }
   }
 } as const
+
+// `agy usage --json`, captured 2026-12-03 (the description text cut).
+export const AGY_USAGE = {
+  "conversation_id": "", "status": "SUCCESS", "response": "",
+  "command": { "name": "usage", "data": { "groups": [{
+    "name": "Gemini Models",
+    "description": "Models within this group: Gemini 4 Hydrogen",
+    "buckets": [
+      { "id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.75, "reset_time": "2026-12-10T11:54:53Z" },
+      { "id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 0.02, "reset_time": "2026-12-03T16:54:53Z" }
+    ]
+  }] } }
+} as const

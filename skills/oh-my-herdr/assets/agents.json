@@ -18,5 +18,6 @@
   "subagent": { "launch": "subagent", "host": "claudecode" },
   "opencode": { "launch": "command", "command": ["opencode"], "detect_as": "opencode", "bin": "opencode",
                 "reports": ["herdr"], "version_cmd": ["opencode", "--version"] },
+  "agy":      { "launch": "herdr-kind", "kind": "agy", "bin": "agy", "reports": ["herdr"], "version_cmd": ["agy", "--version"] },
   "oc-subagent": { "launch": "subagent", "host": "opencode", "kind": "general", "model": "opencode-go/deepseek-v4.1-flash" }
 }

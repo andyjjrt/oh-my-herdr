@@ -8,7 +8,7 @@ import { currentRunId, openRunId, Paths, runWorkerName } from '../files'
 import { ownerOf, relativeTo } from '../guards'
 import { closestName, draftDigest, findTask, isApproved, isScout, parsePlan, planningStatusFile, planRunId, SCOUT_ID, runView, statusFile, taskStatus, unknownCategory, waveProgress, type TaskFacts } from '../plan'
 import { progressLine, quotaHint } from '../progress'
-import { evaluate, formatQuota, parseClaude, parseCommandQuota, parseOpencodeGo, probe, providerOf, providersOf, quotaAllows } from '../quota'
+import { evaluate, formatQuota, parseAgy, parseClaude, parseCommandQuota, parseOpencodeGo, probe, providerOf, providersOf, quotaAllows } from '../quota'
 import { cell, table } from '../md'
 import { isUsualPair, pickProfile } from '../route'
 import { newWorker, step, type SettleFacts } from '../settle'
@@ -19,7 +19,7 @@ import { grid, gridCell, place } from '../layout'
 import { bindRun, decodeWake, encodeWake, flushWake, host, liveWorkersAll, paths, queueWake, reconcile, refreshRun, rt, unbindRun, type WakeSpec } from '../runtime'
 import { fakeHost as makeFakeHost } from '../testing/fake-host'
 import type { OmhQuota, OmhRunView } from '../types'
-import { CLAUDE_USAGE, OPENCODE_GO_USAGE } from './fixtures/quota'
+import { AGY_USAGE, CLAUDE_USAGE, OPENCODE_GO_USAGE } from './fixtures/quota'
 
 const AGENTS = {
   claude: { launch: 'herdr-kind', kind: 'claude', bin: 'claude' },
@@ -378,6 +378,31 @@ describe('quota', () => {
     expect(go.limitReached).toBe(false)
     expect(parseOpencodeGo({ usage: { rolling: { status: 'exceeded', percent: 100 } } }).limitReached).toBe(true)
   })
+  test('parses agy usage: remaining fraction to percent used', () => {
+    const a = parseAgy(AGY_USAGE)
+    expect(a.windows.map(w => [w.name, Math.round(w.usedPercent), w.scope])).toEqual([['weekly', 25, null], ['5h', 98, null]])
+    expect(evaluate(snap('agy', a), 95, '--model gemini-4-hydrogen-high').status).toBe('exhausted')
+    expect(() => parseAgy({ status: 'ERROR' })).toThrow()
+    const two = { command: { data: { groups: [
+      { name: 'Gemini Models', buckets: [{ window: 'weekly', remaining_fraction: 0.01 }] },
+      { name: 'Claude Models', buckets: [{ window: 'weekly', remaining_fraction: 0.9 }] },
+    ] } } }
+    const q = snap('agy', parseAgy(two))
+    expect(evaluate(q, 95, '--model claude-sonnet').status).toBe('ok')
+    expect(evaluate(q, 95, '--model gemini-4-hydrogen-high').status).toBe('exhausted')
+  })
+  test('agy profiles bill agy; probe asks the agy CLI', async () => {
+    expect(providerOf({ agent: 'agy', family: 'gemini', args: [] } as never)).toBe('agy')
+    const ran: string[][] = []
+    const engine = (exitCode: number, stdout: string) =>
+      ({ clock: { now: async () => 1 }, process: { run: async (argv: string[]) => (ran.push(argv), { exitCode, stdout, stderr: 'not logged in' }) } }) as never
+    const ok = await probe(engine(0, JSON.stringify(AGY_USAGE)), 'agy')
+    expect(ran[0]).toEqual(['agy', 'usage', '--json'])
+    expect(ok.error).toBe(null)
+    expect(ok.source).toBe('agy usage')
+    expect((await probe(engine(1, ''), 'agy')).error).toContain('agy usage exited 1: not logged in')
+    expect((await probe(engine(0, '{}'), 'agy')).error).toContain('printed no quota')
+  })
   test('per-model windows only count for that model', () => {
     const q = snap('claude', { windows: [...claude.windows, { name: '7d-opus', usedPercent: 99, resetsAt: null, scope: 'opus' }], limitReached: false })
     expect(evaluate(q, 95, '--model sonnet').status).toBe('ok')
@@ -548,7 +573,7 @@ describe('quota of your own (a command)', () => {
   test('a string is the command; the provider joins the built-in ones', () => {
     expect(OWN.quota.providers.openrouter).toEqual({ command: '~/q/openrouter.sh' })
     expect(OWN.quota.providers.claude).toEqual({ enabled: true })
-    expect(providersOf(OWN)).toEqual(['claude', 'opencode-go', 'openrouter'])
+    expect(providersOf(OWN)).toEqual(['claude', 'opencode-go', 'agy', 'openrouter'])
     expect(providerOf(OWN.profiles['or-qwen']!)).toBe('openrouter')
     expect(configProblems(OWN)).toEqual([`profile 'typo' bills quota 'openroutr', which is neither built in nor given a "command" under quota.providers`])
   })

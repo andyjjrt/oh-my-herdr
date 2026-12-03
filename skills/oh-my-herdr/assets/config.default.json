@@ -8,6 +8,7 @@
     "general-purpose, Explore or Plan (both read-only: their final reply is the report), or a plugin's agent.",
     "The opencode profile starts an opencode worker in a herdr pane with OMH_ROLE=worker; it is not in any category by default.",
     "backend: where pane workers run. auto = herdr panes inside herdr, else herdr-core (hc) terminals; herdr; hc. See docs/configuration.md.",
+    "agy-gemini (worker, Gemini 4 Neon medium) and agy-review (reviewer, high) run Antigravity (agy) in herdr panes; its quota is read with `agy usage --json`. agy reports status to herdr only, not hc. Models: `agy models`.",
     "Model IDs come from senpi's model registry (Nov 2026) — check with `senpi --list-models opencode-go`."
   ],
   "backend": "auto",
@@ -24,7 +25,8 @@
     "on_unknown": "allow",
     "providers": {
       "claude":      { "enabled": true },
-      "opencode-go": { "enabled": true }
+      "opencode-go": { "enabled": true },
+      "agy":         { "enabled": true }
     }
   },
 
@@ -43,17 +45,20 @@
     "go-deepseek":   { "agent": "senpi", "family": "deepseek", "args": ["--provider", "opencode-go", "--model", "deepseek-v4.1-flash", "--thinking", "max"] },
     "go-fast":       { "agent": "senpi", "family": "deepseek", "args": ["--provider", "opencode-go", "--model", "deepseek-v4.1-flash", "--thinking", "low"] },
 
+    "agy-gemini":    { "agent": "agy", "family": "gemini", "args": ["--model", "gemini-4-neon-medium", "--mode", "auto"] },
+    "agy-review":    { "agent": "agy", "family": "gemini", "args": ["--model", "gemini-4-neon-high", "--mode", "auto"] },
+
     "opencode":      { "agent": "opencode", "family": "opencode", "args": [] }
   },
 
   "categories": {
-    "oracle":             ["claude-review", "sub-review", "go-deepseek"],
-    "deep":               ["go-deepseek", "claude-sonnet", "sub-sonnet"],
-    "visual-engineering": ["claude-sonnet", "sub-sonnet", "go-deepseek"],
-    "explore":            ["sub-explore", "go-fast", "go-deepseek"],
-    "librarian":          ["sub-haiku", "go-fast", "go-deepseek"],
-    "quick":              ["sub-haiku", "go-fast", "go-deepseek"],
-    "writing":            ["go-deepseek", "sub-sonnet", "claude-sonnet"],
-    "reviewer":           ["claude-review", "sub-review", "go-deepseek"]
+    "oracle":             ["claude-review", "sub-review", "agy-review", "go-deepseek"],
+    "deep":               ["go-deepseek", "agy-gemini", "claude-sonnet", "sub-sonnet"],
+    "visual-engineering": ["claude-sonnet", "agy-gemini", "sub-sonnet", "go-deepseek"],
+    "explore":            ["sub-explore", "go-fast", "agy-gemini", "go-deepseek"],
+    "librarian":          ["sub-haiku", "go-fast", "agy-gemini", "go-deepseek"],
+    "quick":              ["sub-haiku", "go-fast", "agy-gemini", "go-deepseek"],
+    "writing":            ["go-deepseek", "agy-gemini", "sub-sonnet", "claude-sonnet"],
+    "reviewer":           ["claude-review", "agy-review", "sub-review", "go-deepseek"]
   }
 }

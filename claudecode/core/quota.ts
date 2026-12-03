@@ -13,7 +13,7 @@ import type { OmhQuota, OmhQuotaWindow } from './types'
 import type { Config, Profile } from './config'
 
 /** Providers read by the mod itself; any other is the user's own, with a `command` in the config. */
-export const PROVIDERS = ['claude', 'opencode-go'] as const
+export const PROVIDERS = ['claude', 'opencode-go', 'agy'] as const
 type Builtin = (typeof PROVIDERS)[number]
 export type Provider = string
 
@@ -90,6 +90,31 @@ export function parseOpencodeGo(body: unknown): { windows: OmhQuotaWindow[]; lim
   return { windows, limitReached }
 }
 
+/**
+ * `agy usage --json`: Antigravity's quota, as groups of models that share buckets (a weekly and a
+ * 5-hour limit), each with the fraction left. With one group every window counts for every model;
+ * with several, a group counts for the models its name starts with ("Gemini Models" → gemini).
+ */
+export function parseAgy(body: unknown): { windows: OmhQuotaWindow[]; limitReached: boolean } {
+  const b = rec(body)
+  if (b.status !== undefined && b.status !== 'SUCCESS') throw new Error(`agy usage status ${String(b.status)}`)
+  const groups = (x => (Array.isArray(x) ? x : []))(rec(rec(b.command).data).groups)
+  const windows: OmhQuotaWindow[] = []
+  for (const g of groups) {
+    const gr = rec(g)
+    const scope = groups.length > 1 ? ((str(gr.name) ?? '').toLowerCase().match(/[a-z0-9]+/)?.[0] ?? null) : null
+    for (const k of Array.isArray(gr.buckets) ? gr.buckets : []) {
+      const r = rec(k)
+      const left = num(r.remaining_fraction)
+      if (left === null) continue
+      const window = str(r.window) ?? str(r.id) ?? 'limit'
+      windows.push({ name: scope ? `${scope}-${window}` : window, usedPercent: Math.max(0, Math.min(100, (1 - left) * 100)), resetsAt: str(r.reset_time), scope })
+    }
+  }
+  if (windows.length === 0) throw new Error('no buckets in agy usage')
+  return { windows, limitReached: false }
+}
+
 /** Which provider a profile bills against; null when it is not tracked. */
 export function providerOf(profile: Profile): Provider | null {
   // Named outright (a provider of the user's own is only ever named); null skips the checks.
@@ -100,6 +125,7 @@ export function providerOf(profile: Profile): Provider | null {
   if (/opencode-go/.test(args)) return 'opencode-go'
   if (/anthropic-subscription|--provider[ =]anthropic\b|(^| )anthropic\//.test(args)) return 'claude'
   if (profile.agent === 'claude') return 'claude'
+  if (profile.agent === 'agy') return 'agy'
   return null
 }
 
@@ -186,7 +212,7 @@ async function opencodeCredential($: Engine): Promise<Credential> {
   return { error: 'no OpenCode Go key — set OPENCODE_API_KEY or `/login` → OpenCode Go in senpi' }
 }
 
-const REQUESTS: Record<Builtin, { url: string; headers: Record<string, string>; parse: (b: unknown) => { windows: OmhQuotaWindow[]; limitReached: boolean } }> = {
+const REQUESTS: Record<Exclude<Builtin, 'agy'>, { url: string; headers: Record<string, string>; parse: (b: unknown) => { windows: OmhQuotaWindow[]; limitReached: boolean } }> = {
   claude: {
     url: 'https://api.anthropic.com/api/oauth/usage',
     headers: { 'anthropic-beta': 'oauth-2025-04-20', Accept: 'application/json' },
@@ -203,6 +229,7 @@ export async function probe($: Engine, provider: Provider, command?: string): Pr
   const checkedAt = await $.clock.now()
   const base = { provider, checkedAt, windows: [], limitReached: false, source: null }
   if (command !== undefined || !isBuiltin(provider)) return probeCommand($, base, command)
+  if (provider === 'agy') return probeAgy($, base)
   const cred = provider === 'claude' ? await claudeCredential($, checkedAt) : await opencodeCredential($)
   if ('error' in cred) return { ...base, error: cred.error }
   const req = REQUESTS[provider]
@@ -221,6 +248,18 @@ export async function probe($: Engine, provider: Provider, command?: string): Pr
     return { ...base, ...parsed, error: null, source: cred.source }
   } catch {
     return { ...base, error: `response did not parse as JSON (endpoint changed?)` }
+  }
+}
+
+/** Antigravity: its CLI reads its own login, so ask it rather than its endpoint. */
+async function probeAgy($: Engine, base: Omit<OmhQuota, 'error'>): Promise<OmhQuota> {
+  const res = await $.process.run(['agy', 'usage', '--json'], { timeoutMs: 15_000 }).catch(err => ({ exitCode: -1, stdout: '', stderr: (err as Error).message }))
+  const why = res.stderr.trim().split('\n')[0] ?? ''
+  if (res.exitCode !== 0) return { ...base, error: `agy usage exited ${res.exitCode}${why ? `: ${why}` : ''} (is agy installed and logged in?)` }
+  try {
+    return { ...base, ...parseAgy(JSON.parse(res.stdout)), error: null, source: 'agy usage' }
+  } catch (err) {
+    return { ...base, error: `agy usage printed no quota (${(err as Error).message})` }
   }
 }
 
