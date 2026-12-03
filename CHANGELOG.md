@@ -1,49 +1,9 @@
 # Changelog
 
-## 0.5.0-beta4 — 2026-12-03
+## 0.5.0 — 2026-12-03
 
-### Added
-
-- **Antigravity (`agy`) workers, with quota.** A built-in `agy` agent (`herdr agent start --kind
-  agy`, status on herdr only) and two Gemini 4 Neon profiles (family `gemini`): `agy-gemini`
-  (medium) as a worker in deep, visual-engineering, writing, explore, quick and librarian, and
-  `agy-review` (high) in reviewer (after `claude-review`) and oracle. `agy` is a built-in quota
-  provider: it runs `agy usage --json` and counts each bucket's used share (weekly, 5-hour) against the threshold,
-  so `/omh quota` shows it and routing skips `agy` profiles when it runs out.
-
-### Changed
-
-- **The lead runs tests as background jobs.** The ulw prompt and the skill no longer send test
-  suites, builds and servers to a herdr pane or hc terminal; the lead runs them as a background
-  shell (`run_in_background` in Claude Code, a background `shell` in opencode) and reads the output
-  when it is told they finished.
-
-## 0.5.0-beta3 — 2026-11-29
-
-### Added
-
-- **Self-matching `pgrep -f` is refused.** A command runs inside a wrapper shell (`zsh -c '…'`,
-  `bash -c '…'`) whose command line holds the whole command, so `pgrep -f <pattern>` always finds
-  that shell: a wait loop on it never ends, and `pkill -f` kills the wrapper. Both hosts refuse
-  such a command before it runs (loops inside `sh -c` and `eval` included) and say how to wait
-  instead: the completion notice, a loop bounded by `timeout`, or a bracketed letter (`[p]ytest`).
-- **Shells a subagent leaves running are stopped (Claude Code).** A subagent that finishes with
-  its own background commands still running is sent back once to stop them, and whatever it
-  leaves is stopped with `TaskStop` when its run ends. In opencode, a subagent session that goes
-  idle with its own shells running is told once; the plugin API cannot stop a shell itself.
-
-### Changed
-
-- **One progress line for both hosts.** The status line, the panel and the opencode TUI footer
-  draw the same line from `core/progress.ts`: the run's name, progress, wave, active and reported
-  workers, alerts, and a quota hint when a provider is near or at its limit.
-- **Worker tabs are an even grid.** Panes fill columns first, then rows (4: 2×2, 9: 3×3), with
-  equal cells; a closed pane opens again in its place.
-- **Scout and check panes close when done.** Collecting or abandoning a scout tears its worker
-  down, and the lead is told to close the pane it ran tests and checks in once it has read the
-  result.
-
-## 0.5.0-beta2 — 2026-11-28
+0.5.0 gathers 0.5.0-beta1 to beta4: an opencode host beside Claude Code, several runs at once
+with a session bound to its run, Antigravity (`agy`) workers with quota, and fixes to quota reads.
 
 ### Added
 
@@ -64,71 +24,6 @@
 - **Portable core tests.** The host-neutral suites live in `core/tests/` and run with plain
   `bun test core/`, without `claude-code/testing`. `core/testing/fake-host.ts` is a complete
   `Engine` used by the core and Claude Code suites.
-
-### Changed
-
-- **One repo, three parts.** Host-neutral code is in `core/`, the shared skill and assets in
-  `skills/`, the Claude Code plugin in `claudecode/` (the marketplace source) and the opencode
-  plugin in `opencode/`. `bun scripts/sync.ts` copies `core/` and `skills/` into `claudecode/` and
-  generates its type contract; `bun scripts/sync.ts --check` fails when they drift. Edit `/core`
-  and `/skills`, then run the sync.
-- **The Claude Code marketplace install is unchanged**, now sourced from `./claudecode`; the
-  plugin copies remain committed so Claude Code installs a self-contained directory.
-
-### Fixed
-
-- **opencode state is per lead.** Every storage cell is keyed by
-  `sha256(omh + "\0" + root + "\0" + pane)` (or `sha256(omh + "\0" + root)` without a pane), so
-  two panes in one checkout, a main checkout and its worktrees, and separate projects served from
-  one opencode data directory never share bound runs, workers, wake sections, continue counters or
-  quota caches. Booting one lead no longer clears another's binding.
-- **Several opencode leads and one `.omh` across hosts.** A Claude Code lead and an opencode lead can
-  run side by side on one `.omh`; approving a run held by another live pane is refused without
-  `force`. In one pane the run can move Claude Code → opencode → Claude Code: `lead.json`'s pane
-  lets the new host bind without force, `reconcile` adopts the live worker, and the next settle wakes
-  the new lead. See [docs/opencode.md](docs/opencode.md#switching-hosts).
-- **Wake-ups get fresh ids.** Two settlements with identical text both reach
-  `session.synthetic`; a failed submit puts its sections back for the next flush. The lead session is
-  restored from `runs/<run>/lead.json` at boot, so a server restart does not strand a waiting wave.
-- **The `subagent` guard is live before a run is bound.** It matches CC's timing, maps opencode's
-  `general` agent to `general-purpose`, and strips a model the config does not route. `/ulw` lists
-  the `oc-subagent` kinds the config actually allows.
-- **Read-only synthetic messages do not start a model turn.** The compaction board and `/omh` answers
-  other than `approve` use `resume: false`.
-- **Lost child-session streams settle correctly.** An `oc-subagent` keeps polling `session.get`
-  while a dropped stream has no terminal outcome, recovers the real outcome when it appears, and only
-  aborts/removes the child if it gives up. A rejected prompt or failed subscribe removes the child
-  and drops its `running` status entry; the plugin dispose aborts the subscriptions.
-- **The opencode TUI is type-checked.** `solid-js`, `@opentui/solid` and `@opentui/core` are dev
-  dependencies at the versions opencode 2.4.2 ships, and the tsconfig includes `src/**/*.tsx`.
-
-- **`/omh` replies in the opencode TUI keep their tables.** Replies open in a wide, scrollable
-  dialog that renders markdown, instead of a plain-text alert that wrapped `/omh check`'s tables.
-
-### Known limits
-
-- **One opencode lead per server process.** The runtime is process-wide, so two opencode sessions
-  in one server share the lead; the latest `omh_*` call claims it. Run one `opencode` process per
-  pane/worktree lead for separate per-lead state.
-- **A restart keeps the old lead until the new session acts.** The lead session is restored from
-  `lead.json`; after the TUI opens a new session, run `/ulw`, `/omh approve` or an `omh_*` tool in
-  it (or continue the previous session) to move the lead.
-- **Run a lead with its own `opencode`, not a shared service.** `opencode serve --service` inherits
-  the environment of the pane that first started it; a service started from a worker stays dormant
-  for every project, and one started from a lead records the wrong pane.
-- **No pane outside herdr.** An opencode server that did not inherit `HERDR_PANE_ID` records
-  `lead.json` without a pane; wake-ups still work through the session.
-- **The file guard starts at the claim.** Edits are checked only after the session has run `/ulw`,
-  `/omh` or an `omh_*` tool and is bound to a run. The `subagent` guard is live from the claim, even
-  before a run is bound.
-- **opencode has no compact tool rows**, so `omh_*` results are capped at 12,000 characters.
-- **Plugin options do not fall back to `.omh/config.json`.** Apart from `backend`, they come only
-  from the plugin entry in `opencode.json`.
-
-## 0.5.0-beta1 — 2026-11-22
-
-### Added
-
 - **Several runs at once.** Each draft with a new `name` is its own run and earlier drafts stay;
   `/omh runs` lists them with their state, lead and root, and `/omh approve [<id>]` approves one by
   id or suffix.
@@ -162,9 +57,31 @@
   also lists every active run.
 - **Status capability routing.** Agents can declare `reports`, `min_version` and `version_cmd`;
   routing skips profiles whose agent cannot report status on the backend, and `/omh check` says why.
+- **Antigravity (`agy`) workers, with quota.** A built-in `agy` agent (`herdr agent start --kind
+  agy`, status on herdr only) and two Gemini 4 Neon profiles (family `gemini`): `agy-gemini`
+  (medium) as a worker in deep, visual-engineering, writing, explore, quick and librarian, and
+  `agy-review` (high) in reviewer (after `claude-review`) and oracle. `agy` is a built-in quota
+  provider: it runs `agy usage --json` and counts each bucket's used share (weekly, 5-hour) against the threshold,
+  so `/omh quota` shows it and routing skips `agy` profiles when it runs out.
+- **Self-matching `pgrep -f` is refused.** A command runs inside a wrapper shell (`zsh -c '…'`,
+  `bash -c '…'`) whose command line holds the whole command, so `pgrep -f <pattern>` always finds
+  that shell: a wait loop on it never ends, and `pkill -f` kills the wrapper. Both hosts refuse
+  such a command before it runs (loops inside `sh -c` and `eval` included) and say how to wait
+  instead: the completion notice, a loop bounded by `timeout`, or a bracketed letter (`[p]ytest`).
+- **Shells a subagent leaves running are stopped (Claude Code).** A subagent that finishes with
+  its own background commands still running is sent back once to stop them, and whatever it
+  leaves is stopped with `TaskStop` when its run ends. In opencode, a subagent session that goes
+  idle with its own shells running is told once; the plugin API cannot stop a shell itself.
 
 ### Changed
 
+- **One repo, three parts.** Host-neutral code is in `core/`, the shared skill and assets in
+  `skills/`, the Claude Code plugin in `claudecode/` (the marketplace source) and the opencode
+  plugin in `opencode/`. `bun scripts/sync.ts` copies `core/` and `skills/` into `claudecode/` and
+  generates its type contract; `bun scripts/sync.ts --check` fails when they drift. Edit `/core`
+  and `/skills`, then run the sync.
+- **The Claude Code marketplace install is unchanged**, now sourced from `./claudecode`; the
+  plugin copies remain committed so Claude Code installs a self-contained directory.
 - **`statusline/omh-wave` finds its run by `lead.json`**: the newest not-closed run whose `root`
   is the current git toplevel; otherwise it falls back to the summary. A finished run's status is
   removed, so it then falls back too.
@@ -174,9 +91,47 @@
 - **The approvals poll returns early** when no drop file can be claimed.
 - **Dispatch reuses only workers whose cwd is this checkout's root**, so a worker left in another
   checkout is not given tasks. Teardown and reconcile still own it.
+- **The lead runs tests as background jobs.** The ulw prompt and the skill no longer send test
+  suites, builds and servers to a herdr pane or hc terminal; the lead runs them as a background
+  shell (`run_in_background` in Claude Code, a background `shell` in opencode) and reads the output
+  when it is told they finished.
+- **One progress line for both hosts.** The status line, the panel and the opencode TUI footer
+  draw the same line from `core/progress.ts`: the run's name, progress, wave, active and reported
+  workers, alerts, and a quota hint when a provider is near or at its limit.
+- **Worker tabs are an even grid.** Panes fill columns first, then rows (4: 2×2, 9: 3×3), with
+  equal cells; a closed pane opens again in its place.
+- **Scout and check panes close when done.** Collecting or abandoning a scout tears its worker
+  down, and the lead is told to close the pane it ran tests and checks in once it has read the
+  result.
 
 ### Fixed
 
+- **opencode state is per lead.** Every storage cell is keyed by
+  `sha256(omh + "\0" + root + "\0" + pane)` (or `sha256(omh + "\0" + root)` without a pane), so
+  two panes in one checkout, a main checkout and its worktrees, and separate projects served from
+  one opencode data directory never share bound runs, workers, wake sections, continue counters or
+  quota caches. Booting one lead no longer clears another's binding.
+- **Several opencode leads and one `.omh` across hosts.** A Claude Code lead and an opencode lead can
+  run side by side on one `.omh`; approving a run held by another live pane is refused without
+  `force`. In one pane the run can move Claude Code → opencode → Claude Code: `lead.json`'s pane
+  lets the new host bind without force, `reconcile` adopts the live worker, and the next settle wakes
+  the new lead. See [docs/opencode.md](docs/opencode.md#switching-hosts).
+- **Wake-ups get fresh ids.** Two settlements with identical text both reach
+  `session.synthetic`; a failed submit puts its sections back for the next flush. The lead session is
+  restored from `runs/<run>/lead.json` at boot, so a server restart does not strand a waiting wave.
+- **The `subagent` guard is live before a run is bound.** It matches CC's timing, maps opencode's
+  `general` agent to `general-purpose`, and strips a model the config does not route. `/ulw` lists
+  the `oc-subagent` kinds the config actually allows.
+- **Read-only synthetic messages do not start a model turn.** The compaction board and `/omh` answers
+  other than `approve` use `resume: false`.
+- **Lost child-session streams settle correctly.** An `oc-subagent` keeps polling `session.get`
+  while a dropped stream has no terminal outcome, recovers the real outcome when it appears, and only
+  aborts/removes the child if it gives up. A rejected prompt or failed subscribe removes the child
+  and drops its `running` status entry; the plugin dispose aborts the subscriptions.
+- **The opencode TUI is type-checked.** `solid-js`, `@opentui/solid` and `@opentui/core` are dev
+  dependencies at the versions opencode 2.4.2 ships, and the tsconfig includes `src/**/*.tsx`.
+- **`/omh` replies in the opencode TUI keep their tables.** Replies open in a wide, scrollable
+  dialog that renders markdown, instead of a plain-text alert that wrapped `/omh check`'s tables.
 - **Worker ownership is recorded.** Worker files carry a `lead` field (the session's pane address,
   `leadId()`); `ownsWorker` then matches on it alone, so a worker started in a subfolder (`cwd`) or
   left over from an earlier run is still its lead's.
@@ -202,15 +157,39 @@
   sent, and a wave table is rebuilt from the live state.
 - **A new `no-status-report` diagnosis** for an agent that never reports status on hc, with a hint
   to upgrade it (senpi needs ≥ 2026.11.21 on hc).
-
 - **The worker prompt spells out the handoff**: the brief path, the `result.md` to write and the
   one-line `DONE <path>` / `BLOCKED <reason>` reply (a subagent's final reply is its report). Closed
   runs leave `.omh/status.json`; `omh-wave --runs` reads the summary in a bound checkout and honours
   `OMH_DIR`. Compatibility code for older versions is removed (the legacy `.omh/plan.md` draft,
   workers without `lead`, the `worktree` config warning).
+- **Quota reads that fail keep the last good numbers.** A failed read (a 429, a network error)
+  keeps the previous windows for up to an hour, marked stale in `/omh quota`; a provider that
+  answers 429 is not asked again for 5 minutes, even by `/omh quota`. `/omh check` reads the
+  cached quota instead of forcing a fresh read.
+- **Quota with per-model groups shows every window.** `/omh quota` and `/omh check` list all of a
+  provider's windows (agy with several model groups showed "no usage windows"); the status hint,
+  the board and the opencode TUI count scoped windows too. Routing still judges each profile only
+  by the windows of its own model.
 
 ### Known limits
 
+- **One opencode lead per server process.** The runtime is process-wide, so two opencode sessions
+  in one server share the lead; the latest `omh_*` call claims it. Run one `opencode` process per
+  pane/worktree lead for separate per-lead state.
+- **A restart keeps the old lead until the new session acts.** The lead session is restored from
+  `lead.json`; after the TUI opens a new session, run `/ulw`, `/omh approve` or an `omh_*` tool in
+  it (or continue the previous session) to move the lead.
+- **Run a lead with its own `opencode`, not a shared service.** `opencode serve --service` inherits
+  the environment of the pane that first started it; a service started from a worker stays dormant
+  for every project, and one started from a lead records the wrong pane.
+- **No pane outside herdr.** An opencode server that did not inherit `HERDR_PANE_ID` records
+  `lead.json` without a pane; wake-ups still work through the session.
+- **The file guard starts at the claim.** Edits are checked only after the session has run `/ulw`,
+  `/omh` or an `omh_*` tool and is bound to a run. The `subagent` guard is live from the claim, even
+  before a run is bound.
+- **opencode has no compact tool rows**, so `omh_*` results are capped at 12,000 characters.
+- **Plugin options do not fall back to `.omh/config.json`.** Apart from `backend`, they come only
+  from the plugin entry in `opencode.json`.
 - Two leads in one checkout share its files and its status line (it shows the most recent binding
   in that root). Nothing guards against it.
 - Without a lead identity (outside herdr/hc) no `lead` is recorded and `current-run` is shared.
