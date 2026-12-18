@@ -27,7 +27,7 @@
   "subagent": { "launch": "subagent", "host": "claudecode" },
   "opencode": { "launch": "command", "command": ["opencode"], "detect_as": "opencode", "bin": "opencode",
                 "reports": ["herdr"], "version_cmd": ["opencode", "--version"] },
-  "agy":      { "launch": "herdr-kind", "kind": "agy", "bin": "agy", "reports": ["herdr"], "version_cmd": ["agy", "--version"],
+  "agy":      { "launch": "herdr-kind", "kind": "agy", "bin": "agy", "reports": ["herdr", "hc"], "version_cmd": ["agy", "--version"],
                 "background": ["· \\d+ task\\(s\\)"],
                 "args": ["--settings", "{\"trustedWorkspaces\":[\"{cwd}\"],\"permissions\":{\"allow\":[\"write_file({omh_dir})\"]}}"] },
   "oc-subagent": { "launch": "subagent", "host": "opencode", "kind": "general", "model": "opencode-go/deepseek-v4.1-flash" }

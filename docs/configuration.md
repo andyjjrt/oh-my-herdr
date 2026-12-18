@@ -198,7 +198,7 @@ The built-in config blends subagents (`◆`) and pane workers like this (first u
 A few built-in notes:
 - **In opencode:** Claude Code subagent profiles are automatically hidden, so categories fall through to their pane profiles.
 - **opencode as a worker:** The default config includes an `opencode` pane profile (launched with `OMH_ROLE=worker`), though no category uses it by default. Add `"opencode"` to any category to enable it. (Reports status on `herdr` only, so it's skipped on the `hc` backend.)
-- **Antigravity (`agy-*`):** `agy-gemini` (medium) and `agy-review` (high) run `agy` on Gemini 4 Neon (`family: "gemini"`) in herdr panes. When a Claude profile writes code, reviews naturally route to `agy-review` for a different model family. They report status on `herdr` only (skipped on `hc`), and read quota via `agy usage --json` ([quota.md](quota.md)).
+- **Antigravity (`agy-*`):** `agy-gemini` (medium) and `agy-review` (high) run `agy` on Gemini 4 Neon (`family: "gemini"`) in worker panes. When a Claude profile writes code, reviews naturally route to `agy-review` for a different model family. They report status on both `herdr` and `hc` (agy emits OSC 7501), and read quota via `agy usage --json` ([quota.md](quota.md)).
 
 ### The lead's own subagents
 

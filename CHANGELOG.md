@@ -45,6 +45,9 @@
 - **False `idle-no-result` for agy workers** waiting on their own background commands. They are left
   alone for up to 10 minutes (`background`, `background_seconds` per agent), then reported as
   `background-running`.
+- **agy workers skipped on the hc backend.** The built-in `agy` agent was declared as reporting status
+  on herdr only, so routing passed over `agy-*` profiles under hc. agy emits OSC 7501, so it now
+  lists `hc` too.
 - **Lead not woken for a repeated outcome.** A task or scout dispatched again that came back in the same
   state as before did not wake the lead.
 - **Wave settled too early.** A draft `result.md` from a worker still running counted as reported.
