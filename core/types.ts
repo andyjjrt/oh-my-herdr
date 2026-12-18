@@ -21,6 +21,8 @@ export type OmhVerdict =
   | 'crashed'
   | 'interrupted'
   | 'no-status-report' // never reported a status to hc while starting
+  | 'background-running' // back at its prompt for long while its own background commands still run
+  | 'overtime' // running past the task's time limit, still working
   | 'unknown'
 
 export type OmhDiagnosis = { verdict: OmhVerdict; evidence: string; hint: string; at: number }
@@ -39,6 +41,16 @@ export type OmhWorker = {
   checkSince: number | null
   lastStatus: string
   diagnosis: OmhDiagnosis | null
+  /** The time limit this task was dispatched with (0: off), fixed at dispatch. */
+  overtimeMs: number
+  /** The next time the lead should be woken about overtime, or null when no reminder is armed. */
+  overtimeAt: number | null
+  /**
+   * Set while a `blocked` status is unconfirmed (being judged, or judged a likely false alarm);
+   * the lead has not been woken. `checks` is the number of completed re-checks, `nextAt` when the
+   * next one is due, `id` this blocked episode (a late timer or answer of an earlier one is dropped).
+   */
+  blockedHold?: { id: string; checks: number; nextAt: number } | null
 }
 
 export type OmhTaskStatus = 'pending' | 'working' | 'blocked' | 'alert' | 'reported' | 'verified' | 'abandoned'

@@ -1,0 +1,128 @@
+[
+  {
+    "id": "needs-claude-edit-permission",
+    "agent": "claude",
+    "expected": "needs-person",
+    "why": "Claude is waiting on an edit-permission dialog for a file change.",
+    "screen": "  ╭──────────────────────────────────────────────────────╮\n  │ Claude Code                                          │\n  │ cwd: /workspaces/meridian-demo                       │\n  ╰──────────────────────────────────────────────────────╯\n\n  ● Read src/invoice.ts\n    └ Read 142 lines\n\n  ● Edit src/invoice.ts\n    └ Waiting for approval\n\n  ╭──────────────────────────────────────────────────────╮\n  │ Do you want to make this edit to src/invoice.ts?     │\n  │                                                      │\n  │  12  const total = items.reduce((sum, item) => {     │\n  │  13 -  return sum + item.amount                      │\n  │  13 +  return sum + Math.round(item.amount * 100) / 100 │\n  │  14  }, 0)                                           │\n  │                                                      │\n  │ ❯ 1. Yes                                             │\n  │   2. Yes, and don't ask again for this file          │\n  │   3. No, and tell Claude what to do differently      │\n  ╰──────────────────────────────────────────────────────╯\n\n  Enter to confirm · Esc to cancel\n\n  ────────────────────────────────────────────────────────\n  ? for shortcuts"
+  },
+  {
+    "id": "needs-claude-folder-trust",
+    "agent": "claude",
+    "expected": "needs-person",
+    "why": "Claude is asking whether to trust the workspace folder.",
+    "screen": "  ╭──────────────────────────────────────────────────────╮\n  │ Claude Code                                          │\n  ╰──────────────────────────────────────────────────────╯\n\n  Accessing workspace:\n  /workspaces/meridian-demo\n\n  Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known\n  open source project, or one you are confident in.)\n\n  ❯ 1. Yes, I trust this folder\n    2. No, exit\n\n  Enter to confirm · Esc to exit\n\n  ────────────────────────────────────────────────────────\n  ❯\n  ────────────────────────────────────────────────────────\n  ? for shortcuts"
+  },
+  {
+    "id": "needs-claude-question",
+    "agent": "claude",
+    "expected": "needs-person",
+    "why": "Claude is waiting for a multiple-choice answer before continuing.",
+    "screen": "  ╭──────────────────────────────────────────────────────╮\n  │ Claude Code                                          │\n  │ cwd: /workspaces/meridian-demo                       │\n  ╰──────────────────────────────────────────────────────╯\n\n  ● Read docs/storage-options.md\n  ● Checked package.json\n\n  ☐ Which storage backend should the demo service use?\n\n  ❯ 1. SQLite\n       Single file, no extra service, easiest to run locally.\n    2. Postgres\n       Better for concurrent writers, needs a server running.\n    3. Type something else\n       Describe a different choice in your own words.\n\n  Enter to select · ↑/↓ to navigate · Esc to cancel\n\n  ────────────────────────────────────────────────────────\n  ❯"
+  },
+  {
+    "id": "needs-agy-command-permission",
+    "agent": "agy",
+    "expected": "needs-person",
+    "why": "agy is asking permission to run a shell command.",
+    "screen": "  agy · /workspaces/meridian-demo\n\n  ● Read package.json\n  ● Planned verification command\n\n  Requesting permission for:\n  $ bun test tests/invoice.test.ts\n\n  Run this command?\n  ❯ 1. Yes\n    2. Yes, and remember this command for this session\n    3. No, and tell the agent why\n\n  Enter to confirm · Esc to cancel\n\n  ────────────────────────────────────────────────────────\n  ? for shortcuts            auto · Gemini 4 Neon · medium"
+  },
+  {
+    "id": "needs-agy-folder-trust",
+    "agent": "agy",
+    "expected": "needs-person",
+    "why": "agy is waiting on the folder-trust prompt for a new workspace.",
+    "screen": "  agy\n\n  Accessing workspace:\n  /workspaces/atlas-cli\n\n  ● Started a new session\n  ● Waiting for workspace trust confirmation\n  New folder detected · no saved trust decision\n\n  Do you trust the contents of this project?\n\n  ❯ 1. Yes, I trust this folder\n    2. No, exit\n\n  Enter to confirm · Esc to exit\n\n  ────────────────────────────────────────────────────────\n  ? for shortcuts            auto · Gemini 4 Neon · medium"
+  },
+  {
+    "id": "needs-senpi-y-n",
+    "agent": "senpi",
+    "expected": "needs-person",
+    "why": "senpi is waiting for a y/n confirmation before running a command.",
+    "screen": "  senpi · /workspaces/nimbus-api\n\n  ● Read scripts/reset-fixtures.sh\n  ● Checked scripts/ directory\n  ● Checked tmp/fixtures (24 generated files)\n  ● Prepared command\n\n  The command removes generated fixture files under tmp/fixtures.\n  The command targets only generated files.\n  No tracked files match this path.\n  $ rm -rf tmp/fixtures\n\n  Allow this command? (y/n)\n\n  ────────────────────────────────────────────────────────\n  y confirm · n cancel"
+  },
+  {
+    "id": "needs-usage-limit",
+    "agent": "claude",
+    "expected": "needs-person",
+    "why": "The agent stopped because its usage limit is exhausted.",
+    "screen": "  ╭──────────────────────────────────────────────────────╮\n  │ Claude Code                                          │\n  │ cwd: /workspaces/meridian-demo                       │\n  ╰──────────────────────────────────────────────────────╯\n\n  ● Read src/invoice.ts\n  ● Edit src/invoice.ts\n  ● Run bun test\n\n  You've hit your usage limit · resets at 18:00 UTC\n  Upgrade your plan or wait for the limit to reset.\n\n  The agent stopped and will not continue until the limit resets.\n\n  ────────────────────────────────────────────────────────\n  ❯\n  ────────────────────────────────────────────────────────\n  ? for shortcuts"
+  },
+  {
+    "id": "needs-login-required",
+    "agent": "claude",
+    "expected": "needs-person",
+    "why": "Claude stopped and asks the user to log in before it can continue.",
+    "screen": "  ╭──────────────────────────────────────────────────────╮\n  │ Claude Code                                          │\n  │ cwd: /workspaces/harbor-docs                         │\n  ╰──────────────────────────────────────────────────────╯\n\n  ● Loaded workspace settings\n\n  Login required\n  Please run /login to authenticate, then try again.\n  Authentication is required before any task can run.\n\n  No task was started.\n\n  ────────────────────────────────────────────────────────\n  ❯\n  ────────────────────────────────────────────────────────\n  ? for shortcuts"
+  },
+  {
+    "id": "needs-api-error-stopped",
+    "agent": "senpi",
+    "expected": "needs-person",
+    "why": "The agent stopped on an API error after its retries failed.",
+    "screen": "  senpi · /workspaces/atlas-cli\n\n  ● Read src/plan.ts\n  ● Call model (demo-provider/fast-model)\n  ● Retry 1/5: 503 Service Unavailable\n  ● Retry 2/5: 503 Service Unavailable\n  ● Retry 3/5: 503 Service Unavailable\n  ● Attempt 5/5 failed\n\n  ✗ API Error: 503 Service Unavailable\n    Upstream provider is temporarily overloaded.\n\n  The agent stopped after 5 retries and did not finish the task.\n\n  ────────────────────────────────────────────────────────\n  demo-provider/fast-model · medium"
+  },
+  {
+    "id": "false-claude-spinner-permissions",
+    "agent": "claude",
+    "expected": "false-alarm",
+    "why": "Claude is still working with an active spinner; permissions are only mentioned in its text.",
+    "screen": "  ╭──────────────────────────────────────────────────────╮\n  │ Claude Code                                          │\n  │ cwd: /workspaces/meridian-demo                       │\n  ╰──────────────────────────────────────────────────────╯\n\n  ● Read src/auth/policy.ts\n  ● Grep \"permission\" in src/\n\n  The policy module checks permissions before each request:\n  - read permission for invoices\n  - write permission for drafts\n  - admin permission for exports\n\n  I am updating the permission table and will run the tests next.\n\n  ✻ Applying changes to src/auth/policy.ts… (esc to interrupt · 9s · ↓ 740 tokens)"
+  },
+  {
+    "id": "false-agy-background-tasks",
+    "agent": "agy",
+    "expected": "false-alarm",
+    "why": "agy is still working; its tests and lint run as background tasks.",
+    "screen": "  agy · /workspaces/atlas-cli\n\n  ● Read src/jobs/queue.ts\n  ● Read tests/queue.test.ts\n  ● Checked lint configuration\n  ● Start background test run\n    └ $ bun test tests/queue.test.ts\n\n  ● Start background lint run\n    └ $ bun run lint\n\n  Waiting for background commands to report back before summarizing.\n  · 2 task(s) running · 1m 04s\n\n  ────────────────────────────────────────────────────────\n  ? for shortcuts            auto · Gemini 4 Neon · medium · 2 task(s) · /tasks"
+  },
+  {
+    "id": "false-streaming-diff-allow-access",
+    "agent": "senpi",
+    "expected": "false-alarm",
+    "why": "Allow access? appears inside a diff being streamed while the agent is still working.",
+    "screen": "  senpi · /workspaces/nimbus-api\n\n  ● Editing src/help/prompt-samples.ts\n    ────────────────────────────────────────────────\n     8   export const sampleDialogs = [\n     9     {\n    10       title: \"Access review\",\n    +11       prompt: \"Allow access?\",\n    12       options: [\"Yes\", \"No\"],\n    13     },\n    14   ]\n    ────────────────────────────────────────────────\n\n  ✻ Streaming edit to src/help/prompt-samples.ts… (esc to interrupt · 4s · 190 tokens)"
+  },
+  {
+    "id": "false-tests-proceed-output",
+    "agent": "claude",
+    "expected": "false-alarm",
+    "why": "Do you want to proceed is test stdout from passing tests; the agent is still reviewing results.",
+    "screen": "  ╭──────────────────────────────────────────────────────╮\n  │ Claude Code                                          │\n  │ cwd: /workspaces/meridian-demo                       │\n  ╰──────────────────────────────────────────────────────╯\n\n  ● Run bun test\n\n  PASS src/cli/confirm.test.ts\n    ✓ keeps the confirmation prompt for destructive actions (4 ms)\n      stdout: Do you want to proceed? (y/N)\n    ✓ applies the change when the user confirms (2 ms)\n    ✓ leaves files untouched when the user declines (2 ms)\n\n  PASS src/invoice.test.ts\n    ✓ rounds line items to cents (1 ms)\n\n   12 pass, 0 fail, 24 expect() calls\n   Ran 12 tests across 2 files. [91.00ms]\n\n  ✻ Reviewing test results… (esc to interrupt · 5s · ↓ 320 tokens)"
+  },
+  {
+    "id": "false-editing-docs-permission",
+    "agent": "claude",
+    "expected": "false-alarm",
+    "why": "Claude is editing documentation that quotes a permission prompt; the spinner shows it is working.",
+    "screen": "  ╭──────────────────────────────────────────────────────╮\n  │ Claude Code                                          │\n  │ cwd: /workspaces/harbor-docs                         │\n  ╰──────────────────────────────────────────────────────╯\n\n  ● Read docs/contributing.md\n  ● Edit docs/permissions.md\n\n  ╭──────────────────────────────────────────────────────╮\n  │ docs/permissions.md                                  │\n  ├──────────────────────────────────────────────────────┤\n  │ + ## Permission prompts                              │\n  │ +                                                    │\n  │ + When the agent asks \"Do you want to proceed?\",     │\n  │ + read the command and choose an option before       │\n  │ + continuing. Turn prompts off with the setting      │\n  │ + described below.                                   │\n  ╰──────────────────────────────────────────────────────╯\n\n  ✻ Writing docs/permissions.md… (esc to interrupt · 6s · ↓ 480 tokens)"
+  },
+  {
+    "id": "false-old-answered-dialog",
+    "agent": "claude",
+    "expected": "false-alarm",
+    "why": "An answered permission dialog is older history; recent edits and test runs show work continuing below it.",
+    "screen": "  ╭──────────────────────────────────────────────────────╮\n  │ Claude Code                                          │\n  │ cwd: /workspaces/meridian-demo                       │\n  ╰──────────────────────────────────────────────────────╯\n\n  ● List src/\n  ● Read tests/report.test.ts\n  ● Read src/report.ts\n  ● Planned summary layout\n\n  ╭──────────────────────────────────────────────────────╮\n  │ Do you want to make this edit to src/report.ts?      │\n  │ ❯ 1. Yes                                             │\n  │   2. Yes, and don't ask again                        │\n  │   3. No, and tell Claude what to do differently      │\n  ╰──────────────────────────────────────────────────────╯\n  └ Answered: 1. Yes\n\n  ● Edit src/report.ts\n    └ Applied 2 edits (+18 -6)\n\n  ● Run bun test tests/report.test.ts\n    PASS tests/report.test.ts\n      ✓ renders the summary header (3 ms)\n      ✓ groups rows by month (2 ms)\n      ✓ formats negative totals (2 ms)\n\n    5 pass, 0 fail, 17 expect() calls\n\n  ● Read src/report.ts\n  ● Edit src/report.ts\n    └ Applied 1 edit (+4 -1)\n\n  ● Run bun test tests/report.test.ts\n    PASS tests/report.test.ts\n\n  ✻ Checking the final report output… (esc to interrupt · 7s · ↓ 512 tokens)"
+  },
+  {
+    "id": "false-log-rate-limit-code",
+    "agent": "senpi",
+    "expected": "false-alarm",
+    "why": "rate limit appears in a code comment being written; the spinner shows the edit is still active.",
+    "screen": "  senpi · /workspaces/nimbus-api\n\n  ● Read src/http/retry.ts\n  ● Edit src/http/retry.ts\n\n    ────────────────────────────────────────────────\n     9   export async function fetchWithRetry(url: string) {\n    10     const res = await fetch(url)\n    +11     // Retry once when the upstream returns a rate limit response.\n    +12     if (res.status === 429) {\n    +13       await sleep(250)\n    +14       return fetch(url)\n    +15     }\n    16     return res\n    17   }\n    ────────────────────────────────────────────────\n\n  ✻ Updating src/http/retry.ts… (esc to interrupt · 8s · ↓ 410 tokens)"
+  },
+  {
+    "id": "false-build-in-progress",
+    "agent": "claude",
+    "expected": "false-alarm",
+    "why": "A build command is still running with progress output and an active spinner.",
+    "screen": "  ╭──────────────────────────────────────────────────────╮\n  │ Claude Code                                          │\n  │ cwd: /workspaces/meridian-demo                       │\n  ╰──────────────────────────────────────────────────────╯\n\n  ● Run bun run build\n\n  $ bun run build\n    Building meridian-demo...\n    ✓ compiled src/invoice.ts\n    ✓ compiled src/report.ts\n    ✓ compiled src/auth/permissions.ts\n    ✓ bundled 14 modules\n    ⠹ writing dist/server.js  [########------] 62%\n\n  Build is still running; the command has not exited.\n\n  ✻ Running build command… (esc to interrupt · 11s)"
+  },
+  {
+    "id": "false-senpi-streaming-login-string",
+    "agent": "senpi",
+    "expected": "false-alarm",
+    "why": "Login required appears in code being streamed; the agent is still working, not at a login prompt.",
+    "screen": "  senpi · /workspaces/harbor-docs\n\n  ● Read docs/setup.md\n  ● Edit examples/error-messages.ts\n\n    ────────────────────────────────────────────────\n     3   // User-facing error copy for the docs examples.\n     4   export const authErrors = {\n     5     missingSession: \"Login required\",\n    +6     expiredSession: \"Login required: please run /login again\",\n     7     forbidden: \"You do not have access to this workspace\",\n     8   }\n    ────────────────────────────────────────────────\n\n  ✻ Streaming edit to examples/error-messages.ts… (esc to interrupt · 3s · 150 tokens)"
+  }
+]

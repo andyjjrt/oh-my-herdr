@@ -24,11 +24,11 @@ const RUN = '20261121-feat'
 const WT = '/work.worktrees/feat' // a worktree the user made
 
 /** The disk, and the processes: `calls` records every argv, `git` answers by its tail. */
-function world(on: any, mem: Mem, opts: { hc?: (argv: string[]) => Run | undefined; lists?: string[] } = {}) {
+function world(on: any, mem: Mem, opts: { hc?: (argv: string[]) => Run | undefined; lists?: string[]; config?: unknown } = {}) {
   const ASSET = /\/skills\/oh-my-herdr\/assets\/(agents|config\.default)\.json$/
   const asset = (p: string) => {
     const m = ASSET.exec(p)?.[1]
-    return m === undefined ? undefined : JSON.stringify(m === 'agents' ? AGENTS : CONFIG)
+    return m === undefined ? undefined : JSON.stringify(m === 'agents' ? AGENTS : (opts.config ?? CONFIG))
   }
   const dirOf = (p: string) => [...mem.keys()].some(k => k.startsWith(`${p.replace(/\/$/, '')}/`))
   on('fs.read', (_$: any, e: any) => {
@@ -530,6 +530,48 @@ describe('bugs found in this run', () => {
     }
   })
 
+  /** A bound lead whose run is closed from another session: the poll raises one wake-up. `sent` starts empty. */
+  async function closedElsewhere($: any, on: any, session: { status: string }, before: () => Promise<unknown>) {
+    const mem = fresh()
+    world(on, mem)
+    const sent = prompts(on)
+    on('session.info', () => ({ value: { transcriptPath: '', state: { status: session.status } } }))
+    on('turn.start', (_$: any, e: any) => ({ turnId: e.turnId }))
+    on('turn.complete', (_$: any, e: any) => ({ text: e.answer }))
+    const clock = await lead($, on)
+    await tool($, { action: 'draft', name: 'feat', markdown: '# Feature' })
+    await omh($, 'approve')
+    await clock.settle()
+    sent.length = 0
+    await before()
+    mem.set(`${OMH_DIR}/runs/${RUN}/closed.json`, '{}')
+    await clock.advance(20_000)
+    return { sent, clock }
+  }
+  const complete = ($: any, o: Record<string, unknown>) => $.turn.complete({ turnId: 't1', answer: '', reason: 'answer', durationMs: 1, ...o })
+
+  test('a wake-up raised during the lead\'s turn is sent when that turn ends, not a subagent\'s', async ($, on) => {
+    const { sent, clock } = await closedElsewhere($, on, { status: 'busy' }, () => $.turn.start({ turnId: 't1', text: 'go' } as never))
+    expect(sent).toEqual([])
+    await complete($, { agentId: 'sub' })
+    await clock.advance(6_000)
+    expect(sent).toEqual([])
+    await complete($, { reason: 'aborted' })
+    await clock.advance(2_000)
+    expect(sent).toHaveLength(1)
+    expect(sent[0]).toContain('closed from another session')
+  })
+
+  test('a session busy with a background agent between turns holds no wake-up', async ($, on) => {
+    const { sent } = await closedElsewhere($, on, { status: 'busy' }, async () => undefined)
+    expect(sent).toHaveLength(1)
+  })
+
+  test('a turn whose end was never heard holds no wake-up once the session is idle', async ($, on) => {
+    const { sent } = await closedElsewhere($, on, { status: 'idle' }, () => $.turn.start({ turnId: 't1', text: 'go' } as never))
+    expect(sent).toHaveLength(1)
+  })
+
   test('startup that timed out with no status report on hc is diagnosed as no-status-report', () => {
     const d = diagnose({ agent: 'senpi', phase: 'blocked', screen: 'Update Available\n', hasResult: false, quotaExhausted: null, neverReported: true, at: 1 })
     expect(d.verdict).toBe('no-status-report')
@@ -554,6 +596,43 @@ function herdrAnswers(gone: string[] = []) {
     return { exitCode: 0, stdout: '{}' }
   }
 }
+
+describe('overtime (time gate)', () => {
+  test('a worker past its limit wakes the lead; extend suppresses the next reminder until the new due', async ($, on) => {
+    const mem = fresh()
+    // herdr reports the worker `working` from here on (the watcher would, in a real pane).
+    const answers = herdrAnswers()
+    world(on, mem, {
+      config: { ...CONFIG, max_task_minutes: 1 },
+      hc: argv => (argv[0] === 'herdr' && argv[1] === 'agent' && argv[2] === 'get' ? { exitCode: 0, stdout: JSON.stringify({ result: { agent: { agent_status: 'working' } } }) } : answers(argv)),
+    })
+    const sent = prompts(on)
+    const clock = await lead($, on)
+    await tool($, { action: 'draft', name: 'feat', markdown: '# Feature' })
+    await omh($, 'approve')
+    await clock.settle()
+    await tool($, { action: 'plan', plan: PLAN })
+    const out = await tool($, { task: 'T1', intent: 'implement', rationale: 'x', brief: 'do it' }, 'omh_dispatch')
+    expect(out).toContain('dispatched T1')
+    // recheck reads herdr's `working` and moves the worker to running; without it the stall timer would win at 30 s.
+    expect(await tool($, { action: 'recheck', task: 'T1' })).toContain('running')
+    await clock.advance(61_000)
+    await clock.settle()
+    // The wake-up is debounced 1.5 s after the alert at the 60 s mark.
+    await clock.advance(2_000)
+    await clock.settle()
+    expect(sent.some(t => t.includes('overtime'))).toBe(true)
+    sent.length = 0
+    const ext = await tool($, { action: 'extend', task: 'T1', minutes: 5 })
+    expect(ext).toContain('next check at')
+    await clock.advance(120_000)
+    await clock.settle()
+    expect(sent.some(t => t.includes('overtime'))).toBe(false)
+    await clock.advance(200_000)
+    await clock.settle()
+    expect(sent.some(t => t.includes('overtime'))).toBe(true)
+  })
+})
 
 describe('two leads, one .omh', () => {
   test('B2: dispatch reuses its own free worker, never another lead\'s', async ($, on) => {

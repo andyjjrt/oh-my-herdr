@@ -47,6 +47,7 @@ export type EnvName =
   | 'OPENCODE_API_KEY'
   | 'SENPI_CODING_AGENT_DIR'
   | 'PI_CODING_AGENT_DIR'
+  | 'TYPESAFE_API_KEY'
 
 /** A value kept by the host across hook dispatches (and, for atoms, hot reloads). */
 export type Cell<T> = { get: () => Promise<T>; set: (fn: (old: T) => T) => Promise<T> }
@@ -177,6 +178,8 @@ export type Engine = {
   session: {
     append: (args: SessionAppendArgs) => Promise<unknown>
     messages: () => Promise<SessionMessage[]>
+    /** Whether the lead is in the middle of its own turn, so a wake-up would only wait in a queue. Absent: not known. */
+    busy?: () => Promise<boolean>
   }
   state: {
     run: Cell<OmhRunView | null>

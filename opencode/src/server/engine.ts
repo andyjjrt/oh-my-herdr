@@ -45,6 +45,7 @@ export const ENV_NAMES: readonly EnvName[] = [
   'OPENCODE_API_KEY',
   'SENPI_CODING_AGENT_DIR',
   'PI_CODING_AGENT_DIR',
+  'TYPESAFE_API_KEY',
 ]
 
 /** Snapshot every variable core may read. opencode's server may outlive the pane it was started from. */

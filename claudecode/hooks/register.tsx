@@ -3,9 +3,9 @@
 
 import type { EngineInterface, Register } from 'claude-code'
 
-import { approveRun, check, closeRun, closeTask, collect, dispatch, draftPlan, finishRun, listRuns, passGate, planFile, pollApprovals, quotaReport, recheckTask, spawn, status, teardown, writePlan, type Answer } from '../core/actions'
+import { approveRun, check, closeRun, closeTask, collect, dispatch, draftPlan, extendTask, finishRun, listRuns, passGate, planFile, pollApprovals, quotaReport, recheckTask, spawn, status, teardown, writePlan, type Answer } from '../core/actions'
 import { BOARD_ID, boardView } from './lib/board'
-import { bind, readEnv } from './lib/engine'
+import { bind, leadTurn, readEnv } from './lib/engine'
 import { Paths } from '../core/files'
 import { ownerOf, relativeTo } from '../core/guards'
 import { agentCallRule, kindText, routedSubagents } from '../core/config'
@@ -58,12 +58,13 @@ const TOOLS = [
       '"plan": only after plan.md is approved, save the current run\'s plan.json derived from it (goal; waves with id, gate and tasks; each task id, title, intent, category, owns[], deps[]); tasks in one wave must not own the same files, and category is a routing name from the config, not the intent. A rejected plan can be fixed and sent again; a different plan.md needs a new draft and approval.',
       '"verified" / "abandon": close a task with a one-line `quality` note on how good the result was ("abandon" also closes a scout that brought nothing back). "gate": mark a wave\'s gate passed once all its tasks are closed; the next wave cannot be dispatched before that.',
       '"finish": after the last gate has passed, record the run as finished; the user then closes it with /omh close (nothing is merged or removed).',
-      '"recheck": re-read the live status of the worker holding `task` and correct its phase, when an alert (stalled, idle without result) looks wrong because the worker is in fact working or has reported.',
+      '"recheck": re-read the live status of the worker holding `task` and correct its phase, when an alert (stalled, idle without result) looks wrong because the worker is in fact working or has reported. "extend": push the next overtime check out when a long-running worker is fine (task; optional minutes, default one more limit).',
     ].join(' '),
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['show', 'draft', 'plan', 'verified', 'abandon', 'gate', 'recheck', 'finish'] },
+        action: { type: 'string', enum: ['show', 'draft', 'plan', 'verified', 'abandon', 'gate', 'recheck', 'extend', 'finish'] },
+        minutes: { type: 'number', description: 'For "extend": minutes to wait before the next overtime check (default: one more limit)' },
         markdown: { type: 'string', description: 'For "draft": the whole plan, as markdown' },
         name: { type: 'string', description: 'For "draft": a short slug naming new work, which starts a new run (.omh/runs/<date>-<name>/). Leave it out to revise the current run\'s plan.' },
         plan: { type: 'object', description: 'For "plan": { goal, waves: [{ id, gate, tasks: [{ id, title, intent, category, owns, deps }] }] }' },
@@ -130,6 +131,8 @@ async function serve(name: string, a: Args): Promise<Answer> {
           return closeTask(s(a.task) ?? '', s(a.quality) ?? '', 'abandoned')
         case 'recheck':
           return recheckTask(s(a.task) ?? '')
+        case 'extend':
+          return extendTask(s(a.task) ?? '', typeof a.minutes === 'number' ? a.minutes : undefined)
         case 'finish':
           return finishRun()
         case 'gate':
@@ -519,9 +522,18 @@ export const register: Register = (on, options) => {
   }).catch(($, e, next) => next(e))
 
 
+  // Wake-ups wait for the end of the lead's own turn, where their stale check runs again.
+  on('turn.start', ($, e, next) => {
+    if (e.agentId === undefined) leadTurn.open = true
+    return next(e)
+  }).catch(($, e, next) => next(e))
 
   on('turn.complete', async ($, e, next) => {
     const result = await next(e)
+    if (e.agentId === undefined) {
+      leadTurn.open = false
+      if (live()) void flushWake().catch(() => undefined)
+    }
     // A worker subagent's run ended: its answer is its report.
     if (live() && e.agentId !== undefined) void onSubagentEnd(e.agentId, e.reason, e.answer).catch(() => undefined)
     // Whatever it left in the background is stopped now: nothing else would.
@@ -561,6 +573,7 @@ async function maybeContinue(): Promise<void> {
   const engine = host()
   const count = await engine.state.continueCount.get()
   if (count >= rt.options.autoContinueMax) return
+  if ((await engine.state.wake.get()).sections.length > 0) return // a wake-up held during the turn goes out now
   const run = await refreshRun()
   if (run === null) return
   const open = run.waves.some(w => !w.gatePassed) || run.waves.some(w => w.tasks.some(t => t.status !== 'verified' && t.status !== 'abandoned'))

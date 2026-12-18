@@ -49,6 +49,33 @@ export function alertText(w: OmhWorker, phase: string, d: OmhDiagnosis, screen: 
   ].join('\n')
 }
 
+/** A task handed back undone: sent at once, since the rest of the wave may take long. */
+export function blockedReportText(w: OmhWorker, reason: string): string {
+  return [
+    `[oh-my-herdr] ⚠ worker \`${w.name}\` (task ${w.task}) handed its task back as **BLOCKED**: ${reason}`,
+    `\`omh_collect\` ${w.task} and read why. If you can clear the problem, \`omh_dispatch\` the task again with \`worker: ${w.name}\` so it keeps its context. The other workers keep running; you will be woken again when the wave settles.`,
+  ].join('\n')
+}
+
+const minutesOf = (ms: number): number => Math.max(0, Math.round(ms / 60_000))
+
+/**
+ * The overtime reminder: the task is still out, the lead decides. It names the worker, how long it
+ * has been out against the limit, shows the screen, and the three ways out (extend, re-dispatch or
+ * abandon, recheck a wrong phase).
+ */
+export function overtimeText(w: OmhWorker, screen: string, at: number): string {
+  const elapsed = w.dispatchedAt !== null ? at - w.dispatchedAt : 0
+  const limit = w.overtimeMs
+  return [
+    `[oh-my-herdr] ⏰ overtime: worker \`${w.name}\`${w.task ? ` (task ${w.task})` : ''} is out ${minutesOf(elapsed)} min, limit ${minutesOf(limit)} min.`,
+    `It is still **${w.phase}**: the worker keeps running and nothing was stopped.`,
+    ...(screen.trim() ? ['Screen (last lines):', '```', screen.trim(), '```'] : []),
+    'Check the screen before deciding. If it is fine, keep it going: `omh_status` action `extend` with `task` (optional `minutes`, default one more limit).',
+    'If it is stuck, re-dispatch the task, or `omh_status` action `abandon` it with a quality note. If the phase looks wrong (it finished or is working again), call `omh_status` action `recheck` with its task.',
+  ].join('\n')
+}
+
 export function settleText(run: OmhRunView, wave: OmhWaveView, workers: Record<string, OmhWorker>): string {
   const rows = wave.tasks.map(t => {
     const w = t.worker ? workers[t.worker] : undefined

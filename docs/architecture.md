@@ -48,6 +48,7 @@ The codebase is organized into three parts:
 | `core/herdr.ts` · `core/hc.ts` | Wrappers for the `herdr` and `hc` CLIs (`hc:<address>` identifies `hc` workers). |
 | `core/layout.ts` | Places new `herdr` pane workers into tabs and grid splits. |
 | `core/diagnose.ts` | Figures out *why* a worker stopped (from screen text or subagent output). |
+| `core/blocked-check.ts` | Asks Jev (TypeSafe) whether a `blocked` pane worker's screen really needs a person: URL validation, request/parse, and a 2 s HTTP client that never throws and keeps the key out of returned reasons. |
 | `core/plan.ts` · `core/files.ts` | Plan parsing, task status, ownership predicates, and `.omh/` file I/O. |
 | `core/text.ts` · `core/md.ts` | Human- and lead-readable formatting for wake-ups, status summaries, and tables. |
 
@@ -129,6 +130,8 @@ Both pane workers and subagents follow the same pure state machine in `core/sett
 
 ![Worker state machine](../assets/diagrams/worker-state-machine.svg)
 
+Overtime is not a phase. It is an attention alert layered on `dispatched` and `running`: when a task passes its `max_task_minutes` limit, the lead is woken with an `overtime` diagnosis while the worker keeps running and its phase stays the same. It uses its own `overtime:<worker>` timer, separate from the stall `tick:<worker>` timer, and the `extend` event moves the due time out without changing the phase. A blocked worker keeps its due time but stops the timer; when it reports working again, the due is re-armed from where it stood.
+
 | | Pane worker | Subagent worker |
 | --- | --- | --- |
 | **Status source** | `herdr` event stream or `hc events` (`skills/oh-my-herdr/scripts/omh-watch.py`) | Host subagent API (`$.subagent.list()` in Claude Code, `session.execution.*` in opencode) |
@@ -138,7 +141,13 @@ Both pane workers and subagents follow the same pure state machine in `core/sett
 
 ### Diagnoses and wake-up coalescing
 - Entering `blocked`, `stalled`, `idle_no_result`, or `gone` wakes the lead immediately with a diagnosis: `quota-exhausted`, `permission-prompt`, `config-error`, `crashed`, `interrupted`, `no-status-report` (an `hc` startup timeout where an older agent never emitted OSC 7501), or `unknown`.
+- With `blocked_check` enabled ([configuration.md](configuration.md#blocked-check-blocked_check)), a pane worker's `blocked` alert is first judged by Jev: a probability strictly below `false_alarm_below` holds it silently and re-checks every 30 s (remembered across reload via `blockedHold`); a probability at or above the threshold or any error or timeout wakes the lead at once, and a worker still `blocked` after the third re-check always wakes it. Subagents and the other alerts are not checked.
+- Overtime does not change the phase: a worker that stays `dispatched` or `running` past its limit wakes the lead with an `overtime` diagnosis. The reminder repeats every limit; `omh_status extend` pushes the next check out, and a stale reminder is dropped when the task has moved on.
 - Because watchers only stream *changes*, the adapter queries live pane status before declaring a worker `stalled`. (`omh_status recheck` triggers the same check on demand for the worker currently named in `dispatch.json`.)
+- herdr reports an agent back at its prompt as `done` even while commands it started in the background still run (agy). Before calling a worker `idle-no-result`, the adapter checks its screen against the agent's `background` patterns and keeps waiting while they match, up to `background_seconds` (10 minutes by default). After that the lead is woken with `background-running`, since the command may be hung.
+- A `result.md` whose worker is still running or `blocked` counts as a draft: it neither settles the wave nor hides the dialog.
+- A report that starts with `STATUS: BLOCKED` wakes the lead at once instead of waiting for the wave.
+- In Claude Code, wake-ups raised during the lead's own turn wait until that turn ends, so the checks below run against what the lead just did. opencode queues them right away.
 - Wake-ups debounce for **1.5 seconds** to batch simultaneous events into one prompt. Right before sending, stale alerts (e.g. a worker that resumed or was torn down) are dropped, and wave tables are rebuilt from live state.
 
 ---
@@ -175,5 +184,5 @@ Both pane workers and subagents follow the same pure state machine in `core/sett
     └── _scout/<scout>/          read-only scouts (same task files + collected.json)
 ```
 
-- **`events.jsonl`:** Each line has `{ at, run, event, session, … }` with events `draft`, `approved`, `bound`, `unbound`, `wave_settled`, `alert`, `finished`, `closed`, and `approval_rejected`.
+- **`events.jsonl`:** Each line has `{ at, run, event, session, … }` with events `draft`, `approved`, `bound`, `unbound`, `wave_settled`, `alert`, `blocked_report`, `blocked_check`, `finished`, `closed`, and `approval_rejected`. An overtime reminder is an `alert` event with the `overtime` verdict. A `blocked_check` event holds `worker`, `task`, `check` (0 = first judgement), `result` (`held`, `raised`, `recovered`, or `error`), and the `probability`, or the `reason` when there is none (a failed request, `recheck-limit`, `check-disabled`; `recovered` has neither); it never holds screen text.
 - **Quality history:** Every verified or abandoned task also appends one line (intent, profile, duration, outcome, and the lead's quality note) to `~/.local/state/oh-my-herdr/history.jsonl`.

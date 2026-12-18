@@ -53,6 +53,8 @@ export function worker(name: string, phase: OmhWorker['phase'], task: string | n
     checkSince: null,
     lastStatus: '',
     diagnosis: null,
+    overtimeMs: 0,
+    overtimeAt: null,
   }
 }
 

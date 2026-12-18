@@ -15,6 +15,7 @@ const TROUBLE: Partial<Record<OmhPhase, { what: string; variant: Toast['variant'
 }
 
 function workerToast(w: OmhWorker): Toast | null {
+  if (w.phase === 'blocked' && w.blockedHold != null) return null
   const t = TROUBLE[w.phase]
   if (t === undefined) return null
   const bits = [w.task ? `task ${w.task}` : null, w.diagnosis ? `${w.diagnosis.verdict}: ${w.diagnosis.hint}` : null, 'the lead has been woken'].filter(Boolean)
@@ -35,7 +36,10 @@ export function toastsBetween(prev: Snapshot | null, next: Snapshot | null): Toa
   const out: Toast[] = []
   for (const w of Object.values(next.workers)) {
     const before = prev.workers[w.name]
-    if (before !== undefined && before.phase === w.phase && before.task === w.task) continue
+    const wasHeld = before?.phase === 'blocked' && before.blockedHold != null
+    const nowHeld = w.phase === 'blocked' && w.blockedHold != null
+    if (nowHeld) continue
+    if (before !== undefined && before.phase === w.phase && before.task === w.task && !wasHeld) continue
     const toast = workerToast(w)
     if (toast !== null) out.push(toast)
   }

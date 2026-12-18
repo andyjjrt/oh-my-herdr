@@ -109,7 +109,7 @@ All commands work in both Claude Code and opencode. In opencode's TUI, read-only
 - **Plan first, code second:** The lead writes a readable plan and waits for your sign-off before touching code. Tasks are grouped into waves with strict file ownership so parallel workers never step on each other's toes.
 - **Mix panes and subagents seamlessly:** Fast, lightweight tasks (like codebase exploration) can run immediately in host subagents, while longer coding tasks or other model providers run in visible herdr panes. Both are tracked and diagnosed the same way.
 - **Smart, quota-aware routing:** Every task is categorized (`explore`, `quick`, `deep`, `reviewer`, etc.). `oh-my-herdr` picks the first configured profile whose provider still has quota left — and automatically picks a *different* model family to review another model's code.
-- **Zero idle polling:** After dispatching a wave, the lead ends its turn instead of burning tokens waiting. When a wave finishes — or if a worker hits a snag (`quota-exhausted`, `permission-prompt`, `config-error`, `crashed`, `interrupted`) — `oh-my-herdr` wakes the lead with a clear diagnosis.
+- **Zero idle polling:** After dispatching a wave, the lead ends its turn instead of burning tokens waiting. When a wave finishes — or if a worker hits a snag (`quota-exhausted`, `permission-prompt`, `config-error`, `crashed`, `interrupted`) or runs past its time limit (`overtime`) — `oh-my-herdr` wakes the lead with a clear diagnosis.
 - **Live progress at a glance:** See a compact progress bar right in your status line (or a panel above the prompt), or open `/omh board` for the full picture.
 - **Built-in quality history:** Every verified task logs a one-line quality note, profile, and duration to `~/.local/state/oh-my-herdr/history.jsonl` so you can see which models perform best for which jobs.
 
@@ -142,6 +142,7 @@ All commands work in both Claude Code and opencode. In opencode's TUI, read-only
 | **`config-error` diagnosis** | Usually a typo in a model ID, a missing login, or an unset API key. Re-dispatching won't fix it — update your config and verify with `/omh check`. |
 | **`quota-exhausted` or `no-profile`** | A subscription hit its quota limit. The lead will try another profile; if everything is exhausted, run `/omh quota` to see when each provider resets. |
 | **A subagent worker is `blocked` (Claude Code)** | It's waiting on a permission prompt inside the lead's own session. Approve or deny it there. |
+| **False `blocked` alerts** | A worker is reported `blocked` while it is still working. The opt-in `blocked_check` asks Jev (TypeSafe) whether the screen really needs a person; likely false alarms stay silent and are re-checked every 30 s. See [Blocked check](docs/configuration.md#blocked-check-blocked_check). |
 | **Two workers edited the same file** | File ownership (`owns`) in the plan overlapped. Run `/omh teardown` and ask the lead to re-plan with disjoint ownership. |
 
 ---

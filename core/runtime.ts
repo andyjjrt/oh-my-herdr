@@ -7,8 +7,9 @@ import type { Engine, Options } from './host'
 export type { Options } from './host'
 
 import type { OmhDiagnosis, OmhQuota, OmhRunSummary, OmhRunView, OmhWorker } from './types'
-import { displayOf, type Config, loadConfig } from './config'
-import { diagnose, excerpt } from './diagnose'
+import { askBlocked, BLOCKED_RECHECK_MS, BLOCKED_RECHECKS, isFalseAlarm } from './blocked-check'
+import { type BlockedCheckConfig, displayOf, maxTaskMs, type Config, loadConfig } from './config'
+import { backgroundLine, blockedReport, diagnose, excerpt, HINTS } from './diagnose'
 import { appendLine, currentRunId, hasText, openRunId, listWorkers, ownsWorker, Paths, readGates, readJson, remove, type Closing, type DispatchFile, writeJson } from './files'
 import { agentStatus, paneExists, readScreen, watchArgv } from './backend'
 import { isHcPane } from './hc'
@@ -17,7 +18,7 @@ import { type OmhStatusFile, type Plan, parsePlan, planningStatusFile, runView, 
 import { mergeProbe, probe, providerOf, providersOf, quotaAllows, quotaFresh, type Provider } from './quota'
 import { ACTIVE, newWorker, type SettleEffect, type SettleEvent, step } from './settle'
 import { endStatusOf, isSubagentPane, isSubagentWorker, settleStatusOf, subagentIdOf, subagentScreen } from './subagent'
-import { alertText, type ScoutRow, scoutsText, settleText } from './text'
+import { alertText, blockedReportText, overtimeText, type ScoutRow, scoutsText, settleText } from './text'
 
 export function optionsOf(o: Readonly<Record<string, unknown>>): Options {
   const b = (k: string, d: boolean) => (typeof o[k] === 'boolean' ? (o[k] as boolean) : d)
@@ -34,6 +35,10 @@ export function optionsOf(o: Readonly<Record<string, unknown>>): Options {
 
 export const GRACE_MS = 45_000
 export const DEFAULT_STALL_MS = 30_000
+/** How long a worker may sit at its prompt with background commands running before the lead is told. */
+export const DEFAULT_BACKGROUND_MS = 600_000
+/** How soon a wake-up held back by the lead's own turn is tried again (the turn's end sends it at once). */
+const HELD_WAKE_MS = 5_000
 
 type Timer = { cancel: () => void }
 
@@ -260,6 +265,10 @@ export async function workers(): Promise<Record<string, OmhWorker>> {
 }
 
 export async function setWorker(w: OmhWorker): Promise<void> {
+  if (w.phase !== 'blocked' && w.blockedHold != null) {
+    cancelBlockedTimer(w.name)
+    w = { ...w, blockedHold: null }
+  }
   await host().state.workers.set(all => ({ ...all, [w.name]: w }))
 }
 
@@ -295,6 +304,7 @@ async function paneLive(pane: string, now: number): Promise<boolean> {
 }
 
 export async function dropWorker(name: string): Promise<void> {
+  cancelBlockedTimer(name)
   await host().state.workers.set(all => {
     const { [name]: _, ...rest } = all
     return rest
@@ -306,7 +316,12 @@ function stallMsOf(cfg: Config | null, agent: string): number {
   return typeof s === 'number' && s > 0 ? s * 1000 : DEFAULT_STALL_MS
 }
 
-/** Run `fn` after every earlier event of the same worker has been handled. */
+function backgroundMsOf(cfg: Config | null, agent: string): number {
+  const s = cfg?.agents[agent]?.background_seconds
+  return typeof s === 'number' && s > 0 ? s * 1000 : DEFAULT_BACKGROUND_MS
+}
+
+/** Run `fn` after every earlier event of the same worker has been handled. Never await this (or feed) for the same worker from inside `fn`: it would wait for itself. */
 function serial(name: string, fn: () => Promise<void>): Promise<void> {
   const prev = rt.queues.get(name) ?? Promise.resolve()
   const next = prev.then(fn).catch(err => log(`${name}: ${(err as Error).message}`))
@@ -355,9 +370,19 @@ async function apply(name: string, event: SettleEvent): Promise<void> {
   if (!w) return
   const p = paths()
   const hasResult = w.task !== null && w.run !== null ? await hasText($, p.result(w.run, w.task)) : false
-  const facts = { hasResult, stallMs: stallMsOf(rt.cfg, w.agent), graceMs: GRACE_MS }
+  // About to call it idle without a report: herdr reports an agent back at its prompt as done even while
+  // commands it started in the background run (agy), so look at the screen first.
+  const rules = rt.cfg?.agents[w.agent]?.background
+  const graceOver = event.kind === 'tick' && w.phase === 'checking' && w.checkSince !== null && event.at - w.checkSince >= GRACE_MS
+  const background = graceOver && !hasResult && rules !== undefined && !isSubagentWorker(w) && backgroundLine(await readScreen($, w.pane, 40).catch(() => ''), rules) !== null
+  const facts = { hasResult, stallMs: stallMsOf(rt.cfg, w.agent), graceMs: GRACE_MS, background, backgroundMs: backgroundMsOf(rt.cfg, w.agent) }
   let cur = w
   const effects: SettleEffect[] = []
+  // A task sent out again may come back in the very state the lead was last woken with: that is news.
+  if (event.kind === 'dispatch') {
+    if (event.run === SCOUT_RUN) rt.scoutKey = ''
+    else await $.state.wake.set(s => ({ ...s, settleKey: '' }))
+  }
   if (event.kind === 'tick' && cur.phase === 'dispatched' && !cur.sawWorking && cur.dispatchedAt !== null && event.at - cur.dispatchedAt >= facts.stallMs) {
     // The watcher reports changes only: a `working` that came before the dispatch was recorded is
     // never repeated. Ask the pane itself before calling it a stall.
@@ -369,9 +394,21 @@ async function apply(name: string, event: SettleEvent): Promise<void> {
     }
   }
   const s = step(cur, event, facts)
-  const worker = s.worker
+  let worker = s.worker
   effects.push(...s.effects)
+  const wasHeld = w.blockedHold != null
+  const bc = blockedCheckCfg()
+  const enteredBlocked = effects.some(e => e.type === 'alert' && e.phase === 'blocked')
+  // Set the hold in the same state write that enters `blocked` so no UI snapshot sees an unjudged alert.
+  if (enteredBlocked && bc !== null && !isSubagentWorker(worker)) {
+    const now = await $.clock.now()
+    worker = { ...worker, blockedHold: { id: `${now}-${++holdSeq}`, checks: 0, nextAt: now + BLOCKED_RECHECK_MS } }
+  }
+  if (wasHeld && worker.phase !== 'blocked') cancelBlockedTimer(name)
   await setWorker(worker)
+  if (wasHeld && worker.phase !== 'blocked' && event.kind !== 'dispatch') {
+    await logEvent('blocked_check', w.run, { worker: w.name, task: w.task, check: w.blockedHold!.checks, result: 'recovered' })
+  }
   for (const effect of effects) await perform(worker, effect)
   if (effects.length > 0 || w.phase !== worker.phase) await refreshRun()
 }
@@ -390,6 +427,21 @@ async function perform(w: OmhWorker, effect: SettleEffect): Promise<void> {
       )
       return
     }
+    case 'overtime': {
+      rt.timers.get(`overtime:${w.name}`)?.cancel()
+      rt.timers.set(
+        `overtime:${w.name}`,
+        $.clock.after(effect.ms + 250, () => {
+          rt.timers.delete(`overtime:${w.name}`)
+          void (async () => feed(w.name, { kind: 'tick', at: await host().clock.now() }))()
+        }),
+      )
+      return
+    }
+    case 'overtime-cancel':
+      rt.timers.get(`overtime:${w.name}`)?.cancel()
+      rt.timers.delete(`overtime:${w.name}`)
+      return
     case 'recovered':
       rt.stallRechecked.delete(w.name)
       await setOutcome(w, null, null)
@@ -397,7 +449,8 @@ async function perform(w: OmhWorker, effect: SettleEffect): Promise<void> {
     case 'settled':
       rt.stallRechecked.delete(w.name)
       await setOutcome(w, 'finished', null)
-      await (w.run === SCOUT_RUN ? maybeScoutsSettled() : maybeWaveSettled())
+      if (w.run === SCOUT_RUN) await maybeScoutsSettled()
+      else if (!(await maybeWaveSettled())) await maybeBlockedReport(w)
       return
     case 'alert':
       await onAlert(w, effect.phase)
@@ -434,22 +487,153 @@ export async function diagnoseWorker(w: OmhWorker): Promise<OmhDiagnosis> {
     screen,
     hasResult,
     quotaExhausted,
+    background: backgroundLine(screen, cfg?.agents[w.agent]?.background),
     ...(cfg?.agents[w.agent]?.diagnose !== undefined && { rules: cfg.agents[w.agent]!.diagnose! }),
     at: await $.clock.now(),
   })
 }
 
-async function onAlert(w: OmhWorker, phase: 'blocked' | 'stalled' | 'idle-no-result' | 'gone'): Promise<void> {
+function blockedCheckCfg(): BlockedCheckConfig | null {
+  return rt.cfg?.blockedCheck?.enabled === true ? rt.cfg.blockedCheck : null
+}
+
+function cancelBlockedTimer(name: string): void {
+  rt.timers.get(`blocked:${name}`)?.cancel()
+  rt.timers.delete(`blocked:${name}`)
+}
+
+/** Tells apart two blocked episodes of one task that start in the same millisecond. */
+let holdSeq = 0
+
+type BlockedRef = Pick<OmhWorker, 'name' | 'pane' | 'task' | 'dispatchedAt' | 'blockedHold'>
+
+function sameBlockedHold(cur: OmhWorker | undefined, ref: BlockedRef): cur is OmhWorker {
+  return (
+    cur !== undefined &&
+    cur.pane === ref.pane &&
+    cur.task === ref.task &&
+    cur.dispatchedAt === ref.dispatchedAt &&
+    cur.phase === 'blocked' &&
+    cur.blockedHold != null &&
+    cur.blockedHold.id === ref.blockedHold?.id
+  )
+}
+
+function armBlockedRecheck(w: OmhWorker, delay: number): void {
+  if (w.blockedHold == null || w.phase !== 'blocked') return
+  cancelBlockedTimer(w.name)
+  const key = `blocked:${w.name}`
+  const timer: Timer = host().clock.after(Math.max(0, delay), () => {
+    if (rt.timers.get(key) === timer) rt.timers.delete(key)
+    void serial(w.name, () => runBlockedRecheck(w))
+  })
+  rt.timers.set(key, timer)
+}
+
+/**
+ * Alert about a held worker by the normal path, then end its hold. The hold and its armed re-check go
+ * last: if anything before throws, or a reload comes between, the re-check alerts again. A repeated
+ * alert is better than a lost one.
+ */
+async function releaseBlockedAlert(ref: OmhWorker): Promise<void> {
+  const diag = await diagnoseWorker(ref)
+  let cur = (await workers())[ref.name]
+  if (!sameBlockedHold(cur, ref)) return
+  const alerted: OmhWorker = { ...cur, diagnosis: diag }
+  await setWorker(alerted)
+  await setOutcome(alerted, 'blocked', `${diag.verdict}: ${diag.evidence}`.slice(0, 300))
+  await raise(alerted, 'blocked', diag)
+  cur = (await workers())[ref.name]
+  if (!sameBlockedHold(cur, ref)) return
+  await setWorker({ ...cur, blockedHold: null })
+  cancelBlockedTimer(ref.name)
+  await refreshRun()
+}
+
+/** Ask Jev about a held blocked worker; hold and schedule a re-check on a false alarm, else alert. */
+async function judgeBlocked(ref: OmhWorker, bc: BlockedCheckConfig, checkNum: number): Promise<void> {
   const $ = host()
+  const screen = await readScreen($, ref.pane, 80).catch(() => '')
+  let cur = (await workers())[ref.name]
+  if (!sameBlockedHold(cur, ref)) return
+  const answer = await askBlocked($, bc, { agent: cur.agent, screen })
+  cur = (await workers())[ref.name]
+  if (!sameBlockedHold(cur, ref)) return
+  if (blockedCheckCfg() !== null && answer.ok && isFalseAlarm(answer, bc)) {
+    await logEvent('blocked_check', cur.run, { worker: cur.name, task: cur.task, check: checkNum, probability: answer.probability, result: 'held' })
+    const now = await $.clock.now()
+    const updated: OmhWorker = { ...cur, blockedHold: { id: cur.blockedHold!.id, checks: checkNum, nextAt: now + BLOCKED_RECHECK_MS } }
+    await setWorker(updated)
+    armBlockedRecheck(updated, BLOCKED_RECHECK_MS)
+    return
+  }
+  await logEvent('blocked_check', cur.run, {
+    worker: cur.name,
+    task: cur.task,
+    check: checkNum,
+    ...(answer.ok ? { probability: answer.probability } : { reason: answer.reason }),
+    result: answer.ok ? 'raised' : 'error',
+  })
+  await releaseBlockedAlert(cur)
+}
+
+/** Timer callback (inside serial): check live status first, then re-judge or alert after BLOCKED_RECHECKS. */
+async function runBlockedRecheck(ref: BlockedRef): Promise<void> {
+  const $ = host()
+  let cur = (await workers())[ref.name]
+  if (!sameBlockedHold(cur, ref)) return
+  armBlockedRecheck(cur, BLOCKED_RECHECK_MS) // this one's timer is spent: should the check throw, look again
+  const live = await liveStatus(cur)
+  cur = (await workers())[ref.name]
+  if (!sameBlockedHold(cur, ref)) return
+  if (live !== 'blocked' && live !== 'unknown' && live !== 'none') {
+    await apply(cur.name, { kind: 'status', status: live, at: await $.clock.now() })
+    return
+  }
+  const nextCheck = cur.blockedHold!.checks + 1
+  const bc = blockedCheckCfg()
+  if (bc === null || nextCheck >= BLOCKED_RECHECKS) {
+    await logEvent('blocked_check', cur.run, { worker: cur.name, task: cur.task, check: nextCheck, reason: bc === null ? 'check-disabled' : 'recheck-limit', result: 'raised' })
+    await releaseBlockedAlert(cur)
+    return
+  }
+  await judgeBlocked(cur, bc, nextCheck)
+}
+
+async function onAlert(w: OmhWorker, phase: 'blocked' | 'stalled' | 'idle-no-result' | 'gone' | 'overtime'): Promise<void> {
+  const $ = host()
+  // `apply` decided whether to hold; the config may have been reloaded since, so go by the hold alone.
+  if (phase === 'blocked' && w.blockedHold != null) {
+    const bc = blockedCheckCfg()
+    armBlockedRecheck(w, BLOCKED_RECHECK_MS) // a judgement that throws must not leave the hold silent for good
+    await (bc === null ? releaseBlockedAlert(w) : judgeBlocked(w, bc, 0))
+    return
+  }
+  if (phase === 'overtime') {
+    // Overtime is not a failure to diagnose: the worker is running, just long. Build it directly and
+    // skip diagnoseWorker, whose quota refresh and `unknown` retry would only add noise.
+    const cur = (await workers())[w.name]
+    if (!cur) return
+    const at = await $.clock.now()
+    const out = cur.dispatchedAt !== null ? Math.max(0, at - cur.dispatchedAt) : 0
+    const diag: OmhDiagnosis = { verdict: 'overtime', evidence: `out ${Math.round(out / 60_000)}m, limit ${Math.round(cur.overtimeMs / 60_000)}m`, hint: HINTS.overtime, at }
+    await setWorker({ ...cur, diagnosis: diag })
+    await setOutcome(cur, 'overtime', `${diag.verdict}: ${diag.evidence}`.slice(0, 300))
+    await raise(cur, 'overtime', diag)
+    return
+  }
   const diag = await diagnoseWorker(w)
-  const cur = (await workers())[w.name]
+  let cur = (await workers())[w.name]
   if (!cur) return
   await setWorker({ ...cur, diagnosis: diag })
   await setOutcome(cur, phase, `${diag.verdict}: ${diag.evidence}`.slice(0, 300))
 
   if (diag.verdict === 'finished-late') {
-    await feed(w.name, { kind: 'tick', at: await $.clock.now() })
-    return
+    // Alerts are raised from inside this worker's queue (apply → perform): go on with apply, since
+    // feed would queue behind the very event that is waiting for it and block the worker for good.
+    await apply(w.name, { kind: 'tick', at: await $.clock.now() })
+    cur = (await workers())[w.name]
+    if (!cur || cur.phase !== phase) return
   }
   // A stall with nothing recognisable on screen often clears by itself (a slow start): look once
   // more after another stall period before calling the lead.
@@ -484,13 +668,20 @@ async function raise(w: OmhWorker, phase: string, diag: OmhDiagnosis): Promise<v
   const screen =
     diag.verdict === 'unknown' ? diag.evidence : isSubagentWorker(w) ? excerpt(await subagentScreenOf(w), 10) : excerpt(await readScreen($, w.pane, 40).catch(() => ''), 10)
   await logEvent('alert', w.run, { worker: w.name, task: w.task, phase, verdict: diag.verdict })
-  // Stale by send time (the task moved to another worker, or this one was torn down): dropped.
-  await queueWake(alertText(w, phase, diag, screen), async () => {
-    const cur = (await workers())[w.name]
-    if (!cur || cur.task !== w.task) return null
-    if (phase !== 'gone' && cur.phase !== phase) return null
-    return alertText(cur, phase, diag, screen)
-  }, { kind: 'worker', name: w.name, task: w.task, phase })
+  if (phase === 'overtime') {
+    const text = overtimeText(w, screen, await $.clock.now())
+    // The phase stays `running`, so the worker guard cannot carry it: the overtime guard is its own.
+    const spec: WakeSpec = { kind: 'overtime', name: w.name, task: w.task, due: w.overtimeAt }
+    await queueWake(text, overtimeGuard(spec, text), spec)
+  } else {
+    // Stale by send time (the task moved to another worker, or this one was torn down): dropped.
+    await queueWake(alertText(w, phase, diag, screen), async () => {
+      const cur = (await workers())[w.name]
+      if (!cur || cur.task !== w.task) return null
+      if (phase !== 'gone' && cur.phase !== phase) return null
+      return alertText(cur, phase, diag, screen)
+    }, { kind: 'worker', name: w.name, task: w.task, phase })
+  }
   // An alert can be the last thing the wave (or the scouts) was waiting on.
   await (w.run === SCOUT_RUN ? maybeScoutsSettled() : maybeWaveSettled())
 }
@@ -498,10 +689,23 @@ async function raise(w: OmhWorker, phase: string, diag: OmhDiagnosis): Promise<v
 /** Scouts have no wave: wake the lead once none is still busy, listing every scout not yet collected. */
 async function maybeScoutsSettled(): Promise<void> {
   const $ = host()
+  const rows = await scoutRows()
+  if (rows === null) return
+  const key = rows.map(r => `${r.id}=${r.state}`).sort().join(',')
+  if (rt.scoutKey === key) return
+  rt.scoutKey = key
+  if (rt.options.notifyHuman) await notify($, 'omh: scouts back', `${rows.filter(r => r.state === 'reported').length}/${rows.length} reported`, 'done')
+  const spec: WakeSpec = { kind: 'scouts' }
+  await queueWake(scoutsText(rows), scoutsGuard, spec)
+}
+
+/** The scouts not yet collected, or null when there is none or one is still busy. */
+async function scoutRows(): Promise<ScoutRow[] | null> {
+  const $ = host()
   const p = paths()
   const out = Object.values(await workers()).filter(w => w.run === SCOUT_RUN && w.task !== null)
-  if (out.length === 0) return
-  if (out.some(w => ACTIVE.has(w.phase) && w.phase !== 'stalled')) return // like a wave: a blocked scout may still finish
+  if (out.length === 0) return null
+  if (out.some(w => ACTIVE.has(w.phase) && w.phase !== 'stalled')) return null // like a wave: a blocked scout may still finish
   const rows: ScoutRow[] = []
   for (const w of out) {
     const reported = await hasText($, p.result(SCOUT_RUN, w.task!))
@@ -512,11 +716,13 @@ async function maybeScoutsSettled(): Promise<void> {
       detail: reported ? 'result.md written' : w.diagnosis ? `${w.diagnosis.verdict}: ${w.diagnosis.evidence}` : '',
     })
   }
-  const key = rows.map(r => `${r.id}=${r.state}`).sort().join(',')
-  if (rt.scoutKey === key) return
-  rt.scoutKey = key
-  if (rt.options.notifyHuman) await notify($, 'omh: scouts back', `${rows.filter(r => r.state === 'reported').length}/${rows.length} reported`, 'done')
-  await queueWake(scoutsText(rows))
+  return rows
+}
+
+/** The check a scouts wake-up runs when sent: dropped once every scout is collected, or while one is out again. */
+async function scoutsGuard(): Promise<string | null> {
+  const rows = await scoutRows()
+  return rows === null ? null : scoutsText(rows)
 }
 
 // ------------------------------------------------------------------ the wave and waking
@@ -698,16 +904,40 @@ function emptyStatus(now: number): OmhStatusFile {
   return { version: 1, run: '', goal: '', wave: 0, waves: 0, done: 0, total: 0, alerts: 0, wave_done: 0, wave_total: 0, line: '', updated_at: new Date(now).toISOString() }
 }
 
-async function maybeWaveSettled(): Promise<void> {
+/** A task handed back as BLOCKED while the rest of its wave still runs: tell the lead now. */
+async function maybeBlockedReport(w: OmhWorker): Promise<void> {
+  if (w.run === null || w.task === null) return
+  const reason = blockedReport(await host().fs.read(paths().result(w.run, w.task)).catch(() => ''))
+  if (reason === null) return
+  await logEvent('blocked_report', w.run, { worker: w.name, task: w.task })
+  const text = blockedReportText(w, reason)
+  const spec: WakeSpec = { kind: 'blocked-report', name: w.name, run: w.run, task: w.task, dispatchedAt: w.dispatchedAt }
+  await queueWake(text, blockedReportGuard(spec, text), spec)
+}
+
+/** Dropped once the task is out again, closed, or listed in its settled wave's own wake-up. */
+function blockedReportGuard(spec: Extract<WakeSpec, { kind: 'blocked-report' }>, text: string): () => Promise<string | null> {
+  return async () => {
+    const cur = (await workers())[spec.name]
+    if (!cur || cur.task !== spec.task || cur.dispatchedAt !== spec.dispatchedAt || cur.phase !== 'finished') return null
+    const $ = host()
+    const p = paths()
+    if ((await $.fs.exists(p.verified(spec.run, spec.task))) || (await $.fs.exists(p.abandoned(spec.run, spec.task)))) return null
+    return text
+  }
+}
+
+/** Wake the lead once when the current wave has nothing out any more; true when it has (woken now or before). */
+async function maybeWaveSettled(): Promise<boolean> {
   const $ = host()
   const view = await refreshRun()
-  if (view === null || view.current === null) return
+  if (view === null || view.current === null) return false
   const wave = view.waves.find(w => w.id === view.current)!
   const dispatched = wave.tasks.filter(t => t.status !== 'pending')
-  if (dispatched.length === 0) return
-  if (dispatched.some(t => t.status === 'working' || t.status === 'blocked')) return
+  if (dispatched.length === 0) return false
+  if (dispatched.some(t => t.status === 'working' || t.status === 'blocked')) return false
   const key = `${view.id}:${wave.id}:${dispatched.map(t => `${t.id}=${t.status}`).join(',')}`
-  if ((await $.state.wake.get()).settleKey === key) return
+  if ((await $.state.wake.get()).settleKey === key) return true
   await $.state.wake.set(w => ({ ...w, settleKey: key }))
   if (rt.options.notifyHuman) {
     const pending = wave.tasks.length - dispatched.length
@@ -717,17 +947,28 @@ async function maybeWaveSettled(): Promise<void> {
   // Rebuilt from the live state when sent; dropped if a task was re-dispatched meanwhile.
   const spec: WakeSpec = { kind: 'wave', run: view.id, wave: wave.id }
   await queueWake(settleText(view, wave, await workers()), waveGuard(spec), spec)
+  return true
 }
 
-/** The check a wave settle wake-up runs when sent: its text rebuilt from the live state, or null when a task is out again. */
+/** The check a wave settle wake-up runs when sent: its text rebuilt from the live state, or null when a task is out again or the wave's gate has passed. */
 function waveGuard(spec: Extract<WakeSpec, { kind: 'wave' }>): () => Promise<string | null> {
   return async () => {
     const now = await refreshRun()
     const w = now?.waves.find(x => x.id === spec.wave)
-    if (!now || now.id !== spec.run || !w) return null
+    if (!now || now.id !== spec.run || !w || w.gatePassed) return null
     const out = w.tasks.filter(t => t.status !== 'pending')
     if (out.length === 0 || out.some(t => t.status === 'working' || t.status === 'blocked')) return null
     return settleText(now, w, await workers())
+  }
+}
+
+/** The check an overtime wake-up runs when sent: the same due time is still in force and the worker is still out. */
+function overtimeGuard(spec: Extract<WakeSpec, { kind: 'overtime' }>, text: string): () => Promise<string | null> {
+  return async () => {
+    const cur = (await workers())[spec.name]
+    if (!cur || cur.task !== spec.task || cur.overtimeAt !== spec.due) return null
+    if (cur.phase !== 'dispatched' && cur.phase !== 'running') return null
+    return text
   }
 }
 
@@ -748,6 +989,24 @@ function workerGuard(spec: Extract<WakeSpec, { kind: 'worker' }>, text: string):
 export type WakeSpec =
   | { kind: 'worker'; name: string; task: string | null; phase: string }
   | { kind: 'wave'; run: string; wave: number }
+  | { kind: 'scouts' }
+  | { kind: 'blocked-report'; name: string; run: string; task: string; dispatchedAt: number | null }
+  | { kind: 'overtime'; name: string; task: string | null; due: number | null }
+
+function guardOf(spec: WakeSpec, text: string): () => Promise<string | null> {
+  switch (spec.kind) {
+    case 'wave':
+      return waveGuard(spec)
+    case 'scouts':
+      return scoutsGuard
+    case 'blocked-report':
+      return blockedReportGuard(spec, text)
+    case 'overtime':
+      return overtimeGuard(spec, text)
+    case 'worker':
+      return workerGuard(spec, text)
+  }
+}
 
 const WAKE_MARK = '\u0001omh-guard:'
 const WAKE_END = '\u0001'
@@ -771,7 +1030,8 @@ export function decodeWake(raw: string): { text: string; spec: WakeSpec | null }
 /**
  * Gather wake-ups for a moment so several workers finishing together wake the lead once. The
  * sections wait in $.state, so a reload between queueing and sending loses nothing: session.start
- * calls flushWake() again.
+ * calls flushWake() again. While the lead is in its own turn they wait there too: submitted now they
+ * would sit in the host's queue past their check, and reach the lead minutes later as old news.
  */
 export async function queueWake(section: string, guard?: () => Promise<string | null>, spec?: WakeSpec): Promise<void> {
   if (!rt.options.wakeOnSettle) return
@@ -780,26 +1040,30 @@ export async function queueWake(section: string, guard?: () => Promise<string | 
   armWake()
 }
 
-export function armWake(): void {
+export function armWake(ms = 1500): void {
   if (rt.wakeTimer !== null) return
-  rt.wakeTimer = host().clock.after(1500, () => {
+  rt.wakeTimer = host().clock.after(ms, () => {
     rt.wakeTimer = null
     void (async () => {
       const $ = host()
       const { sections } = await $.state.wake.get()
       if (sections.length === 0) return
-      await $.state.wake.set(w => ({ ...w, sections: [] }))
+      if ((await $.session?.busy?.().catch(() => false)) === true) return armWake(HELD_WAKE_MS)
+      // Take what was read, not what was queued meanwhile.
+      await $.state.wake.set(w => ({ ...w, sections: w.sections.slice(sections.length) }))
       // A section whose worker no longer holds its task is dropped; a settle table is rebuilt from the live state.
       const fresh: string[] = []
       const usedGuards = new Map<string, () => Promise<string | null>>()
       for (const raw of sections) {
         const { text: section, spec } = decodeWake(raw)
         // The closure is gone after a reload; the persisted spec rebuilds the same check.
-        const guard = rt.wakeGuards.get(section) ?? (spec === null ? undefined : spec.kind === 'wave' ? waveGuard(spec) : workerGuard(spec, section))
+        const guard =
+          rt.wakeGuards.get(section) ??
+          (spec === null ? undefined : guardOf(spec, section))
         rt.wakeGuards.delete(section)
         if (guard) usedGuards.set(section, guard)
         const text = guard ? await guard().catch(() => section) : section
-        if (text !== null) fresh.push(text)
+        if (text !== null && !fresh.includes(text)) fresh.push(text) // two settles of one wave rebuild to one table
       }
       if (fresh.length === 0) return
       try {
@@ -815,9 +1079,12 @@ export function armWake(): void {
   })
 }
 
-/** After a reload: send what was queued before it. */
+/** After a reload, or at the end of the lead's turn: send what was queued before it. */
 export async function flushWake(): Promise<void> {
-  if ((await host().state.wake.get()).sections.length > 0) armWake()
+  if ((await host().state.wake.get()).sections.length === 0) return
+  rt.wakeTimer?.cancel() // a held wake-up's retry is further out
+  rt.wakeTimer = null
+  armWake()
 }
 
 // ------------------------------------------------------------------ watchers
@@ -934,11 +1201,19 @@ async function pollSubagents(): Promise<void> {
   armSubagentPoll()
 }
 
+/** Re-arm a stored due time after a reload (the in-memory timers are gone). */
+async function armOvertime(w: OmhWorker): Promise<void> {
+  const due = w.overtimeAt ?? null
+  if (due === null || !ACTIVE.has(w.phase)) return
+  const now = await host().clock.now()
+  await perform(w, { type: 'overtime', ms: Math.max(0, due - now) })
+}
+
 export function stopWatcher(name: string): void {
   const w = rt.watchers.get(name)
   if (w) w.stopped = true
   rt.watchers.delete(name)
-  for (const k of [`tick:${name}`, `stall:${name}`]) {
+  for (const k of [`tick:${name}`, `stall:${name}`, `overtime:${name}`, `blocked:${name}`]) {
     rt.timers.get(k)?.cancel()
     rt.timers.delete(k)
   }
@@ -1029,13 +1304,18 @@ export async function reconcile(): Promise<void> {
         if (!closed) {
           // Unknown history: if it was dispatched long enough ago, assume it started.
           const long = d !== null && now - d.dispatchedAt > stallMsOf(rt.cfg, f.agent)
+          const dispatchedAt = d?.dispatchedAt ?? now
+          // The limit comes from the category recorded at dispatch; without a stored due, count from the start.
+          const overtimeMs = maxTaskMs(rt.cfg, d?.category ?? f.category)
           w = {
             ...w,
             task: f.task,
             run: f.run,
-            dispatchedAt: d?.dispatchedAt ?? now,
+            dispatchedAt,
             sawWorking: long,
             phase: done ? 'finished' : status === 'working' ? 'running' : 'dispatched',
+            overtimeMs,
+            overtimeAt: overtimeMs > 0 && !done ? dispatchedAt + overtimeMs : null,
           }
         }
       }
@@ -1052,6 +1332,13 @@ export async function reconcile(): Promise<void> {
     } else {
       startWatcher(f.name, f.pane)
       if (ACTIVE.has(w.phase)) await feed(f.name, { kind: 'tick', at: now })
+    }
+    // The timers live in memory only: rebuild the overtime one from the due time kept in the worker.
+    const cur = (await workers())[f.name]
+    if (cur && ACTIVE.has(cur.phase)) await armOvertime(cur)
+    if (cur && cur.phase === 'blocked' && cur.blockedHold != null) {
+      // With the check turned off meanwhile, the re-check alerts at once.
+      armBlockedRecheck(cur, blockedCheckCfg() === null ? 0 : cur.blockedHold.nextAt - (await $.clock.now()))
     }
   }
   // Workers in $.state whose file is gone were torn down elsewhere.

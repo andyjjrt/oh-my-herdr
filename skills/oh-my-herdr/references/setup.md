@@ -97,6 +97,7 @@ Shape:
 {
   "max_concurrent": 5,
   "max_panes_per_tab": 4,             // worker panes per omh-workers tab; then omh-workers-2, …
+  "max_task_minutes": 0,              // wake the lead when a task runs longer; 0 = off; a category can override
   "quota": { "threshold": 95, "cache_seconds": 120, "on_unknown": "allow" },
   "agents": {},                       // optional overrides/additions to assets/agents.json
   "profiles": {
@@ -110,43 +111,51 @@ Shape:
   "categories": {
     "deep":     ["go-deepseek", "claude-sonnet"],                // ordered fallback
     "quick":    "go-deepseek",                                   // single profile
-    "security": { "profiles": ["claude-sonnet"], "preamble": "preambles/security.md" }   // custom role
+    "security": { "profiles": ["claude-sonnet"], "preamble": "preambles/security.md",
+                  "max_task_minutes": 45 }                       // custom role + category limit
   }
 }
 ```
 - `opencode` is a pane worker profile, not a category member by default: add `"opencode"` to a category only when the user wants opencode workers. `oc-subagent` is the opt-in child-session profile, also not routed by default.
 - Pane workers open in `omh-workers` tabs of the lead's own workspace, so a new tab lands after the lead's tabs (herdr appends; it has no call to place a tab elsewhere). A tab takes `max_panes_per_tab` panes (default 4, laid out as an even grid: 2x2); the next worker opens `omh-workers-2`, and so on. A pane closed by `omh_teardown` is opened again in its place. Subagent workers take no pane.
-- `agent`: a launch definition name. Built in (`assets/agents.json`): `claude`, `senpi`, `opencode`, `subagent` (Claude Code subagent) and `oc-subagent` (opencode child session).
+- `agent`: a launch definition name. Built in (`assets/agents.json`): `claude`, `pi`, `senpi`, `opencode`, `agy`, `subagent` (Claude Code subagent) and `oc-subagent` (opencode child session).
 - `model`, `subagent_type` (subagent profiles only): the model alias or id (left out: the agent's own, else the lead's) and the agent type (`general-purpose` by default; `Explore` and `Plan` are read-only, which is fine: a subagent's final reply is saved as its result.md).
-- `args`: passed unchanged to that agent's CLI — model, reasoning level, approval flags.
+- `args`: passed to that agent's CLI (placeholders expand; see the agents part) — model, reasoning level, approval flags.
 - `family`: any label; reviewers are routed outside the reviewed task's family.
 - `quota` (per profile, optional): force the provider it bills against (`claude`, `opencode-go`), or `null` to skip checks. Normally inferred: agent `claude` or a subagent → claude, `--provider opencode-go` → opencode-go.
 
 ### Agents (launch definitions)
 ```jsonc
-"agents": {
-  "claude": { "launch": "herdr-kind", "kind": "claude" },
-  "opencode": { "launch": "command", "command": ["opencode"], "detect_as": "opencode" },
-  "senpi":  { "launch": "command", "command": ["senpi"], "detect_as": "pi", "stall_seconds": 45,
-              "diagnose": { "config-error": ["Model is unavailable"] } }
+{
+  "agents": {
+    "claude": { "launch": "herdr-kind", "kind": "claude" },
+    "opencode": { "launch": "command", "command": ["opencode"], "detect_as": "opencode" },
+    "senpi":  { "launch": "command", "command": ["senpi"], "detect_as": "pi", "stall_seconds": 45,
+                "diagnose": { "config-error": ["Model is unavailable"] } }
+  }
 }
 ```
 - `herdr-kind` → `herdr agent start <name> --kind <kind> --pane <pane> -- <args>`.
 - `command` → runs `env HERDR_AGENT=<detect_as> OMH_ROLE=worker [env…] <command> <args>` in the pane, waits until herdr detects the agent, then names it. For forks and wrappers herdr doesn't know. The built-in `opencode` agent uses this to start an opencode **worker** with `OMH_ROLE=worker`; it reports on herdr only, not hc.
 - `subagent` → no pane: the lead starts a host subagent. `subagent` is a Claude Code subagent; `oc-subagent` is an opencode child session. It starts at once and costs no pane, but runs only that host's models on the lead's own quota and permissions, can't be looked at or typed into like a pane, isn't reused for a second task, and ends with the lead's session. `omh_spawn` can't start one ahead of time; it starts with its dispatch. Good for `explore`, `quick` and read-only reviews; keep long implementation and other providers in panes.
+- `args` (agent level): extra flags for every profile of this agent, before the profile's `args`. Placeholders `{cwd}` (worker start dir), `{root}` (lead's checkout), `{omh_dir}` (central `.omh`); inside a JSON value (`{...}`, `[...]`, `--flag={...}`), values are JSON-escaped; a bare placeholder gets the raw path.
+- `trust: "claude-json"`: before a claude pane worker starts, read `~/.claude.json` (read-only) for a trusted cwd or parent and fail fast with how to trust one. The built-in `claude` entry uses it; the built-in `agy` entry uses `args` with `--settings` to skip its trust dialog and allow `.omh` writes.
 - `stall_seconds` (default 30): how long after a dispatch the worker may take to start working before it counts as stalled.
+- `background` / `background_seconds` (default 600): regexes on the last 3 screen lines meaning "at its prompt, but its own background commands still run"; the worker is not called `idle-no-result` until that long has passed. Built in for `agy` (its `N task(s)` footer).
 - `diagnose`: extra screen patterns (regular expressions) per verdict — `quota-exhausted`, `permission-prompt`, `config-error`, `crashed`, `interrupted` — added to the built-in ones. When the lead is told a worker stopped with `unknown`, the screen excerpt is what to turn into a new pattern here.
 
 ### Quota
 ```jsonc
-"quota": {
-  "enabled": true,
-  "threshold": 95,          // a usage window at/above this % counts as exhausted
-  "cache_seconds": 120,     // how long a reading is reused
-  "on_unknown": "allow",    // or "block": a failed check counts as exhausted
-  "providers": {
-    "opencode-go": { "enabled": false },                    // turn one provider's check off
-    "openrouter": "~/.config/oh-my-herdr/quota/openrouter.sh" // a provider of your own: a command
+{
+  "quota": {
+    "enabled": true,
+    "threshold": 95,          // a usage window at/above this % counts as exhausted
+    "cache_seconds": 120,     // how long a reading is reused
+    "on_unknown": "allow",    // or "block": a failed check counts as exhausted
+    "providers": {
+      "opencode-go": { "enabled": false },                    // turn one provider's check off
+      "openrouter": "~/.config/oh-my-herdr/quota/openrouter.sh" // a provider of your own: a command
+    }
   }
 }
 ```
@@ -172,6 +181,10 @@ with the first stderr line as the reason. A profile bills such a provider only w
 Run `/omh check` after editing; it flags undefined profiles and missing executables and shows which
 provider every profile maps to. `/omh quota` shows current usage.
 
+`blocked_check` (off by default) asks Jev (TypeSafe) whether a `blocked` pane worker really needs a
+person before waking the lead; it sends the agent name and last 40 non-empty screen lines, unredacted,
+to `url`. Set `TYPESAFE_API_KEY` first; see docs/configuration.md, "Blocked check (`blocked_check`)".
+
 ## 5. Start working
 Run Claude Code or opencode in a herdr pane inside the project, then `/ulw <goal>`. Add `.omh/` to
 `.gitignore`.
@@ -184,4 +197,11 @@ oh-my-herdr does not manage worktrees. To work a run in its own checkout, make o
 Claude there and approve: `git worktree add ../repo.worktrees/x -b feat/x`, then
 `cd ../repo.worktrees/x && claude`, then `/omh approve <id>`. `/omh approve [<id>]` binds that session
 to the run wherever it runs. See docs/configuration.md.
+
+agy workers in herdr worktrees need no setup: the built-in `agy` agent entry trusts the exact cwd
+and allows writes to the central `.omh` for that session. Claude Code inherits folder trust from any
+ancestor, so run `cd ~/.herdr/worktrees && claude` once and accept; otherwise the worker fails fast
+with that hint. opencode, pi and senpi show no dialog. agy `--mode auto` needs its terminal sandbox;
+some WSL/container setups fall back to asking for every write (check the status bar). Details,
+overrides and manual templates: docs/configuration.md, "Worker trust and `.omh` access in worktrees".
 

@@ -3,7 +3,7 @@
 // through core/actions.ts. opencode renders tool output in full, so cap the rare very long answer.
 
 import type { Answer } from '../../../core/actions'
-import { collect, dispatch, draftPlan, finishRun, passGate, recheckTask, spawn, status, teardown, closeTask, writePlan } from '../../../core/actions'
+import { collect, dispatch, draftPlan, extendTask, finishRun, passGate, recheckTask, spawn, status, teardown, closeTask, writePlan } from '../../../core/actions'
 import { claimLead } from './lead'
 
 type ToolResult = { content: string; metadata?: Record<string, unknown> }
@@ -55,12 +55,13 @@ const TOOLS = [
       '"plan": only after plan.md is approved, save the current run\'s plan.json derived from it (goal; waves with id, gate and tasks; each task id, title, intent, category, owns[], deps[]); tasks in one wave must not own the same files, and category is a routing name from the config, not the intent. A rejected plan can be fixed and sent again; a different plan.md needs a new draft and approval.',
       '"verified" / "abandon": close a task with a one-line `quality` note on how good the result was ("abandon" also closes a scout that brought nothing back). "gate": mark a wave\'s gate passed once all its tasks are closed; the next wave cannot be dispatched before that.',
       '"finish": after the last gate has passed, record the run as finished; the user then closes it with /omh close (nothing is merged or removed).',
-      '"recheck": re-read the live status of the worker holding `task` and correct its phase, when an alert (stalled, idle without result) looks wrong because the worker is in fact working or has reported.',
+      '"recheck": re-read the live status of the worker holding `task` and correct its phase, when an alert (stalled, idle without result) looks wrong because the worker is in fact working or has reported. "extend": push the next overtime check out when a long-running worker is fine (task; optional minutes, default one more limit).',
     ].join(' '),
     input: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['show', 'draft', 'plan', 'verified', 'abandon', 'gate', 'recheck', 'finish'] },
+        action: { type: 'string', enum: ['show', 'draft', 'plan', 'verified', 'abandon', 'gate', 'recheck', 'extend', 'finish'] },
+        minutes: { type: 'number', description: 'For "extend": minutes to wait before the next overtime check (default: one more limit)' },
         markdown: { type: 'string', description: 'For "draft": the whole plan, as markdown' },
         name: { type: 'string', description: 'For "draft": a short slug naming new work, which starts a new run (.omh/runs/<date>-<name>/). Leave it out to revise the current run\'s plan.' },
         plan: { type: 'object', description: 'For "plan": { goal, waves: [{ id, gate, tasks: [{ id, title, intent, category, owns, deps }] }] }' },
@@ -127,6 +128,8 @@ async function serve(name: string, a: Args): Promise<Answer> {
           return closeTask(s(a.task) ?? '', s(a.quality) ?? '', 'abandoned')
         case 'recheck':
           return recheckTask(s(a.task) ?? '')
+        case 'extend':
+          return extendTask(s(a.task) ?? '', typeof a.minutes === 'number' ? a.minutes : undefined)
         case 'finish':
           return finishRun()
         case 'gate':

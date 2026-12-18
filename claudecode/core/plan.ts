@@ -136,11 +136,12 @@ export type TaskFacts = {
 export function taskStatus(f: TaskFacts): OmhTaskStatus {
   if (f.verified) return 'verified'
   if (f.abandoned) return 'abandoned'
+  // A result.md from a worker still at it is a draft: the task is back once the worker has stopped.
+  if (f.phase === 'blocked') return 'blocked'
+  if (f.phase === 'dispatched' || f.phase === 'running' || f.phase === 'checking') return 'working'
   if (f.hasResult) return 'reported'
   if (!f.dispatched) return 'pending'
   switch (f.phase) {
-    case 'blocked':
-      return 'blocked'
     case 'stalled':
     case 'idle-no-result':
     case 'gone':

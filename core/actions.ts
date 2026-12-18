@@ -3,7 +3,8 @@
 
 
 import type { OmhWorker } from './types'
-import { type BackendSetting, configProblems, isSubagentProfile, statusReportProblems, type Config } from './config'
+import { BLOCKED_CHECK_URL } from './blocked-check'
+import { type BackendSetting, claudeTrustProblem, configProblems, expandArgs, isSubagentProfile, maxTaskMs, statusReportProblems, type Config } from './config'
 import { diagnose, excerpt } from './diagnose'
 import { hasText, listWorkers, ownsWorker, readGates, readJson, remove, runTag, runWorkerName, writeJson, type Closing, type DispatchFile, type WorkerFile } from './files'
 import { agentStatus, closePane, paneExists, promptWorker, readCommand, readScreen, resolveBackend, type BackendKind } from './backend'
@@ -148,13 +149,20 @@ export async function spawn(args: SpawnArgs): Promise<Spawned | Answer> {
   if (!spec) return fail(`profile '${profile}' uses unknown agent '${prof.agent}'`)
   if (spec.launch === 'subagent') return fail(`profile '${profile}' runs as a subagent, which starts with its task: omh_dispatch it instead`)
   const cwd = args.cwd ?? p.root
+  // A pane worker whose agent has a preflight: fail before a pane is made, with the fix.
+  if (spec.trust === 'claude-json') {
+    const problem = await claudeTrustProblem($, cwd, spec.env ?? {})
+    if (problem !== null) return fail(problem)
+  }
   const kind = await backendOf(cfg)
   if ('error' in kind) return fail(kind.error)
+  // Agent-level args go first, so every profile of the agent gets them; placeholders resolve here.
+  const launchArgs = expandArgs([...(spec.args ?? []), ...prof.args], { cwd, root: p.root, omh_dir: p.omh.startsWith('/') ? p.omh : `${p.root}/${p.omh}` })
 
   let pane: string
   let started: Awaited<ReturnType<typeof startAgent>>
   if (kind.kind === 'hc') {
-    const s = await startHcWorker(args.name, cfg, spec, prof.args, cwd)
+    const s = await startHcWorker(args.name, cfg, spec, launchArgs, cwd)
     if ('text' in s) return s
     ;({ pane, started } = s)
   } else {
@@ -163,7 +171,7 @@ export async function spawn(args: SpawnArgs): Promise<Spawned | Answer> {
     } catch (err) {
       return fail(`could not get a pane: ${(err as Error).message}`)
     }
-    started = await startAgent(args.name, pane, spec.launch, spec, prof.args, cwd)
+    started = await startAgent(args.name, pane, spec.launch, spec, launchArgs, cwd)
   }
   const file: WorkerFile = {
     name: args.name,
@@ -511,6 +519,7 @@ export async function dispatch(a: DispatchArgs): Promise<Answer> {
           '',
           `    ${result}`,
           '',
+          'Its first line is `STATUS: DONE`, or `STATUS: BLOCKED <one-sentence reason>` when you could not do the task.',
           'Include: summary of what you did or found, files changed (if any), how you verified it (commands and their outcome), and open questions or risks.',
           'Then reply in the chat with exactly one line and nothing else:',
           `DONE ${result}`,
@@ -527,6 +536,8 @@ export async function dispatch(a: DispatchArgs): Promise<Answer> {
   await remove($, p.abandoned(run, task.id))
   await $.fs.write(p.brief(run, task.id), brief)
   const now = await $.clock.now()
+  // The limit is fixed now: a later config change must not move a task already in flight.
+  const overtimeMs = maxTaskMs(cfg, category)
   const record: DispatchFile = {
     task: task.id,
     worker: worker.name,
@@ -547,7 +558,7 @@ export async function dispatch(a: DispatchArgs): Promise<Answer> {
   const instruction = handoffPrompt({ brief: p.brief(run, task.id), result, owns: scout ? [] : task.owns, scout, subagent: sub })
 
   if (sub) {
-    const started = await startSubagent(worker, prof, instruction, `omh ${task.id}`, a.cwd ?? p.root, { run, task: task.id, dir, category, at: now })
+    const started = await startSubagent(worker, prof, instruction, `omh ${task.id}`, a.cwd ?? p.root, { run, task: task.id, dir, category, at: now, overtimeMs })
     if ('text' in started) {
       if (prev) await writeJson($, p.dispatch(run, task.id), prev)
       else await remove($, p.dispatch(run, task.id))
@@ -560,7 +571,7 @@ export async function dispatch(a: DispatchArgs): Promise<Answer> {
     // Recorded before the prompt: the agent can report `working` while the prompt call is still
     // returning, and the watcher never repeats it. A `working` fed to an idle worker is dropped.
     const idle = (await workers())[worker.name] ?? worker
-    await feed(worker.name, { kind: 'dispatch', at: now, task: task.id, run })
+    await feed(worker.name, { kind: 'dispatch', at: now, task: task.id, run, overtimeMs })
     try {
       await promptWorker($, worker, instruction)
     } catch (err) {
@@ -594,7 +605,7 @@ async function startSubagent(
   prompt: string,
   description: string,
   cwd: string,
-  t: { run: string; task: string; dir: string; category: string; at: number },
+  t: { run: string; task: string; dir: string; category: string; at: number; overtimeMs: number },
 ): Promise<OmhWorker | Answer> {
   const $ = host()
   const p = paths()
@@ -608,7 +619,7 @@ async function startSubagent(
   const file: WorkerFile = { name: w.name, category: t.category, profile: w.profile, family: w.family, agent: w.agent, pane: worker.pane, cwd, run: t.run, task: t.task, task_dir: t.dir, ...(leadId() !== null && { lead: leadId()! }) }
   await writeJson($, p.agent(w.name), file)
   await setWorker(worker)
-  await feed(w.name, { kind: 'dispatch', at: t.at, task: t.task, run: t.run })
+  await feed(w.name, { kind: 'dispatch', at: t.at, task: t.task, run: t.run, overtimeMs: t.overtimeMs })
   // Spawned means started: it is working from here on.
   await feed(w.name, { kind: 'status', status: 'working', at: await $.clock.now() })
   armSubagentPoll()
@@ -625,7 +636,9 @@ async function startSubagent(
 async function freeWorker(holder: OmhWorker): Promise<void> {
   const $ = host()
   const p = paths()
-  await setWorker({ ...holder, phase: holder.phase === 'gone' ? 'gone' : 'idle', task: null, run: null, diagnosis: null })
+  rt.timers.get(`overtime:${holder.name}`)?.cancel()
+  rt.timers.delete(`overtime:${holder.name}`)
+  await setWorker({ ...holder, phase: holder.phase === 'gone' ? 'gone' : 'idle', task: null, run: null, diagnosis: null, overtimeAt: null, overtimeMs: 0 })
   const wf = await readJson<WorkerFile>($, p.agent(holder.name))
   if (wf) await writeJson($, p.agent(holder.name), { ...wf, run: p.boundRun, task: null, task_dir: null })
 }
@@ -887,8 +900,10 @@ export async function closeTask(taskId: string, quality: string, how: 'verified'
   return ok(`${taskId} marked ${how}. ${open.length > 0 ? `Wave ${wave?.id} still open: ${open.join(', ')}.` : `Every task in wave ${wave?.id} is closed: run its gate (“${wave?.gate}”) and mark it with omh_status action "gate".`}`)
 }
 
-/** Re-read the live status of the worker holding a task and correct its phase: for an alert the lead thinks is wrong. */
-export async function recheckTask(taskId: string): Promise<Answer> {
+type TaskHolder = { run: string; taskId: string; holder: OmhWorker }
+
+/** The worker a task is with now: dispatch.json's current worker, else the last one that held it. */
+async function taskHolder(taskId: string): Promise<TaskHolder | Answer> {
   const $ = host()
   const sk = scoutKey(paths(), taskId)
   if (sk !== null) taskId = sk.key
@@ -905,15 +920,59 @@ export async function recheckTask(taskId: string): Promise<Answer> {
           .filter(w => w.run === run && w.task === taskId && w.phase !== 'gone')
           .at(-1)
   if (!holder) return fail(`no worker holds task ${taskId}`)
+  return { run, taskId, holder }
+}
+
+/** Re-read the live status of the worker holding a task and correct its phase: for an alert the lead thinks is wrong. */
+export async function recheckTask(taskId: string): Promise<Answer> {
+  const found = await taskHolder(taskId)
+  if (!('holder' in found)) return found
+  const { taskId: id, holder } = found
   const r = await recheck(holder.name)
   if (!r) return fail(`worker '${holder.name}' is no longer recorded`)
   await refreshRun()
   const { before, after, live } = r
   const changed = before.phase !== after.phase
   return ok(
-    `${taskId} → ${holder.name}: live status ${live}; phase ${changed ? `${before.phase} → ${after.phase}` : `stays ${after.phase}`}.` +
+    `${id} → ${holder.name}: live status ${live}; phase ${changed ? `${before.phase} → ${after.phase}` : `stays ${after.phase}`}.` +
       (changed && after.phase === 'running' ? ' The alert was a missed transition: the worker is running again; you will be woken when the wave settles.' : '') +
-      (!changed && (after.phase === 'stalled' || after.phase === 'idle-no-result') ? ` Read its screen with \`${readCommand(holder)}\` before re-dispatching or abandoning.` : ''),
+      (!changed && (after.phase === 'stalled' || after.phase === 'idle-no-result') ? ` Read its screen with \`${readCommand(holder)}\` before re-dispatching or abandoning.` : '') +
+      (!changed && after.diagnosis?.verdict === 'overtime' ? ' If it is fine and should keep going, call omh_status action "extend" with its task.' : ''),
+  )
+}
+
+/** Push the next overtime check out: the lead saw the worker running and is fine with it. */
+export async function extendTask(taskId: string, minutes?: number): Promise<Answer> {
+  const $ = host()
+  const found = await taskHolder(taskId)
+  if (!('holder' in found)) return found
+  const { holder } = found
+  if (holder.phase !== 'dispatched' && holder.phase !== 'running') {
+    return fail(`task ${found.taskId} is not out with a running worker (${holder.name} is ${holder.phase}); extend applies only while a task is running`)
+  }
+  if (holder.run !== null && holder.task !== null && (await hasText($, paths().result(holder.run, holder.task)))) {
+    return fail(`task ${found.taskId} already has a result.md, so it is not running any more. Call omh_status action "recheck" to settle it.`)
+  }
+  if (minutes !== undefined && !(Number.isFinite(minutes) && minutes > 0)) return fail('minutes must be a positive number')
+  const ms = minutes !== undefined ? Math.round(minutes * 60_000) : holder.overtimeMs
+  if (!(ms > 0)) {
+    return fail(
+      `task ${found.taskId} has no time limit (max_task_minutes is 0 for its category) and no "minutes" was given, so there is nothing to extend. Set max_task_minutes in the config, or call extend with minutes.`,
+    )
+  }
+  const now = await $.clock.now()
+  await feed(holder.name, { kind: 'extend', at: now, ms })
+  // Read the reply from the state the transition wrote, not the stale holder.
+  const after = (await workers())[holder.name] ?? holder
+  await refreshRun()
+  // The transition refuses an extension when the task settled meanwhile (result landed, phase moved).
+  if (after.overtimeAt !== now + ms) {
+    return fail(`task ${found.taskId} changed while extending (${holder.name} is ${after.phase}); call omh_status action "recheck" to see where it stands`)
+  }
+  const elapsed = after.dispatchedAt !== null ? Math.max(0, now - after.dispatchedAt) : 0
+  const due = new Date(after.overtimeAt ?? now + ms)
+  return ok(
+    `extended ${found.taskId} (${holder.name}): next check at ${due.toISOString()} (${Math.round(ms / 60_000)} min from now). It has been out ${Math.round(elapsed / 60_000)} min so far.`,
   )
 }
 
@@ -1079,6 +1138,9 @@ export async function check(): Promise<Answer> {
     else agents.push([a, spec.launch, (await which(spec.bin)) ? `✅ ${code(spec.bin)}${versions[a] ? ` ${versions[a]}` : ''}` : `⛔ missing ${code(spec.bin)}`])
   }
   const problems = configProblems(cfg)
+  if (cfg.blockedCheck?.enabled === true && cfg.blockedCheck.url === BLOCKED_CHECK_URL && !(await $.env.get('TYPESAFE_API_KEY'))?.trim()) {
+    problems.push('blocked_check is enabled with the default url, but TYPESAFE_API_KEY is not set')
+  }
   const reporting = 'error' in kind ? [] : statusReportProblems(cfg, kind.kind, versions)
   const profiles = Object.entries(cfg.profiles).map(([n, pr]) => [
     n,

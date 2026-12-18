@@ -30,6 +30,7 @@ When the lead dispatches a task, `oh-my-herdr` walks down the category's list an
 {
   "max_concurrent": 5,        // max active workers at once (panes + subagents combined)
   "max_panes_per_tab": 4,     // panes per worker tab (see Worker tabs below)
+  "max_task_minutes": 0,      // wake the lead when a task runs longer; 0 = off (see Task time limit below)
   "profiles": {
     "claude-sonnet": {
       "agent": "claude",
@@ -61,7 +62,7 @@ When the lead dispatches a task, `oh-my-herdr` walks down the category's list an
 | Field | What it does |
 | --- | --- |
 | `agent` | How the worker is launched. Built-in options: `claude`, `pi`, `senpi`, `opencode`, `agy`, `subagent`, or `oc-subagent` (defined in [agents.json](../skills/oh-my-herdr/assets/agents.json)), or any custom entry you add under `agents`. |
-| `args` | CLI flags passed straight to the agent (model name, thinking level, permission mode, etc.). |
+| `args` | CLI flags passed to the agent (model name, thinking level, permission mode, etc.). `{cwd}`, `{root}` and `{omh_dir}` expand at spawn ([details](#placeholders-in-args)). |
 | `family` | Any label you choose (e.g. `claude`, `deepseek`, `gemini`). Reviewers are automatically routed to a different family than the implementer. |
 | `model`, `subagent_type` | For subagent profiles only. Sets the model alias/ID and agent type (`general-purpose` by default in Claude Code). For `oc-subagent`, `kind` (`general`) and `model` come from the agent definition unless overridden here ([details](opencode.md#opt-in-opencode-child-sessions)). |
 | `quota` | The quota provider name when it can't be inferred from `agent`/`args`. Set to `null` to skip quota checks for this profile ([details](quota.md)). |
@@ -73,7 +74,88 @@ The lead routes tasks using eight standard categories: `explore`, `librarian`, `
 A category value can be:
 - A list of profile names (fallback order),
 - A single profile name string, or
-- An object `{ "profiles": [...], "preamble": "..." }` if you want to attach a custom role instruction file (defaults live in `skills/oh-my-herdr/assets/preambles/`).
+- An object `{ "profiles": [...], "preamble": "...", "max_task_minutes": N }` for a custom role instruction file and/or a per-category time limit (defaults live in `skills/oh-my-herdr/assets/preambles/`).
+
+---
+
+## Task time limit (`max_task_minutes`)
+
+A worker can stay busy past the point where it is useful. Set a time limit, in minutes, to have the lead check on it. `0` (the default) turns the limit off:
+
+```json
+{
+  "max_task_minutes": 45
+}
+```
+
+A category can override the global value in its object form. `0` turns it off for that category:
+
+```json
+{
+  "categories": {
+    "deep": { "profiles": ["go-deepseek", "claude-sonnet"], "max_task_minutes": 90 },
+    "quick": ["go-deepseek"]
+  }
+}
+```
+
+The limit is fixed when the task is dispatched, so a later config change does not move a task already in flight. It counts wall-clock time from dispatch.
+
+At the limit the lead is woken with an `overtime` alert. The worker keeps running and its phase does not change. The reminder repeats every limit while the task stays `dispatched` or `running`.
+
+When the lead gets the alert:
+1. Read the worker's screen.
+2. If the work is fine, call `omh_status` with `action: "extend"` and the task. `minutes` is optional; without it the next check is one more limit away.
+3. If it is stuck, re-dispatch the task or `abandon` it.
+4. If the phase looks wrong (it finished or is working again), call `recheck` with the task.
+
+Scouts and subagent workers are covered too. A `blocked` worker is not reminded while it waits (it already has a blocked alert), but the clock keeps counting; when it reports working again, an overdue check fires almost at once. The same goes for `stalled`, `checking` (done without a result yet) and `idle-no-result`: no reminder while in them, and the clock resumes from where it stood if the worker goes back to work. A worker that finishes, disappears or is re-dispatched drops its check.
+
+---
+
+## Blocked check (`blocked_check`)
+
+`blocked` alerts can be false alarms: the screen reading can match text while the agent is still working. This opt-in check asks Jev (TypeSafe's decision model) whether the bottom of a pane worker's screen really needs a person before the lead is woken. It is off by default; with the block absent or `enabled` false, alerts behave as before.
+
+```json
+{
+  "blocked_check": {
+    "enabled": false,
+    "url": "https://api.typesafe.ai/v1/systemone",
+    "model": "jev-latest",
+    "false_alarm_below": 0.1
+  }
+}
+```
+
+| Field | Default | What it does |
+| --- | --- | --- |
+| `enabled` | `false` | Turns the check on. |
+| `url` | `https://api.typesafe.ai/v1/systemone` | Where the request is sent. Must be `https`, or `http` on `localhost`, `127.0.0.1` or `[::1]`; embedded credentials are rejected. |
+| `model` | `"jev-latest"` | Model name sent in the request. |
+| `false_alarm_below` | `0.1` | Probability threshold (0–1). Only a probability strictly below this value is held as a likely false alarm. |
+
+The API key is read only from the `TYPESAFE_API_KEY` environment variable of the lead's process, never from config, logs, or error messages. Set it before starting the lead, and restart the lead after setting or changing it.
+
+When a pane worker enters `blocked`:
+
+- A probability strictly below `false_alarm_below` is a likely false alarm: nothing is raised, and the worker is looked at again every 30 s while it stays `blocked`.
+- If it is still `blocked` after the third re-check (about 90 s), the lead is woken regardless of the answer.
+- A probability at or above the threshold (a yes or an unsure answer), any error, or no answer within 2 s wakes the lead at once.
+
+The 2 s timeout and the 30 s / three-recheck schedule are fixed in code, not configurable. Turning the check off while a worker is held wakes the lead at its next re-check, at most 30 s later.
+
+**Cost of a wrong answer:** the default threshold is a starting value and has not been calibrated; no accuracy is claimed. A real block misjudged as a false alarm is reported about 90 s late, plus the time the calls take.
+
+> **Privacy warning:** when enabled, the check sends the worker's agent name and the last 40 non-empty lines of its terminal screen to the configured `url` (Jev at TypeSafe by default). The screen text is sent unredacted and may contain code, output, or secrets. The `blocked_check` event records only the judgement fields, never the screen text.
+
+A project's `.omh/config.json` can set `blocked_check.url`, so a repository decides where its workers' screens and your `TYPESAFE_API_KEY` are sent. Check that file in repositories you did not write.
+
+`url` can point to any service speaking the same request format: a `POST` of JSON `{ model, state: { agent, screen }, questions: { needs_attention: { type: "noul", instructions } } }`, expecting `{ "answers": { "needs_attention": { "noul": <probability 0..1> } } }`. It must use `https`, or `http` on localhost. Without a key no `Authorization` header is sent; with the default URL and no key, no request is sent and the lead is woken as before.
+
+Only pane workers' `blocked` alerts are checked. Subagent workers, `stalled`, `idle-no-result`, `gone`, and `overtime` alerts, and a report that starts with `STATUS: BLOCKED`, always wake the lead as before. When enabled, `/omh check` reports a bad `url`, a `false_alarm_below` outside 0–1, and a missing `TYPESAFE_API_KEY` when the URL is the default.
+
+To tune it, inspect `blocked_check` records in `.omh/events.jsonl` (`worker`, `task`, `check`, `probability` or `reason`, and `result`), and try sample screens with `bun scripts/jev-blocked-eval.ts` from a source checkout.
 
 ---
 
@@ -198,21 +280,178 @@ Running `/omh approve [<id>]` binds your current session to that run in whicheve
 
 ---
 
+## Worker trust and `.omh` access in worktrees
+
+A worker in a fresh worktree can hit two separate obstacles. Both come from the worktree living outside the main checkout.
+
+**1. Folder trust.** The first time an agent opens a folder it hasn't seen, it may ask you to trust it. herdr worktrees live at `~/.herdr/worktrees/<repo>/<branch>`, and that is outside the repo, so every new worktree is a new folder.
+
+**2. `.omh/` is outside the workspace.** `oh-my-herdr` always resolves `.omh/` through `git rev-parse --git-common-dir`, which points at the main checkout. That holds from a herdr worktree too:
+
+```
+~/.herdr/worktrees/lumewarp/x  →  ~/codes/github/lumewarp/.omh
+```
+
+The worker starts in the worktree, so the central `.omh/` is outside its workspace and behind a hidden path. `agy` asks before writing there, even in `--mode auto`.
+
+### Per-agent behaviour
+
+| Agent | Trust dialog | What `oh-my-herdr` does |
+| --- | --- | --- |
+| `agy` | Yes, and a trusted parent does **not** cover subfolders. | Adds a session-only `--settings` that trusts the exact cwd and allows writes to the central `.omh`. |
+| `claude` | Yes, but trust **is** inherited from any ancestor. | Reads `~/.claude.json` before spawning and fails fast with the trust hint. Never writes that file. |
+| `opencode`, `pi`, `senpi` | No dialog. | Nothing needed. |
+
+**agy.** The built-in `agy` entry passes `--settings` with `trustedWorkspaces: ["{cwd}"]` and `permissions.allow: ["write_file({omh_dir})"]`, so a new worktree starts with no trust dialog and no write prompt for `.omh/`. The flag is session-only and never saved to `~/.gemini/antigravity-cli/settings.json`. Override or clear it under `agents.agy` (shown below).
+
+**claude.** Trust is inherited, so one accepted ancestor covers every worktree below it. Fix it once with `cd ~/.herdr/worktrees && claude`, answer "Yes, I trust this folder", then exit. Before starting a claude worker, `oh-my-herdr` reads `~/.claude.json` (read-only) and fails fast with this hint if neither the cwd nor an ancestor is trusted; if the file is missing or unreadable, or the cwd is not an absolute path, the check is skipped. It reads `$CLAUDE_CONFIG_DIR/.claude.json` when that is set (as claude does), and compares the resolved (symlink-free) path. It never writes `~/.claude.json`, which would race running Claude Code sessions. If the check is ever wrong for your setup, turn it off with `"agents": {"claude": {"trust": null}}` in `config.json`.
+
+**opencode, pi, senpi.** No trust dialog in a fresh folder, so nothing to configure.
+
+### Placeholders in `args`
+
+Agent `args` (`agents.<name>.args`) and profile `args` accept these placeholders:
+
+| Placeholder | Expands to |
+| --- | --- |
+| `{cwd}` | The worker's start directory (for example, the worktree). |
+| `{root}` | The lead's checkout. |
+| `{omh_dir}` | The absolute central `.omh` directory. |
+
+When an argument holds a JSON value (`{...}`, `[...]` or `--flag={...}`), placeholder values are JSON-escaped, so a path containing `"` or `\` cannot break it. A bare `{omh_dir}` or a plain path gets the value as is. Agent-level `args` are prepended before the profile's `args`.
+
+The built-in `agy` entry uses this to cover every worktree without a per-repo edit:
+
+```json
+{
+  "agents": {
+    "agy": {
+      "args": [
+        "--settings",
+        "{\"trustedWorkspaces\":[\"{cwd}\"],\"permissions\":{\"allow\":[\"write_file({omh_dir})\"]}}"
+      ]
+    }
+  }
+}
+```
+
+Add this to your `config.json` to override the built-in value. Set `"args": []` to clear it:
+
+```json
+{ "agents": { "agy": { "args": [] } } }
+```
+
+A profile that passes its own `--settings` probably replaces the built-in one (the last flag wins, untested). Merge the keys into one object, and clear the agent-level args in the same config: otherwise they are prepended too and agy receives two `--settings` flags.
+
+```json
+{
+  "agents": { "agy": { "args": [] } },
+  "profiles": {
+    "agy-gemini": {
+      "agent": "agy",
+      "family": "gemini",
+      "args": [
+        "--model", "gemini-4-neon-medium", "--mode", "auto",
+        "--settings", "{\"trustedWorkspaces\":[\"{cwd}\"],\"permissions\":{\"allow\":[\"write_file({omh_dir})\"]}}"
+      ]
+    }
+  }
+}
+```
+
+### Running agy yourself
+
+If you launch `agy` outside `oh-my-herdr`, pick one of these.
+
+**Template A: add the `.omh` directory for the session.** A profile override passes `--add-dir`:
+
+```json
+{
+  "profiles": {
+    "agy-gemini": {
+      "agent": "agy",
+      "family": "gemini",
+      "args": ["--model", "gemini-4-neon-medium", "--mode", "auto", "--add-dir", "{omh_dir}"]
+    }
+  }
+}
+```
+
+**Template B: allow it once per repo in agy's settings.** Add an absolute rule to `~/.gemini/antigravity-cli/settings.json`:
+
+```json
+{
+  "permissions": {
+    "allow": ["write_file(/absolute/path/to/main-checkout/.omh)"]
+  }
+}
+```
+
+A rule covers the directory recursively, and a write rule also allows reading. Run this from any worktree of the repo (a herdr worktree included). It finds the main checkout itself, backs up the file, and merges the rule:
+
+```sh
+MAIN=$(git rev-parse --path-format=absolute --git-common-dir | xargs dirname)
+SETTINGS=~/.gemini/antigravity-cli/settings.json
+mkdir -p "$(dirname "$SETTINGS")"
+[ -f "$SETTINGS" ] || echo '{}' > "$SETTINGS"
+cp "$SETTINGS" "$SETTINGS.bak"
+jq --arg rule "write_file($MAIN/.omh)" \
+  '.permissions.allow = ((.permissions.allow // []) + [$rule] | unique)' \
+  "$SETTINGS" > "$SETTINGS.tmp" && mv "$SETTINGS.tmp" "$SETTINGS"
+```
+
+To add a folder to `trustedWorkspaces` (for example, when you launch `agy` in a worktree yourself), run this from that folder. It adds the exact folder; agy does not extend trust to subfolders:
+
+```sh
+jq --arg ws "$PWD" '.trustedWorkspaces = ((.trustedWorkspaces // []) + [$ws] | unique)' \
+  ~/.gemini/antigravity-cli/settings.json > /tmp/agy-settings.json &&
+  mv /tmp/agy-settings.json ~/.gemini/antigravity-cli/settings.json
+```
+
+`~/.gemini/settings.json` belongs to the legacy Gemini CLI. agy reads `~/.gemini/antigravity-cli/settings.json`, so edits to the old file do nothing.
+
+### Warnings
+
+- **Globs are undocumented.** Rules like `*/.omh/*` or `**/.omh/**` may be accepted and then silently never match. Use absolute paths.
+- **Avoid `--dangerously-skip-permissions`.** It removes the prompts and the safety net at once.
+- **`--mode auto` needs agy's terminal sandbox.** If the sandbox is unavailable (some WSL or container setups), agy silently runs in default mode and asks for every write. Check the status bar to confirm auto mode is really on.
+
+### Not verified yet
+
+These parts follow agy's documentation and a live check of the trust dialog, but were not exercised end to end:
+
+- Whether `--add-dir` works on a dot-directory such as `.omh`.
+- How `--settings` merges when both the agent and the profile pass one.
+- Whether the `write_file` rule takes effect during a model turn.
+
+Check once in a real worktree. If a prompt still appears, use Template B.
+
+### Sources
+
+- [agy permissions](https://antigravity.google/docs/permissions.md)
+- [agy CLI reference](https://antigravity.google/docs/cli/reference.md)
+- [agy modes](https://antigravity.google/docs/cli/modes)
+- [settings.json schema](https://antigravity.google/schemas/v1/settings.json)
+
+---
+
 ## Customizing agents (advanced)
 
 You can define custom CLI agents or override built-in ones under `"agents"`:
 
 ```jsonc
-"agents": {
-  "claude":   { "launch": "herdr-kind", "kind": "claude" },
-  "senpi":    {
-    "launch": "command",
-    "command": ["senpi"],
-    "detect_as": "pi",
-    "stall_seconds": 45,
-    "diagnose": { "config-error": ["Model is unavailable"] }
-  },
-  "subagent": { "launch": "subagent" }
+{
+  "agents": {
+    "claude":   { "launch": "herdr-kind", "kind": "claude" },
+    "senpi":    {
+      "launch": "command",
+      "command": ["senpi"],
+      "detect_as": "pi",
+      "stall_seconds": 45,
+      "diagnose": { "config-error": ["Model is unavailable"] }
+    },
+    "subagent": { "launch": "subagent" }
+  }
 }
 ```
 
@@ -225,18 +464,23 @@ You can define custom CLI agents or override built-in ones under `"agents"`:
 ### Additional agent fields
 
 - **`host`:** For `"launch": "subagent"` agents — either `"claudecode"` (default) or `"opencode"` (used by `oc-subagent` in [agents.json](../skills/oh-my-herdr/assets/agents.json)). Profiles for the other host are automatically filtered out so one config works on both.
+- **`args`:** Extra launch arguments for every profile of this agent, prepended before the profile's `args`. `{cwd}`, `{root}` and `{omh_dir}` expand at spawn ([details](#placeholders-in-args)).
+- **`trust`:** A preflight before a pane worker starts. `"claude-json"` reads `~/.claude.json` (read-only) for a trusted cwd or parent and fails fast with how to trust one; the built-in `claude` entry uses it.
 - **`reports`, `min_version`, `version_cmd`:** Declare which backends an agent can report status to, and the minimum required version:
   ```jsonc
-  "senpi": {
-    "launch": "command",
-    "command": ["senpi"],
-    "reports": ["herdr", "hc"],
-    "min_version": { "hc": "2026.11.21" },
-    "version_cmd": ["senpi", "--version"]
+  {
+    "senpi": {
+      "launch": "command",
+      "command": ["senpi"],
+      "reports": ["herdr", "hc"],
+      "min_version": { "hc": "2026.11.21" },
+      "version_cmd": ["senpi", "--version"]
+    }
   }
   ```
   If an agent can't report on the active backend (or is too old), routing automatically skips its profiles and `/omh check` flags the mismatch.
 - **`stall_seconds`:** How long (default `30`s) a worker has to start working after dispatch before being checked as stalled.
+- **`background`, `background_seconds`:** Regexes matched against the last 3 screen lines that mean "back at its prompt, but its own background commands still run". Such a worker isn't reported as `idle-no-result` until `background_seconds` (default `600`) have passed. The built-in `agy` entry matches its `N task(s)` footer; set `"background": []` to turn it off.
 - **`diagnose`:** Extra regex patterns per diagnosis verdict to supplement the built-in screen checks.
 
 ---

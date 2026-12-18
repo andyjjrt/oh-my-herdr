@@ -2,7 +2,7 @@
 
 import { describe, expect, mock, test } from 'bun:test'
 
-import { normalizeConfig } from '../config'
+import { claudeTrusted, expandArgs, maxTaskMs, normalizeConfig } from '../config'
 import { diagnose } from '../diagnose'
 import { currentRunId, openRunId, Paths, runWorkerName } from '../files'
 import { ownerOf, relativeTo } from '../guards'
@@ -140,6 +140,173 @@ describe('settle', () => {
     expect(late.effects).toEqual([{ type: 'recovered' }, { type: 'settled', phase: 'finished' }])
     // Without a task (closed by the lead) nothing comes back.
     expect(step({ ...w, task: null }, { kind: 'status', at: 60_000, status: 'working' }, FACTS).worker.phase).toBe('idle-no-result')
+  })
+})
+
+describe('overtime', () => {
+  const LIMIT = 60_000
+  const running = () => {
+    const d = step(base(), { kind: 'dispatch', at: 1_000, task: 'T1', run: 'r', overtimeMs: LIMIT }, FACTS)
+    return step(d.worker, { kind: 'status', at: 2_000, status: 'working' }, FACTS).worker
+  }
+
+  test('dispatch arms the timer; a tick before the due only re-arms it', () => {
+    const d = step(base(), { kind: 'dispatch', at: 1_000, task: 'T1', run: 'r', overtimeMs: LIMIT }, FACTS)
+    expect(d.worker.overtimeMs).toBe(LIMIT)
+    expect(d.worker.overtimeAt).toBe(61_000)
+    expect(d.effects).toEqual([{ type: 'timer', ms: 30_000 }, { type: 'overtime', ms: LIMIT }])
+    const w = running()
+    const early = step(w, { kind: 'tick', at: 60_999 }, FACTS)
+    expect(early.worker.phase).toBe('running')
+    expect(early.worker.overtimeAt).toBe(61_000)
+    expect(early.effects).toEqual([{ type: 'overtime', ms: 1 }])
+  })
+
+  test('at the due it alerts with the phase unchanged, then repeats every limit', () => {
+    const a = step(running(), { kind: 'tick', at: 61_000 }, FACTS)
+    expect(a.worker.phase).toBe('running')
+    expect(a.worker.overtimeAt).toBe(121_000)
+    expect(a.effects).toEqual([{ type: 'alert', phase: 'overtime' }, { type: 'overtime', ms: LIMIT }])
+    const b = step(a.worker, { kind: 'tick', at: 121_000 }, FACTS)
+    expect(b.worker.phase).toBe('running')
+    expect(b.worker.overtimeAt).toBe(181_000)
+    expect(b.effects).toEqual([{ type: 'alert', phase: 'overtime' }, { type: 'overtime', ms: LIMIT }])
+  })
+
+  test('repeated working statuses (the subagent poll) never move the due', () => {
+    let w = running()
+    for (const at of [12_000, 22_000, 32_000, 42_000, 52_000]) {
+      const r = step(w, { kind: 'status', at, status: 'working' }, FACTS)
+      w = r.worker
+      expect(w.overtimeAt).toBe(61_000)
+      expect(r.effects).toEqual([])
+    }
+    expect(step(w, { kind: 'tick', at: 61_000 }, FACTS).effects).toEqual([{ type: 'alert', phase: 'overtime' }, { type: 'overtime', ms: LIMIT }])
+  })
+
+  test('extend pushes the due to at + ms and suppresses the old reminder', () => {
+    const e = step(running(), { kind: 'extend', at: 70_000, ms: 600_000 }, FACTS)
+    expect(e.worker.overtimeAt).toBe(670_000)
+    expect(e.worker.overtimeMs).toBe(LIMIT)
+    expect(e.effects).toEqual([{ type: 'recovered' }, { type: 'overtime', ms: 600_000 }])
+    const early = step(e.worker, { kind: 'tick', at: 600_000 }, FACTS)
+    expect(early.effects.some(x => x.type === 'alert')).toBe(false)
+    expect(early.worker.overtimeAt).toBe(670_000)
+    expect(step(e.worker, { kind: 'tick', at: 670_000 }, FACTS).effects[0]).toEqual({ type: 'alert', phase: 'overtime' })
+  })
+
+  test('checking, idle-no-result and stalled pause it; going back to running re-arms from the kept due', () => {
+    const idle = step(running(), { kind: 'status', at: 5_000, status: 'idle' }, FACTS)
+    expect(idle.worker.phase).toBe('checking')
+    expect(idle.worker.overtimeAt).toBe(61_000)
+    const back = step(idle.worker, { kind: 'status', at: 6_000, status: 'working' }, FACTS)
+    expect(back.worker.phase).toBe('running')
+    expect(back.effects).toEqual([{ type: 'overtime', ms: 55_000 }])
+    expect(step(back.worker, { kind: 'tick', at: 61_000 }, FACTS).effects[0]).toEqual({ type: 'alert', phase: 'overtime' })
+
+    const inr = step(idle.worker, { kind: 'tick', at: 5_000 + FACTS.graceMs }, FACTS)
+    expect(inr.worker.phase).toBe('idle-no-result')
+    expect(inr.worker.overtimeAt).toBe(61_000)
+    const resumed = step(inr.worker, { kind: 'status', at: 70_000, status: 'working' }, FACTS)
+    expect(resumed.worker.phase).toBe('running')
+    expect(resumed.effects).toEqual([{ type: 'recovered' }, { type: 'overtime', ms: 0 }])
+
+    const d = step(base(), { kind: 'dispatch', at: 1_000, task: 'T1', run: 'r', overtimeMs: LIMIT }, FACTS)
+    const stalled = step(d.worker, { kind: 'tick', at: 31_000 }, FACTS)
+    expect(stalled.worker.phase).toBe('stalled')
+    expect(stalled.effects).toEqual([{ type: 'alert', phase: 'stalled' }])
+    const late = step(stalled.worker, { kind: 'status', at: 40_000, status: 'working' }, FACTS)
+    expect(late.effects).toEqual([{ type: 'recovered' }, { type: 'overtime', ms: 21_000 }])
+  })
+
+  test('a late timer alerts once and puts the next reminder a full limit away', () => {
+    const a = step(running(), { kind: 'tick', at: 600_000 }, FACTS)
+    expect(a.effects).toEqual([{ type: 'alert', phase: 'overtime' }, { type: 'overtime', ms: LIMIT }])
+    expect(a.worker.overtimeAt).toBe(660_000)
+  })
+
+  test('the tick that stalls a never-started worker raises only the stall', () => {
+    const d = step(base(), { kind: 'dispatch', at: 1_000, task: 'T1', run: 'r', overtimeMs: 10_000 }, FACTS)
+    const t = step(d.worker, { kind: 'tick', at: 31_000 }, FACTS)
+    expect(t.effects.filter(x => x.type === 'alert')).toEqual([{ type: 'alert', phase: 'stalled' }])
+  })
+
+  test('finish clears it; blocked keeps the due for the recovery; gone clears it', () => {
+    const w = running()
+    const fin = step(w, { kind: 'status', at: 3_000, status: 'idle' }, { ...FACTS, hasResult: true })
+    expect(fin.worker.phase).toBe('finished')
+    expect(fin.worker.overtimeAt).toBeNull()
+    expect(fin.effects).toEqual([{ type: 'overtime-cancel' }, { type: 'settled', phase: 'finished' }])
+
+    const blocked = step(w, { kind: 'status', at: 3_000, status: 'blocked' }, FACTS)
+    expect(blocked.worker.phase).toBe('blocked')
+    expect(blocked.worker.overtimeAt).toBe(61_000)
+    expect(blocked.effects).toEqual([{ type: 'overtime-cancel' }, { type: 'alert', phase: 'blocked' }])
+    const back = step(blocked.worker, { kind: 'status', at: 10_000, status: 'working' }, FACTS)
+    expect(back.worker.phase).toBe('running')
+    expect(back.worker.overtimeAt).toBe(61_000)
+    expect(back.effects).toEqual([{ type: 'recovered' }, { type: 'overtime', ms: 51_000 }])
+
+    const gone = step(w, { kind: 'status', at: 3_000, status: 'gone' }, FACTS)
+    expect(gone.worker.overtimeAt).toBeNull()
+    expect(gone.effects).toEqual([{ type: 'overtime-cancel' }, { type: 'alert', phase: 'gone' }])
+  })
+
+  test('limit 0 is inert', () => {
+    const d = step(base(), { kind: 'dispatch', at: 0, task: 'T1', run: 'r', overtimeMs: 0 }, FACTS)
+    expect(d.worker.overtimeAt).toBeNull()
+    expect(d.effects).toEqual([{ type: 'timer', ms: 30_000 }])
+    const w = step(d.worker, { kind: 'status', at: 1_000, status: 'working' }, FACTS).worker
+    expect(step(w, { kind: 'tick', at: 10_000_000 }, FACTS).effects).toEqual([])
+  })
+})
+
+describe('agent launch args and claude trust', () => {
+  const vars = { cwd: '/work/wt', root: '/work', omh_dir: '/work/.omh' }
+
+  test('expandArgs substitutes {cwd}, {root} and {omh_dir}, bare or embedded', () => {
+    expect(expandArgs(['{cwd}'], vars)).toEqual(['/work/wt'])
+    expect(expandArgs(['--dir={root}/.omh', '{omh_dir}/x'], vars)).toEqual(['--dir=/work/.omh', '/work/.omh/x'])
+    const settings = expandArgs(['--settings', '{"trustedWorkspaces":["{cwd}"],"permissions":{"allow":["write_file({omh_dir})"]}}'], vars)
+    expect(settings).toEqual(['--settings', '{"trustedWorkspaces":["/work/wt"],"permissions":{"allow":["write_file(/work/.omh)"]}}'])
+  })
+
+  test('an argument that starts with { or [ has its values JSON-escaped', () => {
+    expect(expandArgs(['{"trustedWorkspaces":["{cwd}"]}'], { ...vars, cwd: '/tmp/a"b' })).toEqual(['{"trustedWorkspaces":["/tmp/a\\"b"]}'])
+    expect(expandArgs(['[ "{root}" ]'], vars)).toEqual(['[ "/work" ]'])
+    // A bare placeholder is a path, not JSON; a flag=JSON value is JSON.
+    expect(expandArgs(['{cwd}', '{omh_dir}'], { ...vars, cwd: '/tmp/a"b', omh_dir: 'C:\\r\\.omh' })).toEqual(['/tmp/a"b', 'C:\\r\\.omh'])
+    expect(expandArgs(['--settings={"a":"{cwd}"}'], { ...vars, cwd: '/tmp/a"b' })).toEqual(['--settings={"a":"/tmp/a\\"b"}'])
+  })
+
+  test('unknown placeholders and args without one are left alone', () => {
+    expect(expandArgs(['--x={nope}', 'plain', '{cwd-extra}'], vars)).toEqual(['--x={nope}', 'plain', '{cwd-extra}'])
+  })
+
+  test('claude trust: an exact path and an ancestor count; untrusted or garbled does not', () => {
+    const trust = { projects: { '/work/wt': { hasTrustDialogAccepted: true } } }
+    expect(claudeTrusted(trust, '/work/wt')).toBe(true)
+    expect(claudeTrusted(trust, '/work/wt/packages/api/')).toBe(true)
+    expect(claudeTrusted(trust, '/work/other')).toBe(false)
+    expect(claudeTrusted({ projects: { '/work/wt': { hasTrustDialogAccepted: false } } }, '/work/wt')).toBe(false)
+    expect(claudeTrusted('garbled', '/work/wt')).toBe(false)
+    expect(claudeTrusted({}, '/work/wt')).toBe(false)
+  })
+
+  test('maxTaskMs: the category overrides the top level, and 0 is off', () => {
+    const cfg = normalizeConfig('/c.json', { max_task_minutes: 30, profiles: {}, categories: { deep: { profiles: [], max_task_minutes: 5 }, quick: [] } }, {})
+    expect(maxTaskMs(cfg, 'deep')).toBe(300_000)
+    expect(maxTaskMs(cfg, 'quick')).toBe(1_800_000)
+    expect(maxTaskMs(cfg, null)).toBe(1_800_000)
+    expect(maxTaskMs(null, 'deep')).toBe(0)
+    expect(maxTaskMs(normalizeConfig('/c.json', {}, {}), 'deep')).toBe(0)
+  })
+
+  test('negative time limits are config problems', () => {
+    const cfg = normalizeConfig('/c.json', { max_task_minutes: -5, profiles: {}, categories: { deep: { profiles: [], max_task_minutes: -1 } } }, {})
+    const problems = configProblems(cfg)
+    expect(problems.some(p => p.includes('max_task_minutes is negative (-5)'))).toBe(true)
+    expect(problems.some(p => p.includes("category 'deep' has a negative max_task_minutes (-1)"))).toBe(true)
   })
 })
 
@@ -479,6 +646,16 @@ describe('diagnose', () => {
     ].join('\n')
     expect(run('claude', screen).verdict).toBe('permission-prompt')
   })
+  test("agy's folder-trust prompt", () => {
+    const screen = [
+      ' Accessing workspace:',
+      ' /work.worktrees/feat',
+      ' Do you trust the contents of this project?',
+      ' ❯ Yes, I trust this folder',
+      '   No, exit',
+    ].join('\n')
+    expect(run('agy', screen).verdict).toBe('permission-prompt')
+  })
   test('quota messages win over everything else', () => {
     expect(run('claude', "You've hit your usage limit · resets 3pm\nDo you want to proceed?").verdict).toBe('quota-exhausted')
   })
@@ -505,7 +682,9 @@ describe('diagnose', () => {
     expect(run('senpi', 'just some output', { quotaExhausted: 'opencode-go weekly 99%' }).verdict).toBe('quota-exhausted')
   })
   test('a result that arrived late', () => {
-    expect(run('senpi', '', { hasResult: true }).verdict).toBe('finished-late')
+    expect(run('senpi', '', { phase: 'idle-no-result', hasResult: true }).verdict).toBe('finished-late')
+    // Blocked with a result.md: a draft written before the dialog, so the dialog is what counts.
+    expect(run('senpi', 'Allow this command?', { phase: 'blocked', hasResult: true }).verdict).toBe('permission-prompt')
   })
   test('gone without anything recognisable is a crash; otherwise unknown with the screen', () => {
     expect(run('senpi', '', { phase: 'gone' }).verdict).toBe('crashed')
@@ -530,7 +709,8 @@ describe('guards', () => {
     const mk = (f: Partial<TaskFacts>) => runView('r', '/x', r.plan, new Set(), () => ({ dispatched: true, hasResult: false, verified: false, abandoned: false, worker: 'w1', profile: 'p', phase: 'running', note: null, ...f }))
     expect(ownerOf('src/api/x.ts', r.plan, mk({}))?.task).toBe('T1')
     expect(ownerOf('src/other.ts', r.plan, mk({}))).toBe(null)
-    expect(ownerOf('src/api/x.ts', r.plan, mk({ hasResult: true }))).toBe(null)
+    expect(ownerOf('src/api/x.ts', r.plan, mk({ phase: 'finished', hasResult: true }))).toBe(null)
+    expect(ownerOf('src/api/x.ts', r.plan, mk({ hasResult: true }))?.task).toBe('T1') // a draft: its worker still runs
   })
 })
 

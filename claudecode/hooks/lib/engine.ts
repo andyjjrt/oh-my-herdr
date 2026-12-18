@@ -39,6 +39,7 @@ export async function readEnv($: EngineInterface): Promise<Partial<Record<EnvNam
     ['OPENCODE_API_KEY', await $.env.get('OPENCODE_API_KEY')],
     ['SENPI_CODING_AGENT_DIR', await $.env.get('SENPI_CODING_AGENT_DIR')],
     ['PI_CODING_AGENT_DIR', await $.env.get('PI_CODING_AGENT_DIR')],
+    ['TYPESAFE_API_KEY', await $.env.get('TYPESAFE_API_KEY')],
   ]
   const out: Partial<Record<EnvName, string>> = {}
   for (const [k, v] of pairs) if (v !== undefined && v !== '') out[k] = v
@@ -49,6 +50,13 @@ export async function readEnv($: EngineInterface): Promise<Partial<Record<EnvNam
 function leadOf(env: Partial<Record<EnvName, string>>): string | null {
   return env.HERDR_PANE_ID ?? (env.HC_TERMINAL_ID !== undefined ? `hc:${env.HC_TERMINAL_ID}` : null)
 }
+
+/**
+ * Whether the main loop is in a turn (turn.start … turn.complete in register.tsx). The session's own
+ * state is checked as well: it is `busy` for a background agent too, so it cannot say this alone, and
+ * it goes idle even if a turn's end was never heard, so a wake-up cannot be held for good.
+ */
+export const leadTurn = { open: false }
 
 export function bind($: EngineInterface, env: Partial<Record<EnvName, string>>, options: Options): Engine {
   return {
@@ -90,6 +98,11 @@ export function bind($: EngineInterface, env: Partial<Record<EnvName, string>>, 
       messages: async () => {
         const messages = await $.session.messages()
         return Array.isArray(messages) ? messages : []
+      },
+      busy: async () => {
+        if (!leadTurn.open) return false
+        const status = (await $.session.info()).state?.status
+        return status === 'busy' || status === 'waiting'
       },
     },
     state: {

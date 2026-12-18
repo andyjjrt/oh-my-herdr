@@ -6,6 +6,7 @@
 // Search order: $OMH_CONFIG → <project>/.omh/config.json → ~/.config/oh-my-herdr/config.json →
 // the plugin's skills/oh-my-herdr/assets/config.default.json.
 
+import { BLOCKED_CHECK_URL, blockedCheckUrlProblem } from './blocked-check'
 import type { Display, Engine } from './host'
 
 /** The host whose subagent API a profile targets. */
@@ -47,8 +48,16 @@ export type AgentSpec = {
   detect_as?: string
   env?: Record<string, string>
   bin: string
+  /** Extra launch arguments for every profile of this agent, before the profile's own (placeholders are expanded at spawn). */
+  args?: string[]
+  /** A preflight before a pane worker starts: `claude-json` checks ~/.claude.json for a trusted cwd or parent. */
+  trust?: 'claude-json'
   stall_seconds?: number
   diagnose?: DiagnoseRules
+  /** Regexes on the last screen lines that say the agent sits at its prompt while its own background commands run. */
+  background?: string[]
+  /** How long such a worker may wait before the lead is asked to look (default 600). */
+  background_seconds?: number
   /** Backends the agent can report status on; absent: not declared, assumed able. */
   reports?: Array<'herdr' | 'hc'>
   /** Per backend, the oldest version that reports status there. */
@@ -57,7 +66,7 @@ export type AgentSpec = {
   version_cmd?: string[]
 }
 
-export type Category = { profiles: string[]; preamble: string | null }
+export type Category = { profiles: string[]; preamble: string | null; /** Overrides the top-level max_task_minutes when set. */ maxTaskMinutes?: number }
 
 export type QuotaConfig = {
   enabled: boolean
@@ -84,6 +93,8 @@ export type HcConfig = {
   panes: 'tab' | 'none'
 }
 
+export type BlockedCheckConfig = { enabled: boolean; url: string; model: string; falseAlarmBelow: number }
+
 export type Config = {
   file: string
   dir: string
@@ -95,7 +106,10 @@ export type Config = {
   maxConcurrent: number
   /** Panes in one omh-workers tab before the next tab opens. */
   maxPanesPerTab: number
+  /** Wake the lead when a task has been out longer than this (0: off). */
+  maxTaskMinutes: number
   quota: QuotaConfig
+  blockedCheck?: BlockedCheckConfig
   profiles: Record<string, Profile>
   categories: Record<string, Category>
   agents: Record<string, AgentSpec>
@@ -109,7 +123,91 @@ const asStrings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x 
 export function normalizeCategory(raw: unknown): Category {
   if (typeof raw === 'string' || Array.isArray(raw)) return { profiles: asStrings(raw), preamble: null }
   const r = asRecord(raw)
-  return { profiles: asStrings(r.profiles), preamble: typeof r.preamble === 'string' ? r.preamble : null }
+  return {
+    profiles: asStrings(r.profiles),
+    preamble: typeof r.preamble === 'string' ? r.preamble : null,
+    ...(typeof r.max_task_minutes === 'number' && { maxTaskMinutes: r.max_task_minutes }),
+  }
+}
+
+/** The time limit of a task, in ms (0: off): the category's override, else the top-level setting. */
+export function maxTaskMs(cfg: Config | null, category: string | null): number {
+  if (cfg === null) return 0
+  const minutes = (category !== null ? cfg.categories[category]?.maxTaskMinutes : undefined) ?? cfg.maxTaskMinutes
+  return minutes > 0 ? Math.round(minutes * 60_000) : 0
+}
+
+export type ArgVars = { cwd: string; root: string; omh_dir: string }
+
+const PLACEHOLDER = /\{(cwd|root|omh_dir)\}/g
+
+/**
+ * Expand `{cwd}`, `{root}` and `{omh_dir}` in launch args. When the arg holds a JSON value (`{...}`,
+ * `[...]`, or `--flag={...}`) that still parses with JSON-escaped values, those are used, so a path
+ * with a quote or backslash cannot break it; anything else (a bare `{omh_dir}`, a plain path) gets
+ * the raw value. Unknown placeholders are left alone. Pure.
+ */
+export function expandArgs(args: readonly string[], vars: ArgVars): string[] {
+  return args.map(arg => {
+    const raw = arg.replace(PLACEHOLDER, (_, name: keyof ArgVars) => vars[name])
+    if (raw === arg) return arg
+    const escaped = arg.replace(PLACEHOLDER, (_, name: keyof ArgVars) => JSON.stringify(vars[name]).slice(1, -1))
+    const start = escaped.search(/[{[]/)
+    if (start < 0 || escaped === raw) return raw
+    try {
+      JSON.parse(escaped.slice(start))
+      return escaped
+    } catch {
+      return raw
+    }
+  })
+}
+
+/** Whether ~/.claude.json has accepted folder trust for `cwd` or one of its parents. Pure. */
+export function claudeTrusted(raw: unknown, cwd: string): boolean {
+  const projects = asRecord(asRecord(raw).projects)
+  let dir = cwd.replace(/\/+$/, '') || '/'
+  for (;;) {
+    if (asRecord(projects[dir]).hasTrustDialogAccepted === true) return true
+    if (dir === '/') return false
+    const i = dir.lastIndexOf('/')
+    dir = i <= 0 ? '/' : dir.slice(0, i)
+  }
+}
+
+/** What to tell the user when claude would stop at its folder-trust dialog. */
+export function claudeTrustMessage(cwd: string, file = '~/.claude.json'): string {
+  const clean = cwd.replace(/\/+$/, '') || '/'
+  const i = clean.lastIndexOf('/')
+  const parent = i <= 0 ? '/' : clean.slice(0, i)
+  return (
+    `claude has not trusted ${clean} or any parent folder (per ${file}), so it would stop at its trust dialog. ` +
+    `Run once \`cd ${parent} && claude\`, choose "Yes, I trust this folder", and exit. Trusting a common parent such as ~/.herdr/worktrees covers every worktree under it. ` +
+    `If this check is wrong for your setup, turn it off with "agents": {"claude": {"trust": null}} in config.json.`
+  )
+}
+
+/**
+ * The preflight for `trust: 'claude-json'`: a message when the cwd is untrusted, else null. It reads
+ * the file claude itself reads ($CLAUDE_CONFIG_DIR/.claude.json, else ~/.claude.json) and compares the
+ * physical path claude records. Anything it cannot be sure of (no file, bad JSON, no absolute path)
+ * skips the check: a false refusal is worse than the startup timeout it replaces.
+ */
+export async function claudeTrustProblem($: Engine, cwd: string, agentEnv: Record<string, string> = {}): Promise<string | null> {
+  const dir = agentEnv.CLAUDE_CONFIG_DIR || (await $.env.get('CLAUDE_CONFIG_DIR')) || (await $.env.get('HOME')) || ''
+  if (dir === '') return null
+  const file = `${dir.replace(/\/+$/, '')}/.claude.json`
+  let json: unknown
+  try {
+    json = JSON.parse(await $.fs.read(file))
+  } catch {
+    return null
+  }
+  if (!cwd.startsWith('/')) return null // relative to what the pane resolves it against: unknown here
+  const real = await $.process.run(['realpath', '--', cwd], { timeoutMs: 5_000 }).catch(() => null)
+  const path = real && real.exitCode === 0 && real.stdout.trim() !== '' ? real.stdout.trim() : cwd
+  if (claudeTrusted(json, path) || claudeTrusted(json, cwd)) return null
+  return claudeTrustMessage(path, file)
 }
 
 export function normalizeAgent(name: string, raw: unknown): AgentSpec {
@@ -128,7 +226,11 @@ export function normalizeAgent(name: string, raw: unknown): AgentSpec {
     ...(typeof r.detect_as === 'string' && { detect_as: r.detect_as }),
     ...(r.env !== undefined && { env: asRecord(r.env) as Record<string, string> }),
     bin: typeof r.bin === 'string' ? r.bin : (command[0] ?? kind ?? name),
+    ...(asStrings(r.args).length > 0 && { args: asStrings(r.args) }),
+    ...(r.trust === 'claude-json' && { trust: 'claude-json' as const }), // null in config.json turns it off
     ...(typeof r.stall_seconds === 'number' && { stall_seconds: r.stall_seconds }),
+    ...(Array.isArray(r.background) && { background: r.background.filter((x): x is string => typeof x === 'string') }),
+    ...(typeof r.background_seconds === 'number' && { background_seconds: r.background_seconds }),
     ...(r.diagnose !== undefined && { diagnose: asRecord(r.diagnose) as DiagnoseRules }),
     ...(Array.isArray(r.reports) && { reports: r.reports.filter((b): b is 'herdr' | 'hc' => b === 'herdr' || b === 'hc') }),
     ...(minVersions(r.min_version) !== undefined && { min_version: minVersions(r.min_version)! }),
@@ -164,6 +266,7 @@ export function normalizeConfig(file: string, raw: unknown, builtinAgents: unkno
   const r = asRecord(raw)
   const q = asRecord(r.quota)
   const h = asRecord(r.hc)
+  const bc = asRecord(r.blocked_check)
   const agents: Record<string, AgentSpec> = {}
   for (const [name, a] of Object.entries(asRecord(builtinAgents))) if (!name.startsWith('_')) agents[name] = normalizeAgent(name, a)
   for (const [name, a] of Object.entries(asRecord(r.agents))) {
@@ -205,12 +308,19 @@ export function normalizeConfig(file: string, raw: unknown, builtinAgents: unkno
     lead: typeof r.lead === 'string' ? r.lead : null,
     maxConcurrent: typeof r.max_concurrent === 'number' ? r.max_concurrent : 0,
     maxPanesPerTab: typeof r.max_panes_per_tab === 'number' && r.max_panes_per_tab >= 1 ? Math.floor(r.max_panes_per_tab) : 4,
+    maxTaskMinutes: typeof r.max_task_minutes === 'number' ? r.max_task_minutes : 0,
     quota: {
       enabled: q.enabled !== false,
       threshold: typeof q.threshold === 'number' ? q.threshold : 95,
       cacheSeconds: typeof q.cache_seconds === 'number' ? q.cache_seconds : 120,
       onUnknown: q.on_unknown === 'block' ? 'block' : 'allow',
       providers: normalizeProviders(q.providers),
+    },
+    blockedCheck: {
+      enabled: bc.enabled === true,
+      url: bc.url === undefined ? BLOCKED_CHECK_URL : (bc.url as string),
+      model: typeof bc.model === 'string' && bc.model.trim() !== '' ? bc.model : 'jev-latest',
+      falseAlarmBelow: bc.false_alarm_below === undefined ? 0.1 : (bc.false_alarm_below as number),
     },
     profiles,
     categories,
@@ -269,6 +379,7 @@ export function isSubagentProfile(cfg: Config, profile: string): boolean {
 /** Problems that make a config unusable or a category misroute; empty when fine. */
 export function configProblems(cfg: Config): string[] {
   const out: string[] = []
+  if (cfg.maxTaskMinutes < 0) out.push(`max_task_minutes is negative (${cfg.maxTaskMinutes}); 0 turns the time gate off`)
   for (const [name, p] of Object.entries(cfg.profiles)) {
     if (!p.agent) out.push(`profile '${name}' has no "agent"`)
     else if (!cfg.agents[p.agent]) out.push(`profile '${name}' uses unknown agent '${p.agent}'`)
@@ -276,6 +387,7 @@ export function configProblems(cfg: Config): string[] {
   for (const [name, c] of Object.entries(cfg.categories)) {
     if (c.profiles.length === 0) out.push(`category '${name}' lists no profiles`)
     for (const p of c.profiles) if (!cfg.profiles[p]) out.push(`category '${name}' lists undefined profile '${p}'`)
+    if (c.maxTaskMinutes !== undefined && c.maxTaskMinutes < 0) out.push(`category '${name}' has a negative max_task_minutes (${c.maxTaskMinutes}); 0 turns it off`)
   }
   if (cfg.lead !== null && !cfg.profiles[cfg.lead]) out.push(`lead profile '${cfg.lead}' is not defined`)
   const known = new Set(['claude', 'opencode-go', ...Object.keys(cfg.quota.providers).filter(n => cfg.quota.providers[n]!.command !== undefined)])
@@ -288,6 +400,14 @@ export function configProblems(cfg: Config): string[] {
     for (const [b, v] of Object.entries(a.min_version ?? {})) {
       if (versionParts(v).length === 0) out.push(`agent '${name}' has min_version.${b} '${v}', which is not a version`)
       else if (a.reports && !a.reports.includes(b as 'herdr' | 'hc')) out.push(`agent '${name}' has min_version.${b} but does not list '${b}' in "reports"`)
+    }
+  }
+  if (cfg.blockedCheck?.enabled === true) {
+    const urlProblem = blockedCheckUrlProblem(cfg.blockedCheck.url)
+    if (urlProblem !== null) out.push(`blocked_check.url ${urlProblem}`)
+    const threshold = cfg.blockedCheck.falseAlarmBelow
+    if (typeof threshold !== 'number' || !Number.isFinite(threshold) || threshold < 0 || threshold > 1) {
+      out.push(`blocked_check.false_alarm_below must be a number between 0 and 1 (got ${String(threshold)})`)
     }
   }
   return out

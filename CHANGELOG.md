@@ -1,5 +1,54 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Task time limit (`max_task_minutes`).** A task that stays `dispatched` or `running` past the
+  limit wakes the lead with an `overtime` diagnosis while the worker keeps running; the reminder
+  repeats every limit. Off by default (`0`), with a per-category override. `omh_status` action
+  `extend` (task, optional `minutes`, default one more limit) pushes the next check out.
+- **Agent launch args and placeholders.** `agents.<name>.args` are prepended to every profile's
+  `args`; `{cwd}`, `{root}` and `{omh_dir}` expand at spawn, JSON-escaped inside a JSON value
+  (`{...}`, `[...]`, `--flag={...}`).
+- **agy workers in fresh worktrees.** The built-in `agy` agent passes a session-only `--settings`
+  that trusts the worker's cwd and allows writes to the central `.omh`, so a new herdr worktree
+  shows no trust or `.omh` write prompt; nothing is saved to
+  `~/.gemini/antigravity-cli/settings.json`.
+- **claude trust preflight.** Before starting a claude pane worker, `oh-my-herdr` reads
+  `~/.claude.json` (or `$CLAUDE_CONFIG_DIR/.claude.json`, read-only) and fails fast with how to
+  trust a parent folder instead of waiting for the startup timeout. It never writes the file; it is
+  skipped when it can't be sure, and `"agents": {"claude": {"trust": null}}` turns it off.
+- **agy dialog diagnosis.** The permission-prompt rules now recognise agy's folder-trust dialog
+  (`Do you trust the contents of this project?`) and its command-permission prompt.
+- **Early wake-up for a BLOCKED task.** Reports now start with `STATUS: DONE` or
+  `STATUS: BLOCKED <reason>`; a blocked one wakes the lead at once instead of when the wave settles.
+- **Opt-in `blocked_check`.** Before waking the lead for a `blocked` pane worker, ask Jev (TypeSafe)
+  whether the screen really needs a person. A probability strictly below `false_alarm_below`
+  (default `0.1`) stays silent and is re-checked every 30 s, waking the lead if still `blocked`
+  after the third re-check; a probability at or above the threshold, an error or a 2 s timeout wakes
+  at once. It sends the agent name and the last 40 non-empty screen lines to the configured URL
+  unredacted, and
+  `TYPESAFE_API_KEY` comes only from the environment; off by default. See
+  [docs/configuration.md](docs/configuration.md#blocked-check-blocked_check).
+
+### Changed
+
+- **Wake-ups wait for the end of the lead's turn (Claude Code).** They used to sit in the prompt queue
+  past their stale check and arrive minutes later about a wave that was already closed.
+
+### Fixed
+
+- **Lead never woken after a dialog.** When a worker hit a dialog after writing a draft `result.md`, its
+  event queue waited for itself: the worker stayed `blocked` for good, scouts or the wave never
+  settled, and `recheck` ran into the 40 s tool timeout. The dialog is now also reported.
+- **False `idle-no-result` for agy workers** waiting on their own background commands. They are left
+  alone for up to 10 minutes (`background`, `background_seconds` per agent), then reported as
+  `background-running`.
+- **Lead not woken for a repeated outcome.** A task or scout dispatched again that came back in the same
+  state as before did not wake the lead.
+- **Wave settled too early.** A draft `result.md` from a worker still running counted as reported.
+
 ## 0.5.0 — 2026-12-03
 
 0.5.0 gathers 0.5.0-beta1 to beta4: an opencode host beside Claude Code, several runs at once

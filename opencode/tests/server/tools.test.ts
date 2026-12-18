@@ -21,7 +21,7 @@ describe('tool registration', () => {
       expect(by.omh_dispatch.input.required).toEqual(['task', 'intent', 'rationale', 'brief'])
       expect(by.omh_dispatch.input.properties.intent.enum).toEqual(['explore', 'research', 'implement', 'fix', 'review', 'plan', 'write'])
       expect(by.omh_status.input.required).toEqual(['action'])
-      expect(by.omh_status.input.properties.action.enum).toEqual(['show', 'draft', 'plan', 'verified', 'abandon', 'gate', 'recheck', 'finish'])
+      expect(by.omh_status.input.properties.action.enum).toEqual(['show', 'draft', 'plan', 'verified', 'abandon', 'gate', 'recheck', 'extend', 'finish'])
       expect(by.omh_collect.input.required).toEqual(['task'])
       expect(by.omh_spawn.input.required).toEqual(['name'])
       expect(by.omh_teardown.input.required).toBeUndefined()

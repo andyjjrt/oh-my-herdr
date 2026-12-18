@@ -21,12 +21,17 @@ export const DEFAULT_RULES: Record<string, DiagnoseRules> = {
     'permission-prompt': [
       'Do you want to (proceed|make this edit|create|run)',
       'Is this a project you created or one you trust',
+      'Do you trust the contents of this project\\?',
       'Allow .*\\?',
       '❯ 1\\. Yes',
     ],
     'config-error': ['Invalid model', 'Please run /login', 'not authenticated', 'Invalid API key', 'model .* not (found|available)'],
     crashed: ['Error: .*\\n\\s+at ', 'panicked at', 'Segmentation fault', 'command not found'],
     interrupted: ['Interrupted by user', '\\[Request interrupted'],
+  },
+  // Only phrases seen on agy's own screens: its folder-trust and command-permission dialogs.
+  agy: {
+    'permission-prompt': ['Do you trust the contents of this project\\?', 'Requesting permission for:', 'Run this command\\?'],
   },
   senpi: {
     // Not a bare "quota": senpi lists its extensions (pi-quotas, …) on screen.
@@ -46,7 +51,7 @@ export const DEFAULT_RULES: Record<string, DiagnoseRules> = {
   },
 }
 
-const HINTS: Record<OmhVerdict, string> = {
+export const HINTS: Record<OmhVerdict, string> = {
   'finished-late': 'The result arrived after the grace period; collect and verify it as usual.',
   'quota-exhausted': 'Its subscription is out of quota: dispatch the task again without naming a worker so routing skips that provider, or wait for the reset.',
   'permission-prompt': 'It is waiting on a dialog. Read it (`herdr agent read <name>` in herdr, `hc read <address>` in herdr-core; a subagent asks in this session) and ask the user before answering anything that changes files or permissions.',
@@ -54,6 +59,8 @@ const HINTS: Record<OmhVerdict, string> = {
   crashed: 'The agent crashed. Read the pane, then spawn a fresh worker for the task.',
   interrupted: 'The agent was interrupted (by the user or a keypress). Ask before re-dispatching.',
   'no-status-report': 'The agent started but never reported a status to hc (OSC 7501), so the mod cannot tell when it is ready. Its version is probably too old to report there: upgrade it (see `statusReportProblems` in /omh check, and the agent\'s "min_version" in agents.json), or route this category to another profile.',
+  'background-running': 'The agent is back at its prompt but its own background commands have been running for a long time. That can be a slow build or a hung test: look at the processes (CPU, log output), not only at the screen, before you call it a false alarm.',
+  overtime: 'The task is past its time limit and the worker is still running. Read its screen; if it is fine, call omh_status action "extend" (task, optional minutes). If it is stuck, re-dispatch or abandon it; if the phase looks wrong, call "recheck".',
   unknown: 'Nothing recognisable on screen. Read the excerpt and decide; add a rule to agents.json "diagnose" if this repeats.',
 }
 
@@ -65,8 +72,36 @@ export type DiagnoseInput = {
   quotaExhausted: string | null // the reason, when the worker's provider is over its threshold
   /** Startup timed out with the agent never having reported a status on hc. */
   neverReported?: boolean
+  /** The screen line showing background commands still running, when the agent's `background` rules match. */
+  background?: string | null
   rules?: DiagnoseRules
   at: number
+}
+
+/** The line of the screen's last lines that says background commands still run, or null. Pure. */
+export function backgroundLine(screen: string, patterns: readonly string[] | undefined): string | null {
+  if (!patterns || patterns.length === 0) return null
+  const lines = excerpt(screen, 3).split('\n')
+  for (const pattern of patterns) {
+    const re = compile(pattern)
+    const hit = re === null ? undefined : lines.find(l => re.test(l))
+    if (hit !== undefined) return hit.trim().slice(0, 300)
+  }
+  return null
+}
+
+/**
+ * Why a worker's report says it could not do the task, or null. The brief asks for a first line
+ * `STATUS: DONE` or `STATUS: BLOCKED <reason>`; without one, an upper-case BLOCKED in a heading or at
+ * the start of one of the first lines counts. Pure.
+ */
+export function blockedReport(report: string): string | null {
+  const head = report.split('\n').map(l => l.trim()).filter(l => l !== '').slice(0, 10)
+  const bare = (l: string) => l.replace(/[*_`]/g, '')
+  const status = head.map(bare).find(l => /^(#+ *)?STATUS *:/i.test(l))
+  if (status !== undefined && /: *(DONE|BLOCKED)\b/i.test(status)) return /: *BLOCKED\b/i.test(status) ? status.slice(0, 300) : null
+  const line = head.find(l => /^(#+ .*)?\bBLOCKED\b/.test(bare(l)))
+  return line === undefined ? null : bare(line).replace(/^#+ */, '').slice(0, 300)
 }
 
 function compile(pattern: string): RegExp | null {
@@ -90,7 +125,8 @@ export function excerpt(screen: string, lines = 12): string {
 export function diagnose(input: DiagnoseInput): OmhDiagnosis {
   const done = (verdict: OmhVerdict, evidence: string): OmhDiagnosis => ({ verdict, evidence, hint: HINTS[verdict], at: input.at })
 
-  if (input.hasResult) return done('finished-late', 'result.md exists')
+  // A blocked worker's result.md may be a draft it wrote before the dialog: the dialog is the news.
+  if (input.hasResult && input.phase !== 'blocked') return done('finished-late', 'result.md exists')
 
   const rules: DiagnoseRules = { ...(DEFAULT_RULES[input.agent] ?? {}), ...(input.rules ?? {}) }
   // Only the bottom of the screen describes the present; older lines are history.
@@ -107,6 +143,7 @@ export function diagnose(input: DiagnoseInput): OmhDiagnosis {
     }
   }
   if (input.quotaExhausted !== null) return done('quota-exhausted', input.quotaExhausted)
+  if (input.phase === 'idle-no-result' && input.background) return done('background-running', input.background)
   if (input.neverReported === true) return done('no-status-report', 'the agent never reported a status on hc (OSC 7501) while starting')
   // A subagent's "screen" is its status and answer (a BLOCKED reason, say): show it rather than guess.
   if (input.phase === 'gone' && input.agent !== 'subagent') return done('crashed', 'the pane closed or the agent exited before writing result.md')
