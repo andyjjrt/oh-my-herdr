@@ -21,9 +21,12 @@ tokio = { version = "1.54", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 yaml_serde = "0.10.7"
-# spool lives in a sibling checkout of oh-my-herdr (../../spool from here) during development; switch to a tagged git dependency once spool is published.
-spool-client = { path = "../../spool/crates/spool-client" }
-spool = { path = "../../spool/crates/spool" }
+# spool is pinned to a release tag. To work against a local checkout, add to .cargo/config.toml:
+#   [patch."https://github.com/lumewarp/spool"]
+#   spool-client = { path = "../../spool/crates/spool-client" }
+#   spool = { path = "../../spool/crates/spool" }
+spool-client = { git = "https://github.com/lumewarp/spool", tag = "v0.1.0" }
+spool = { git = "https://github.com/lumewarp/spool", tag = "v0.1.0" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

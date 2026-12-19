@@ -10,7 +10,10 @@
 Environment:
     SPOOL_URL             Spool base URL (default: http://127.0.0.1:8787)
     SPOOL_WEFTLINE_TOKEN  Required Bearer token for spool
-    OMH_PREFIX            Spool key prefix (default: omh)
+    OMH_PREFIX            Spool key prefix (default: omh) when SCRIBE_PROJECTS is not set
+    SCRIBE_PROJECTS       Comma-separated project codes (each its spool prefix). Every tool takes
+                          `project`; bind it (e.g. to `discord.project`) so the model cannot choose.
+                          With one project, a call without `project` uses it.
     SCRIBE_HOST           Listen host (default: 127.0.0.1)
     SCRIBE_PORT           Listen port (default: 8790)
     SCRIBE_TOKEN          Optional Bearer token required on /mcp
@@ -215,7 +218,29 @@ class BearerAuthMiddleware:
         await self.app(scope, receive, send)
 
 
-def build_server(spool: SpoolClient, host: str, port: int) -> FastMCP:
+class Projects:
+    """The projects this server writes to, each with its own spool prefix."""
+
+    def __init__(self, base_url: str, token: str, codes: list[str]) -> None:
+        self.clients = {code: SpoolClient(base_url, token, code) for code in codes}
+
+    def pick(self, project: str | None) -> SpoolClient | str:
+        """The project's client, or why there is none."""
+        if project is None:
+            if len(self.clients) == 1:
+                return next(iter(self.clients.values()))
+            return "project is required"
+        client = self.clients.get(project)
+        if client is None:
+            return f"unknown project {project!r}"
+        return client
+
+
+def build_server(projects: Projects | SpoolClient, host: str, port: int) -> FastMCP:
+    if isinstance(projects, SpoolClient):
+        one = projects
+        projects = Projects("", "", [])
+        projects.clients = {one.prefix: one}
     mcp = FastMCP(
         "scribe",
         host=host,
@@ -230,10 +255,14 @@ def build_server(spool: SpoolClient, host: str, port: int) -> FastMCP:
         body: str,
         session_id: str,
         id: str | None = None,
+        project: str | None = None,
     ) -> CallToolResult:
         """Create a new omh request document in spool."""
         if err := _validate_session_id(session_id):
             return _err(err)
+        spool = projects.pick(project)
+        if isinstance(spool, str):
+            return _err(spool)
         clean_title = " ".join(title.split())
         if not clean_title:
             return _err("title must not be empty")
@@ -264,10 +293,13 @@ def build_server(spool: SpoolClient, host: str, port: int) -> FastMCP:
         return _err(spool.describe_http_error(resp, f"writing {key}"))
 
     @mcp.tool(name="request_list", annotations=READ_ONLY)
-    async def request_list(session_id: str) -> CallToolResult:
+    async def request_list(session_id: str, project: str | None = None) -> CallToolResult:
         """List omh requests stored in spool with their titles."""
         if err := _validate_session_id(session_id):
             return _err(err)
+        spool = projects.pick(project)
+        if isinstance(spool, str):
+            return _err(spool)
         req_prefix = spool.key("requests/")
         try:
             resp = await spool.list_prefix(req_prefix)
@@ -308,10 +340,14 @@ def build_server(spool: SpoolClient, host: str, port: int) -> FastMCP:
         requests: list[str],
         session_id: str,
         batch: str | None = None,
+        project: str | None = None,
     ) -> CallToolResult:
         """Open a batch by filing a triage intent for existing request IDs."""
         if err := _validate_session_id(session_id):
             return _err(err)
+        spool = projects.pick(project)
+        if isinstance(spool, str):
+            return _err(spool)
         if not requests:
             return _err("requests list must not be empty")
         for req_id in requests:
@@ -360,10 +396,15 @@ def build_server(spool: SpoolClient, host: str, port: int) -> FastMCP:
         return _err(spool.describe_http_error(resp, f"writing {intent_key}"))
 
     @mcp.tool(name="batch_status", annotations=READ_ONLY)
-    async def batch_status(batch: str, session_id: str) -> CallToolResult:
+    async def batch_status(
+        batch: str, session_id: str, project: str | None = None
+    ) -> CallToolResult:
         """Summarise a batch's status, runs, mirrored drafts, and coverage."""
         if err := _validate_session_id(session_id):
             return _err(err)
+        spool = projects.pick(project)
+        if isinstance(spool, str):
+            return _err(spool)
         if not is_valid_id(batch):
             return _err(f"invalid batch id {batch!r}")
 
@@ -480,10 +521,14 @@ def build_server(spool: SpoolClient, host: str, port: int) -> FastMCP:
         run: str,
         feedback: str,
         session_id: str,
+        project: str | None = None,
     ) -> CallToolResult:
         """Write feedback for a run and file a revise intent."""
         if err := _validate_session_id(session_id):
             return _err(err)
+        spool = projects.pick(project)
+        if isinstance(spool, str):
+            return _err(spool)
         if not is_valid_id(batch):
             return _err(f"invalid batch id {batch!r}")
         if not is_valid_id(run):
@@ -525,10 +570,14 @@ def build_server(spool: SpoolClient, host: str, port: int) -> FastMCP:
         run: str,
         session_id: str,
         digest: str | None = None,
+        project: str | None = None,
     ) -> CallToolResult:
         """File an approve intent for a run's current mirrored draft."""
         if err := _validate_session_id(session_id):
             return _err(err)
+        spool = projects.pick(project)
+        if isinstance(spool, str):
+            return _err(spool)
         if not is_valid_id(batch):
             return _err(f"invalid batch id {batch!r}")
         if not is_valid_id(run):
@@ -578,10 +627,14 @@ def build_server(spool: SpoolClient, host: str, port: int) -> FastMCP:
         batch: str,
         session_id: str,
         run: str | None = None,
+        project: str | None = None,
     ) -> CallToolResult:
         """File a cancel intent for a single run or an entire batch."""
         if err := _validate_session_id(session_id):
             return _err(err)
+        spool = projects.pick(project)
+        if isinstance(spool, str):
+            return _err(spool)
         if not is_valid_id(batch):
             return _err(f"invalid batch id {batch!r}")
         if run is not None and not is_valid_id(run):
@@ -618,6 +671,11 @@ def main() -> None:
 
     spool_url = os.environ.get("SPOOL_URL", "http://127.0.0.1:8787").strip()
     prefix = os.environ.get("OMH_PREFIX", "omh").strip()
+    codes = [c.strip() for c in os.environ.get("SCRIBE_PROJECTS", "").split(",") if c.strip()]
+    for code in codes:
+        if not is_valid_id(code):
+            print(f"scribe: invalid project code {code!r} in SCRIBE_PROJECTS", file=sys.stderr, flush=True)
+            sys.exit(1)
     host = os.environ.get("SCRIBE_HOST", "127.0.0.1").strip()
     raw_port = os.environ.get("SCRIBE_PORT", "8790").strip()
     try:
@@ -632,13 +690,17 @@ def main() -> None:
     if not scribe_token and host not in ("127.0.0.1", "localhost", "::1"):
         print(f"scribe: SCRIBE_TOKEN is required when listening on {host}", file=sys.stderr, flush=True)
         sys.exit(1)
-    spool = SpoolClient(spool_url, token, prefix)
-    mcp = build_server(spool, host, port)
+    projects = Projects(spool_url, token, codes or [prefix])
+    mcp = build_server(projects, host, port)
     app: Any = mcp.streamable_http_app()
     if scribe_token:
         app = BearerAuthMiddleware(app, scribe_token)
 
-    print(f"scribe: http://{host}:{port}/mcp (spool={spool.base_url}, prefix={spool.prefix})", file=sys.stderr, flush=True)
+    print(
+        f"scribe: http://{host}:{port}/mcp (spool={spool_url.rstrip('/')}, projects={','.join(projects.clients)})",
+        file=sys.stderr,
+        flush=True,
+    )
     config = uvicorn.Config(app, host=host, port=port, log_level="warning")
     server = uvicorn.Server(config)
     with contextlib.suppress(KeyboardInterrupt):

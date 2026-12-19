@@ -1,6 +1,6 @@
 # weftline core for `make devdep`, inside the container (see ../../Makefile).
-# Values come from ../../.env. The scribe and trigger plugins (../../weftline/)
-# run on the host: `make plugin-scribe` and `make plugin-trigger`.
+# Values come from ../../.env. The scribe tool server and the Discord front end
+# (../../weftline/) run on the host: `make plugin-scribe` and `make plugin-discord`.
 server:
   listen: 0.0.0.0:8787
   database: /data/weftline.sqlite
@@ -12,15 +12,11 @@ models:
     model: ${LLM_DEFAULT_MODEL}
 
 plugins:
-  # weftline's plugins/cli/cli_chat.py, with WEFTLINE_URL=ws://127.0.0.1:8788/plugin/v1
-  cli:
-    token: ${CLI_PLUGIN_TOKEN}
-    allow: [trigger, subscribe]
-    agents: [assistant]
-  # weftline/trigger.py, run on the host with `make plugin-trigger`.
-  trigger:
-    token: ${TRIGGER_PLUGIN_TOKEN}
-    allow: ["hook:run.before"]
+  # weftline/discord_bot.py, run on the host with `make plugin-discord`.
+  discord:
+    token: ${DISCORD_PLUGIN_TOKEN}
+    allow: [trigger, subscribe, "hook:run.before"]
+    agents: [discord]
 
 tools:
   # weftline/scribe.py, run on the host with `make plugin-scribe`.
@@ -30,40 +26,40 @@ tools:
     token: ${SCRIBE_TOKEN}
 
 agents:
-  assistant:
+  # The Discord front end's agent. Every scribe tool gets the session and the channel's project from
+  # the bot (`bind`), so the model can choose neither. Approving and cancelling are not tools here:
+  # only the buttons on a run's card file them (omh_discord/bot.py), so nothing the model reads can.
+  discord:
     model: main
-    prompt: prompts/assistant.md
+    prompt: prompts/discord.md
     tools:
       scribe.request_add:
         replay: unsafe
         bind:
           session_id: core.session_id
+          project: discord.project
       scribe.request_list:
         replay: safe
         bind:
           session_id: core.session_id
+          project: discord.project
       scribe.batch_open:
         replay: unsafe
         bind:
           session_id: core.session_id
+          project: discord.project
       scribe.batch_status:
         replay: safe
         bind:
           session_id: core.session_id
+          project: discord.project
       scribe.run_revise:
         replay: unsafe
         bind:
           session_id: core.session_id
-      scribe.run_approve:
-        replay: unsafe
-        bind:
-          session_id: core.session_id
-      scribe.batch_cancel:
-        replay: unsafe
-        bind:
-          session_id: core.session_id
+          project: discord.project
     hooks:
-      - plugin: trigger
+      - plugin: discord
         point: run.before
         mode: mutate
         timeout: 5s

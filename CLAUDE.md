@@ -25,7 +25,9 @@ in sibling repos under `../` and stay independent:
 - **`bridge/` is optional and one-way.** omh must work the same without it. Nothing outside
   `bridge/` (`core/`, `skills/`, `claudecode/`, `opencode/`, `scripts/`, the plugin manifests,
   their tests and checks) imports, builds, tests, configures or names it, and nothing ships it with
-  the plugins. `bridge/` uses omh only through the `.omh/` contract: never through `core/` code or
+  the plugins. The one file outside it is its release workflow, `.github/workflows/bridge-*.yml`
+  (GitHub requires workflows there), which only builds and tests `bridge/` and runs on `bridge-v*`
+  tags, never on the plugin's own tags. `bridge/` uses omh only through the `.omh/` contract: never through `core/` code or
   other `.omh/` files. It is its own Rust / Python project with its own README and checks
   (below).
 - **No dependencies on sibling repos.** Outside `bridge/`: no imports, packages, path or git
@@ -73,7 +75,11 @@ For a change in `bridge/` (needs a `spool` checkout beside this repo), run inste
 ```sh
 cargo test --workspace   # daemon, with fake hc / herdr
 make plugin-test         # scribe and trigger weftline plugins
+make image-test          # after a change to docker/ or the plugins: the omh-weftline image
 ```
+
+Releasing the bridge (tag `bridge-vX.Y.Z`, binaries and the `omh-weftline` image) is described in
+`bridge/README.md`; it is versioned separately from the plugin.
 
 A change to the `.omh/` contract runs both sets.
 

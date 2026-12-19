@@ -1895,6 +1895,7 @@ dependencies = [
 [[package]]
 name = "spool"
 version = "0.1.0"
+source = "git+https://github.com/lumewarp/spool?tag=v0.1.0#55306d39b37cdaf3ba4d12e9e91e8c2c1c861d61"
 dependencies = [
  "async-stream",
  "axum",
@@ -1920,6 +1921,7 @@ dependencies = [
 [[package]]
 name = "spool-client"
 version = "0.1.0"
+source = "git+https://github.com/lumewarp/spool?tag=v0.1.0#55306d39b37cdaf3ba4d12e9e91e8c2c1c861d61"
 dependencies = [
  "eventsource-stream",
  "futures-util",

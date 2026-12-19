@@ -20,6 +20,9 @@ Optional env:
   SPOOL_URL              default http://127.0.0.1:8787
   OMH_PREFIX             default omh
   TRIGGER_STATE          default ./.trigger-state.json
+  TRIGGER_SKIP_SESSION_PREFIXES
+                         comma-separated session ID prefixes (such as `discord/`) whose reports
+                         another plugin delivers; this plugin drops them
 """
 
 from __future__ import annotations
@@ -33,6 +36,7 @@ import signal
 import sys
 import tempfile
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -233,8 +237,19 @@ def pack_reports(reports: list[str], max_bytes: int = MAX_REPORT_BYTES) -> str:
 class TriggerState:
     """Persistent state stored atomically as JSON."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(
+        self,
+        path: Path,
+        *,
+        accepts: Callable[[str], bool] | None = None,
+        outbox: bool = False,
+    ) -> None:
         self.path = path
+        # Sessions this plugin reports to; reports for others are dropped.
+        self.accepts = accepts
+        # Also keep each routed report in `outbox` until a front end has posted it.
+        self.track_outbox = outbox
+        self.outbox: list[dict[str, str]] = []
         self.cursor: int | None = None
         self.etags: dict[str, str] = {}
         self.last_runs: dict[str, dict[str, str]] = {}
@@ -282,6 +297,14 @@ class TriggerState:
                         if isinstance(items, list) and items
                     },
                 )
+        if isinstance(data.get("outbox"), list):
+            self.outbox = [
+                {"session": s, "report": item["report"]}
+                for item in data["outbox"][-MAX_QUEUE_ITEMS:]
+                if isinstance(item, dict)
+                and (s := normalize_session_id(item.get("session"))) is not None
+                and isinstance(item.get("report"), str)
+            ]
         if isinstance(data.get("hook_replies"), dict):
             self.hook_replies = {
                 str(hid): rep
@@ -300,6 +323,8 @@ class TriggerState:
             "unrouted": self.unrouted,
             "hook_replies": self.hook_replies,
         }
+        if self.outbox:
+            payload["outbox"] = self.outbox
         encoded = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
         fd, tmp_name = tempfile.mkstemp(
             dir=str(self.path.parent), prefix=f".{self.path.name}.", suffix=".tmp"
@@ -316,6 +341,12 @@ class TriggerState:
             raise
 
     def enqueue_for_session(self, session: str, report: str) -> None:
+        if self.accepts is not None and not self.accepts(session):
+            return
+        if self.track_outbox:
+            self.outbox.append({"session": session, "report": report})
+            if len(self.outbox) > MAX_QUEUE_ITEMS:
+                del self.outbox[:-MAX_QUEUE_ITEMS]
         q = self.queues.setdefault(session, [])
         q.append(report)
         if len(q) > MAX_QUEUE_ITEMS:
@@ -446,30 +477,40 @@ class SpoolTrigger:
         if effective_etag and self.state.etags.get(key) == effective_etag:
             return
 
-        report: str | None = None
-        updated_runs: dict[str, Any] | None = None
         try:
-            if kind == "draft":
-                report = format_draft_report(batch, run_fallback, text)
-            elif kind == "coverage":
-                report = format_coverage_report(batch, text)
-            elif kind == "status":
-                report, updated_runs = format_status_report(batch, text, self.state.last_runs.get(batch, {}))
-            elif kind == "log":
-                report = format_log_report(batch, text)
+            await self.handle_document(http, kind, batch, run_fallback, text)
         except (ValueError, yaml.YAMLError) as exc:
             log(f"warning: failed to parse {key}: {exc}")
             if effective_etag:
                 self.state.etags[key] = effective_etag
             return
+        if effective_etag:
+            self.state.etags[key] = effective_etag
+
+    async def handle_document(
+        self, http: httpx.AsyncClient, kind: str, batch: str, run_fallback: str, text: str
+    ) -> None:
+        """Turn one new draft, coverage, status or log document into reports.
+
+        A parse error (ValueError, YAMLError) skips the document; any other error leaves state as
+        it was, so the event is retried. Subclasses may handle documents differently.
+        """
+        report: str | None = None
+        updated_runs: dict[str, Any] | None = None
+        if kind == "draft":
+            report = format_draft_report(batch, run_fallback, text)
+        elif kind == "coverage":
+            report = format_coverage_report(batch, text)
+        elif kind == "status":
+            report, updated_runs = format_status_report(batch, text, self.state.last_runs.get(batch, {}))
+        elif kind == "log":
+            report = format_log_report(batch, text)
 
         # Resolve the session before touching state: if this raises, the event is retried
         # with etags/last_runs unchanged, so the report is not lost.
         session = await self.resolve_batch_session(http, batch) if report else None
         if updated_runs is not None:
             self.state.last_runs[batch] = updated_runs
-        if effective_etag:
-            self.state.etags[key] = effective_etag
         if not report:
             return
         if session is not None:
@@ -570,7 +611,12 @@ async def amain() -> int:
     prefix = os.environ.get("OMH_PREFIX", DEFAULT_OMH_PREFIX).strip() or DEFAULT_OMH_PREFIX
     state_path = Path(os.environ.get("TRIGGER_STATE", DEFAULT_STATE_PATH).strip() or DEFAULT_STATE_PATH)
 
-    state = TriggerState(state_path)
+    skip = tuple(
+        p.strip()
+        for p in os.environ.get("TRIGGER_SKIP_SESSION_PREFIXES", "").split(",")
+        if p.strip()
+    )
+    state = TriggerState(state_path, accepts=(lambda s: not s.startswith(skip)) if skip else None)
     state.load()
     trigger = SpoolTrigger(spool_url=spool_url, spool_token=spool_token, prefix=prefix, state=state)
     client = WeftlineClient(

@@ -10,15 +10,73 @@ weftline ──plugins (weftline/)──▶ spool ◀── omh-bridge (daemon/)
 | --- | --- |
 | `PROTOCOL.md` | The directory protocol in spool: requests, batches, intents, drafts, coverage, status, logs. |
 | `daemon/` | `omh-bridge`, a Rust daemon: mirrors `.omh/` into spool and turns intents into lead actions. |
-| `weftline/` | weftline plugins (scribe: collect requests while chatting; trigger: bring bridge reports back into the conversation). See `weftline/README.md`. |
+| `docker/` | The `omh-weftline` image: weftline core, scribe and the Discord bot in one container (`Dockerfile`, bundled `weftline/weftline.yaml`, `entrypoint.py`, `test-image.sh`). |
+| `weftline/` | weftline plugins (scribe: collect requests while chatting; `omh_discord`: the Discord front end, with run cards and buttons; trigger: bridge reports as background, for other front ends). See `weftline/README.md`. |
 
 spool and oh-my-herdr stay generic: spool knows nothing about this protocol, and oh-my-herdr only exposes its `.omh/` contract (`events.jsonl`, `draft.md` and its digest, `.omh/approvals/<run>`, `OMH_RUN`; defined by [`docs/external-contract.md`](../docs/external-contract.md), which is authoritative: follow it and do not redefine it here). Everything that has to track both lives here, in `bridge/`.
 
 All commands below run from this directory (`bridge/`).
 
+## Install
+
+A release (tag `bridge-vX.Y.Z`, see [Releasing](#releasing)) publishes two things, one for each side:
+
+| Where | What | Get it |
+| --- | --- | --- |
+| The herdr machine (repos, `hc` / `herdr`, Claude Code) | `omh-bridge`, one static binary | `omh-bridge-<version>-<target>.tar.gz` from the GitHub release (macOS arm64 / x86_64, Linux x86_64 / arm64) |
+| The weftline machine (can be the same one) | weftline core with scribe and the Discord bot, one container | `docker pull ghcr.io/andyjjrt/omh-weftline:<version>` |
+
+spool runs as its own container (`ghcr.io/lumewarp/spool`), anywhere both sides can reach; `dev/spool.yaml` is a starting config with one token per role.
+
+### The weftline container
+
+```sh
+docker run -d --name omh-weftline --restart unless-stopped -v omh-weftline-data:/data \
+  -e LLM_BASE_URL=https://your-endpoint/v1 -e LLM_API_KEY=... -e LLM_DEFAULT_MODEL=... \
+  -e SPOOL_URL=http://<spool-host>:8787 -e SPOOL_WEFTLINE_TOKEN=<spool token> \
+  -e DISCORD_BOT_TOKEN=... -e DISCORD_ALLOWED_USERS=<id>,<id> \
+  -e DISCORD_PROJECTS='omh=<channel id>,<channel id>;rosetta=<channel id>' \
+  ghcr.io/andyjjrt/omh-weftline:<version>
+```
+
+The entrypoint checks the Discord settings, starts scribe on `127.0.0.1:8790` inside the container, then weftline core (port 8787), then the Discord bot once core answers `/healthz`; if one of them exits, the others are stopped and the container exits, so use a restart policy. `SCRIBE_TOKEN` and `DISCORD_PLUGIN_TOKEN` only connect processes inside the container and are random per start unless set. Nothing outside the container needs port 8787, so it need not be published. Data (weftline's SQLite and the bot's state) is in `/data`. Without `DISCORD_BOT_TOKEN` only core and scribe start, for a front end of your own.
+
+#### Projects and channels
+
+`DISCORD_PROJECTS` maps each project to its channels: `<project>=<channel id>,...;<project>=...`. A channel (and its threads) belongs to one project; a project may have several channels. The project code is also the spool prefix (`<project>/requests/`, `<project>/batches/`) and the `code` of that project in the bridge's `bridge.yaml` (with `prefix` left at its default), so give `SPOOL_WEFTLINE_TOKEN` read on `<project>/` and write on `<project>/requests/` and `<project>/batches/` for every project. The bot puts the channel's project into each run's context and weftline binds it to every scribe tool, so the model cannot write to another project; scribe also refuses projects it was not started with.
+
+#### Discord
+
+1. In the Discord Developer Portal, create an application, add a bot, copy its token, and turn on the **Message Content** intent.
+2. Invite it with the `bot` scope and these permissions: View Channels, Send Messages, Send Messages in Threads, Read Message History, Attach Files.
+3. List who may use it: `DISCORD_ALLOWED_USERS`, and the channels in `DISCORD_PROJECTS`. Both are required (the container does not start without them), because the bot files approvals that start coding agents.
+
+Mention the bot, or reply to it. Answers stream into one message with the scribe steps above them; one answer at a time per member and channel; a message that is only `reset` (or `重置`, `新對話`, …) starts a new conversation. Each member has one conversation per channel (session `discord/<guild>:<channel>:<user>`). An answer in progress survives a restart of the container. The chat code is ported from [rosetta](https://github.com/andyjjrt/rosetta)'s Discord bot.
+
+Deciding is done with buttons, not by the model:
+
+- **Plan these requests** appears under an answer in which the model filed requests; it opens a batch with them (the model can also do it when asked).
+- When the triage lead's draft is ready, the bot posts a **run card** in the channel of the member who opened the batch: title, digest, covered requests, coverage errors, the draft as `draft.md`, and **Approve**, **Request changes** and **Cancel**. The card is edited in place as the run moves on (approved, running with its wave, alert, finished); the bot mentions the member separately only when a run needs them (alert, lead gone, approval rejected, finished). The model then summarises the draft in a reply to the card.
+- **Approve** files the approve intent with the card's digest; a card whose draft was revised gets new buttons, and the old ones stop working. **Cancel** asks for confirmation first. **Request changes** hands the turn to the model, which asks what to change and files it with `run_revise`.
+- Any member in `DISCORD_ALLOWED_USERS` may press them, in a channel of the card's project; the card shows who approved. The model has no approve or cancel tool, so nothing it reads (a draft, a quoted message) can approve. Buttons keep working across restarts.
+
+The bundled config is `docker/weftline/weftline.yaml`. To change it (another model, more tools), mount your own directory over `/etc/weftline` and keep the scribe tool server, the discord plugin, and the discord agent's `bind` of `session_id` and `project` and its hook (core waits the full hook timeout on every turn for a hook plugin that is not connected); set `WEFTLINE_PORT` if you change `server.listen`. `docker run ... ghcr.io/andyjjrt/omh-weftline:<version> --check` validates a config without starting anything.
+
+### omh-bridge
+
+Put the binary on the herdr machine's `PATH`, write a `bridge.yaml` (see [Configuration](#configuration-bridgeyaml)), and run it, preferably in a Herdr app pane so leads open in its tabs:
+
+```sh
+omh-bridge run --config bridge.yaml
+```
+
+Leads read requests over the spool MCP, so register spool with Claude Code on that machine (`claude mcp add --transport http spool http://<spool-host>:8787/mcp --header "Authorization: Bearer <lead token>" --scope user`) and add that host to spool's `allowed_hosts`.
+
+Or build it from source: `cargo install --locked --git https://github.com/andyjjrt/oh-my-herdr omh-bridge` (Rust 1.99.1+).
+
 ## Build and test
 
-The bridge depends on `spool-client` (and, for its integration tests, `spool`) through path dependencies on a `spool` checkout beside oh-my-herdr (`../../spool` from here). Switch them to a tagged git dependency in the root `Cargo.toml` once spool is published.
+The bridge depends on `spool-client` (and, for its integration tests, `spool`) pinned to a spool release tag in `Cargo.toml`; `Cargo.toml` shows how to patch them to a local `../../spool` checkout. The plugin tests (`make plugin-test`) need `../../spool` built and `../../weftline` (for the `weftline-plugin` client) beside oh-my-herdr.
 
 ```sh
 cargo build --release
@@ -42,13 +100,19 @@ OMH_BRIDGE_E2E=1 cargo test -p omh-bridge --test e2e_hc -- --nocapture
 
 The herdr backend has no such test: `herdr agent start --kind claude` needs the real agent.
 
+`make image` builds the weftline image as `omh-weftline:dev`, and `make image-test` builds it and runs `docker/test-image.sh` against a real spool container (config check, Discord settings refused before start, startup, scribe writing a request into spool, a run of the `discord` agent through the bot's weftline client and hook, clean stop; no Discord connection).
+
+## Releasing
+
+Set the version in `Cargo.toml` (`[workspace.package]`), commit, and push a tag `bridge-vX.Y.Z` (`bridge-vX.Y.Z-rc.1` for a pre-release). `.github/workflows/bridge-release.yml` checks the tag against `Cargo.toml`, runs the Rust and plugin tests, builds the four binaries, smoke-tests the image, pushes `ghcr.io/<owner>/omh-weftline:X.Y.Z` (and `latest` unless it is a pre-release) for amd64 and arm64, and creates the GitHub release. The pinned versions of the other projects are the spool tag in `Cargo.toml` (also the spool image the smoke test uses) and `ARG WEFTLINE_VERSION` in `docker/Dockerfile` (the weftline image and Python client); bump them there.
+
 ## Compatibility
 
 | Component | Required |
 | --- | --- |
-| spool | checkout beside oh-my-herdr (path dependency) |
+| spool | the tag pinned in `Cargo.toml` (`v0.1.0`) |
 | oh-my-herdr | this checkout, 0.5.2 or later (`.omh/events.jsonl`, approval drop files, `OMH_RUN`) |
-| weftline | 0.1.1 or later (plugin protocol `/plugin/v1`) |
+| weftline | 0.1.1 or later (plugin protocol `/plugin/v1`); the image ships `ARG WEFTLINE_VERSION` (`0.1.2`) |
 
 ## Bridge (`daemon/`)
 
@@ -120,5 +184,6 @@ No HTTP health endpoint of its own: health is the lead-status loop described bel
 
 ## Limitations and not yet done
 
-- **Bridge reports reach the conversation only on the requester's next turn.** weftline sessions belong to the plugin that created them, so `trigger` adds reports as background to the requester's next run instead of posting them on its own.
+- **Outside Discord, bridge reports reach the conversation only on the requester's next turn.** weftline sessions belong to the plugin that created them, so `trigger` adds reports as background to the requester's next run instead of posting them on its own. The Discord bot owns its sessions and posts run cards right away.
+- **Projects are fixed at start.** `DISCORD_PROJECTS` is read once; there is no command to see or change a channel's project.
 - **Recovered `herdr` leads match by agent name** (`omh-<id>`), not labels, and health checks log problems rather than restarting leads.

@@ -1,0 +1,213 @@
+name: bridge-release
+
+# Releases bridge/ (omh-bridge), separately from the oh-my-herdr plugin. Push a tag
+# bridge-vX.Y.Z (or bridge-vX.Y.Z-<pre> for a pre-release) whose version matches
+# bridge/Cargo.toml. Publishes:
+#   - omh-bridge binaries for macOS and Linux (static musl) on a GitHub release
+#   - ghcr.io/<owner>/omh-weftline:X.Y.Z: weftline core plus the scribe and trigger plugins
+# Nothing is published unless the tests and the image smoke test pass.
+on:
+  push:
+    tags: ["bridge-v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bridge-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+      spool_tag: ${{ steps.v.outputs.spool_tag }}
+      weftline_version: ${{ steps.v.outputs.weftline_version }}
+      image: ${{ steps.v.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Version and pinned dependencies
+        id: v
+        working-directory: bridge
+        run: |
+          version="${GITHUB_REF_NAME#bridge-v}"
+          crate="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
+          if [ "$version" != "$crate" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match bridge/Cargo.toml version ${crate}"
+            exit 1
+          fi
+          spool_tag="$(sed -n 's/^spool-client = .*tag = "\([^"]*\)".*/\1/p' Cargo.toml)"
+          weftline_version="$(sed -n 's/^ARG WEFTLINE_VERSION=//p' docker/Dockerfile)"
+          [ -n "$spool_tag" ] && [ -n "$weftline_version" ] || { echo "::error::cannot read pinned spool / weftline versions"; exit 1; }
+          prerelease=false
+          [[ "$version" == *-* ]] && prerelease=true
+          owner="$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')"
+          {
+            echo "version=$version"
+            echo "prerelease=$prerelease"
+            echo "spool_tag=$spool_tag"
+            echo "weftline_version=$weftline_version"
+            echo "image=ghcr.io/$owner/omh-weftline"
+          } >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      # Laid out as on a developer machine: spool and weftline beside oh-my-herdr.
+      - uses: actions/checkout@v4
+        with:
+          path: oh-my-herdr
+      - uses: actions/checkout@v4
+        with:
+          repository: lumewarp/spool
+          ref: ${{ needs.prepare.outputs.spool_tag }}
+          path: spool
+      - uses: actions/checkout@v4
+        with:
+          repository: lumewarp/weftline
+          ref: v${{ needs.prepare.outputs.weftline_version }}
+          path: weftline
+      - uses: astral-sh/setup-uv@v6
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            oh-my-herdr/bridge
+            spool
+      - name: cargo test
+        working-directory: oh-my-herdr/bridge
+        run: cargo test --locked --workspace
+      - name: Build spool for the plugin tests
+        working-directory: spool
+        run: cargo build --locked -p spool
+      - name: Plugin tests
+        working-directory: oh-my-herdr/bridge
+        run: make plugin-test
+
+  binaries:
+    needs: [prepare, test]
+    name: omh-bridge (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+          - target: x86_64-apple-darwin
+            runner: macos-latest
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (macOS)
+        if: runner.os == 'macOS'
+        working-directory: bridge
+        run: |
+          rustup target add "$TARGET"
+          cargo build --locked --release -p omh-bridge --target "$TARGET"
+          mkdir -p ../dist && cp "target/$TARGET/release/omh-bridge" ../dist/
+      # Alpine's host target is musl, so the binary is fully static (as weftline's image does).
+      - name: Build (Linux, static musl)
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src/bridge rust:1.99.1-alpine sh -euc '
+            apk add --no-cache musl-dev cmake make
+            cargo build --locked --release -p omh-bridge
+            mkdir -p /src/dist && cp target/release/omh-bridge /src/dist/'
+          sudo chown -R "$(id -u):$(id -g)" dist
+          file dist/omh-bridge
+      - name: Package
+        run: |
+          name="omh-bridge-${VERSION}-${TARGET}"
+          mkdir "$name" && cp dist/omh-bridge LICENSE "$name/" && cp bridge/README.md "$name/README.md"
+          tar -czf "$name.tar.gz" "$name"
+          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.target }}
+          path: omh-bridge-*.tar.gz*
+          if-no-files-found: error
+
+  image:
+    needs: [prepare, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ${{ needs.prepare.outputs.image }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Build for the smoke test (amd64)
+        working-directory: bridge
+        run: docker buildx build --load -f docker/Dockerfile -t omh-weftline:test .
+      - name: Smoke test
+        working-directory: bridge
+        run: docker/test-image.sh omh-weftline:test
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push (amd64 + arm64)
+        working-directory: bridge
+        run: |
+          tags=(-t "$IMAGE:$VERSION")
+          [ "$PRERELEASE" = true ] || tags+=(-t "$IMAGE:latest")
+          docker buildx build --push --platform linux/amd64,linux/arm64 \
+            -f docker/Dockerfile "${tags[@]}" .
+
+  release:
+    needs: [prepare, binaries, image]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+      IMAGE: ${{ needs.prepare.outputs.image }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          merge-multiple: true
+          path: dist
+      - name: Create the release
+        run: |
+          {
+            echo "## omh-bridge (on the herdr machine)"
+            echo
+            echo 'Download the archive for your platform, or:'
+            echo
+            echo '```sh'
+            echo "curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/omh-bridge-${VERSION}-aarch64-apple-darwin.tar.gz | tar -xz"
+            echo '```'
+            echo
+            echo "## weftline with the omh plugins"
+            echo
+            echo '```sh'
+            echo "docker pull ${IMAGE}:${VERSION}"
+            echo '```'
+            echo
+            echo "Setup: bridge/README.md, section Install."
+          } > notes.md
+          flags=()
+          [ "$PRERELEASE" = true ] && flags+=(--prerelease)
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "omh-bridge $VERSION" --notes-file notes.md "${flags[@]}" dist/*

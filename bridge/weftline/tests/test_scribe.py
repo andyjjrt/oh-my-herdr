@@ -224,8 +224,8 @@ tokens:
     write: [""]
   - name: weftline-omh
     token_env: TEST_SPOOL_WEFTLINE_TOKEN
-    read: ["omh/"]
-    write: ["omh/requests/", "omh/batches/"]
+    read: ["omh/", "rosetta/"]
+    write: ["omh/requests/", "omh/batches/", "rosetta/requests/", "rosetta/batches/"]
 """,
             encoding="utf-8",
         )
@@ -299,12 +299,17 @@ async def start_scribe(
     *,
     prefix: str = "omh",
     scribe_token: str | None = None,
+    projects: str | None = None,
 ) -> AsyncIterator[RunningScribe]:
     port = free_port()
     env = os.environ.copy()
     env["SPOOL_URL"] = spool_url
     env["SPOOL_WEFTLINE_TOKEN"] = spool_token
     env["OMH_PREFIX"] = prefix
+    if projects is not None:
+        env["SCRIBE_PROJECTS"] = projects
+    else:
+        env.pop("SCRIBE_PROJECTS", None)
     env["SCRIBE_HOST"] = "127.0.0.1"
     env["SCRIBE_PORT"] = str(port)
     if scribe_token is not None:
@@ -696,6 +701,46 @@ ok: false
                 res = await session.call_tool("request_list", {"session_id": "sess-auth"})
                 self.assertFalse(res.isError)
                 self.assertIn("No requests found", result_text(res))
+
+
+    @async_test(45)
+    async def test_projects_pick_the_prefix(self) -> None:
+        assert self.spool_bin is not None
+        async with (
+            start_spool(self.spool_bin) as spool,
+            start_scribe(spool.base_url, spool.weftline_token, projects="omh,rosetta") as scribe,
+            streamable_http_client(scribe.url) as (read, write, _),
+            ClientSession(read, write) as session,
+        ):
+            await session.initialize()
+            args = {"title": "Fix it", "body": "", "session_id": "discord/1:2:3", "id": "fix-1"}
+            missing = await session.call_tool("request_add", args)
+            self.assertTrue(missing.isError)
+            self.assertIn("project is required", result_text(missing))
+            unknown = await session.call_tool("request_add", {**args, "project": "nope"})
+            self.assertTrue(unknown.isError)
+            self.assertIn("unknown project 'nope'", result_text(unknown))
+
+            made = await session.call_tool("request_add", {**args, "project": "rosetta"})
+            self.assertFalse(made.isError, result_text(made))
+            self.assertEqual(await spool.list_admin("rosetta/requests/"), ["rosetta/requests/fix-1.md"])
+            self.assertEqual(await spool.list_admin("omh/requests/"), [])
+            in_omh = await session.call_tool(
+                "request_list", {"session_id": "discord/1:2:3", "project": "omh"}
+            )
+            self.assertIn("No requests found", result_text(in_omh))
+            opened = await session.call_tool(
+                "batch_open",
+                {"requests": ["fix-1"], "session_id": "discord/1:2:3", "project": "omh"},
+            )
+            self.assertTrue(opened.isError)  # fix-1 is rosetta's
+            opened = await session.call_tool(
+                "batch_open",
+                {"requests": ["fix-1"], "session_id": "discord/1:2:3", "project": "rosetta", "batch": "b1"},
+            )
+            self.assertFalse(opened.isError, result_text(opened))
+            intents = await spool.list_admin("rosetta/batches/b1/intent/")
+            self.assertEqual(len(intents), 1)
 
 
 if __name__ == "__main__":

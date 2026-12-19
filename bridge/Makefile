@@ -5,7 +5,7 @@
 #   weftline  http://$(HOST):$(WEFTLINE_PORT)  (both listen on 8787 inside, so weftline moves)
 # HOST is the host address the ports are published on: 127.0.0.1 by default, 0.0.0.0 for the LAN.
 # The bridge itself runs on the host: it needs hc / herdr, git worktrees and .omh/.
-# The weftline plugins also run on the host: `make plugin-scribe`, `make plugin-trigger`.
+# The weftline plugins also run on the host: `make plugin-scribe`, `make plugin-discord`.
 
 SPOOL_IMAGE    ?= spool:latest
 WEFTLINE_IMAGE ?= weftline:latest
@@ -26,7 +26,7 @@ SHELL       := bash
 MAKEFLAGS   += --no-print-directory
 
 .DEFAULT_GOAL := help
-.PHONY: help devdep devdep-down devdep-logs devdep-status images spool weftline check check-tokens env-update plugin-scribe plugin-trigger plugin-test chat test e2e
+.PHONY: help devdep devdep-down devdep-logs devdep-status images spool weftline check check-tokens env-update plugin-scribe plugin-discord plugin-test test e2e image image-test
 
 help: ## List the targets
 	@awk -F':.*## ' '/^[a-z0-9.-]+:.*## /{printf "  %-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -35,7 +35,7 @@ help: ## List the targets
 
 .env: ## Create .env: fresh tokens, LLM_* copied from $(WEFTLINE_SRC)/.env if it has them
 	@umask 077; { \
-	  for v in SPOOL_ADMIN_TOKEN SPOOL_BRIDGE_TOKEN SPOOL_LEAD_TOKEN SPOOL_WEFTLINE_TOKEN CLI_PLUGIN_TOKEN TRIGGER_PLUGIN_TOKEN SCRIBE_TOKEN; do \
+	  for v in SPOOL_ADMIN_TOKEN SPOOL_BRIDGE_TOKEN SPOOL_LEAD_TOKEN SPOOL_WEFTLINE_TOKEN SCRIBE_TOKEN DISCORD_PLUGIN_TOKEN; do \
 	    echo "$$v=$$(openssl rand -hex 24)"; done; \
 	  if [ -f $(WEFTLINE_SRC)/.env ] && grep -q '^LLM_' $(WEFTLINE_SRC)/.env; then \
 	    grep '^LLM_' $(WEFTLINE_SRC)/.env; \
@@ -46,12 +46,12 @@ help: ## List the targets
 
 env-update: ## Add tokens missing from an existing .env
 	@test -f .env || { echo "no .env; run 'make .env' first" >&2; exit 1; }
-	@umask 077; for v in SPOOL_ADMIN_TOKEN SPOOL_BRIDGE_TOKEN SPOOL_LEAD_TOKEN SPOOL_WEFTLINE_TOKEN CLI_PLUGIN_TOKEN TRIGGER_PLUGIN_TOKEN SCRIBE_TOKEN; do \
+	@umask 077; for v in SPOOL_ADMIN_TOKEN SPOOL_BRIDGE_TOKEN SPOOL_LEAD_TOKEN SPOOL_WEFTLINE_TOKEN SCRIBE_TOKEN DISCORD_PLUGIN_TOKEN; do \
 	  grep -q "^$$v=" .env || { echo "$$v=$$(openssl rand -hex 24)" >> .env; echo "added $$v to .env"; }; \
 	done
 
 check-tokens: .env
-	@for v in TRIGGER_PLUGIN_TOKEN SCRIBE_TOKEN; do \
+	@for v in SCRIBE_TOKEN DISCORD_PLUGIN_TOKEN; do \
 	  grep -q "^$$v=" .env || { echo "missing $$v in .env; run 'make env-update' first" >&2; exit 1; }; \
 	done
 
@@ -65,7 +65,7 @@ check: .env check-tokens images ## Validate the weftline config in its image
 
 devdep: .env check-tokens images check spool weftline ## Start spool and weftline containers in the background
 	@echo "spool     http://$(REACH):$(SPOOL_PORT)   (UI: /ui, token SPOOL_ADMIN_TOKEN in .env)"
-	@echo "weftline  http://$(REACH):$(WEFTLINE_PORT)   (cli: WEFTLINE_URL=ws://$(REACH):$(WEFTLINE_PORT)/plugin/v1)"
+	@echo "weftline  http://$(REACH):$(WEFTLINE_PORT)   (then: make plugin-scribe, make plugin-discord)"
 
 # start <name> <port> <docker run args...>: replace the container, wait for /healthz
 define start
@@ -81,26 +81,28 @@ spool: .env images
 weftline: .env images
 	@$(call start,$(WEFTLINE_NAME),$(WEFTLINE_PORT),--add-host=host.docker.internal:host-gateway -v omh-dev-weftline-data:/data -v "$$PWD/dev/weftline:/etc/weftline:ro" $(WEFTLINE_IMAGE))
 
-plugin-scribe: .env check-tokens ## Run the scribe MCP tool server on the host (foreground)
+plugin-scribe: .env check-tokens ## Run the scribe MCP tool server on the host (foreground), for DISCORD_PROJECTS' projects
 	@set -a; . ./.env; set +a; \
+	  SCRIBE_PROJECTS="$${SCRIBE_PROJECTS:-$$(printf '%s' "$${DISCORD_PROJECTS:-}" | tr ';' '\n' | sed -n 's/^ *\([^= ]*\) *=.*/\1/p' | paste -sd, -)}" \
 	  SPOOL_URL=http://$(REACH_URL):$(SPOOL_PORT) SCRIBE_HOST=0.0.0.0 \
 	  uv run weftline/scribe.py
 
-plugin-trigger: .env check-tokens ## Run the trigger weftline hook plugin on the host (foreground)
+plugin-discord: .env check-tokens ## Run the Discord front end on the host (foreground); needs DISCORD_* in .env and plugin-scribe
 	@mkdir -p .omh-dev
 	@set -a; . ./.env; set +a; \
 	  SPOOL_URL=http://$(REACH_URL):$(SPOOL_PORT) \
 	  WEFTLINE_URL=ws://$(REACH_URL):$(WEFTLINE_PORT)/plugin/v1 \
-	  TRIGGER_STATE=.omh-dev/trigger-state.json \
-	  uv run weftline/trigger.py
+	  SCRIBE_URL=http://127.0.0.1:$${SCRIBE_PORT:-8790}/mcp DISCORD_STATE_DIR=.omh-dev/discord \
+	  uv run weftline/discord_bot.py
 
-plugin-test: ## Run the scribe and trigger plugin tests
+# The Discord tests run with pytest; their dependencies are discord_bot.py's.
+DISCORD_TEST := cd weftline && PYTHONPATH=. uv run --quiet --no-project --python 3.12 \
+	--with pytest --with "discord.py>=2.7,<3" --with "anyio>=4.10" --with httpx --with pyyaml --with "mcp>=1.30,<2" \
+	--with "websockets>=15,<18" --with $(WEFTLINE_SRC:../%=../../%)/plugins/client pytest -q tests/discord
+
+plugin-test: ## Run the scribe, trigger and Discord front end tests
 	uv run weftline/tests/test_scribe.py && uv run weftline/tests/test_trigger.py
-
-chat: .env ## Chat with the dev weftline assistant ($(WEFTLINE_SRC) CLI)
-	@set -a; . ./.env; set +a; \
-	  WEFTLINE_URL=ws://$(REACH_URL):$(WEFTLINE_PORT)/plugin/v1 \
-	  uv run $(WEFTLINE_SRC)/plugins/cli/cli_chat.py --agent assistant
+	$(DISCORD_TEST)
 
 devdep-down: ## Stop the devdep containers (data volumes are kept; `docker volume rm omh-dev-spool-data omh-dev-weftline-data` clears them)
 	@docker rm -f $(SPOOL_NAME) $(WEFTLINE_NAME) >/dev/null 2>&1 || true
@@ -120,3 +122,9 @@ test: ## cargo test (fake hc / herdr)
 
 e2e: ## End-to-end tests on a real herdr-core server with the fake lead
 	OMH_BRIDGE_E2E=1 cargo test -p omh-bridge --test e2e_hc
+
+image: ## Build the omh-weftline image (weftline core + scribe + trigger) as omh-weftline:dev
+	docker build -f docker/Dockerfile -t omh-weftline:dev .
+
+image-test: image ## Build the image and smoke-test it against a spool container
+	docker/test-image.sh omh-weftline:dev
