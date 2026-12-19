@@ -6,33 +6,39 @@ Everything durable is a plain file under `.omh/`. See `docs/architecture.md` for
 
 ## Scope: omh only does the basics
 
-This repo is the orchestration core and nothing else: leads, workers, routing, quota, waves and
-gates, plus the `.omh/` contract that outside tools may use (`docs/external-contract.md`: `events.jsonl`,
-`runs/<run>/draft.md` and its `draftDigest`, `approvals/<run>` drop files, `OMH_RUN`). Related
-projects live in sibling repos under `../` and stay independent:
+This repo is the orchestration core: leads, workers, routing, quota, waves and gates, plus the
+`.omh/` contract that outside tools may use (`docs/external-contract.md`: `events.jsonl`,
+`runs/<run>/draft.md` and its `draftDigest`, `approvals/<run>` drop files, `OMH_RUN`). It also
+carries one optional integration, `bridge/`, which is not part of the plugin. Related projects live
+in sibling repos under `../` and stay independent:
 
 | The change is about | Do it in |
 | --- | --- |
 | the document store: storage, REST, MCP, auth, events, `spool-client` | `../spool` |
 | something weftline's core or plugin protocol does not offer (hooks, triggers, tool binding, …) | `../weftline` |
-| the weftline ↔ omh integration: the spool directory protocol (`PROTOCOL.md`), `omh-bridge`, the scribe / trigger weftline plugins | `../omh-bridge` |
-| orchestration itself, or the generic `.omh/` contract | here |
+| the weftline ↔ omh integration: the spool directory protocol (`bridge/PROTOCOL.md`), `omh-bridge`, the scribe / trigger weftline plugins | `bridge/` |
+| orchestration itself, or the generic `.omh/` contract | here, outside `bridge/` |
 
-- **Decide where a change belongs before you edit.** Implement it in that repo, not here, and don't
-  add a workaround in omh for something another project should provide. When a request mixes
-  concerns, do the omh part here and tell the user which parts belong in which repo (or do them
-  there if asked).
-- **No dependencies on them.** No imports, packages, path or git dependencies, build steps, tests,
-  docs or config keys that need or name spool, weftline or omh-bridge. Dependencies only point at
-  omh: omh-bridge reads and writes `.omh/`; omh does not know it exists.
+- **Decide where a change belongs before you edit.** Implement it in that place, and don't add a
+  workaround in omh for something another project should provide. When a request mixes concerns, do
+  the omh part here and tell the user which parts belong where (or do them there if asked).
+- **`bridge/` is optional and one-way.** omh must work the same without it. Nothing outside
+  `bridge/` (`core/`, `skills/`, `claudecode/`, `opencode/`, `scripts/`, the plugin manifests,
+  their tests and checks) imports, builds, tests, configures or names it, and nothing ships it with
+  the plugins. `bridge/` uses omh only through the `.omh/` contract: never through `core/` code or
+  other `.omh/` files. It is its own Rust / Python project with its own README and checks
+  (below).
+- **No dependencies on sibling repos.** Outside `bridge/`: no imports, packages, path or git
+  dependencies, build steps, tests, docs or config keys that need or name spool or weftline.
+  `bridge/` may depend on them (path dependencies on `../../spool`, `../../weftline`).
 - **This repo defines the `.omh/` contract.** `docs/external-contract.md` (and the code it cites)
-  is the source of truth for what outside tools may read and write; other repos follow it and never
-  redefine it. If an integration needs something from omh, add it here as a generic part of that
-  contract that any outside tool could use, then update `docs/external-contract.md`.
+  is the source of truth for what outside tools may read and write; `bridge/` follows it and never
+  redefines it. If the bridge needs something from omh, add it as a generic part of that contract
+  that any outside tool could use, then update `docs/external-contract.md`.
 - **Contract changes are breaking for outside tools.** Changing anything in
   `docs/external-contract.md` — `events.jsonl` fields or event names, `draftDigest`
   (`core/plan.ts`), the approvals drop-file rules (`pollApprovals` in `core/actions.ts`), `OMH_RUN`
-  binding, run file names — must update that page and `CHANGELOG.md`, and `../omh-bridge` must be
+  binding, run file names — must update that page and `CHANGELOG.md`, and `bridge/` must be
   updated to match in the same piece of work. Code that touches these paths should keep the page
   accurate.
 
@@ -48,6 +54,8 @@ projects live in sibling repos under `../` and stay independent:
 - `opencode/` — the opencode V2 plugin (`src/server/`, `src/tui/`); imports `core/` and `skills/`
   directly.
 - `docs/` — user docs; `CHANGELOG.md` — release notes.
+- `bridge/` — optional weftline ↔ omh integration over spool (Rust daemon `daemon/`, weftline
+  plugins `weftline/`, `PROTOCOL.md`). Not part of the plugin; see `bridge/README.md`.
 
 ## Checks
 
@@ -59,6 +67,15 @@ bun test core/ opencode/                             # core + opencode tests
 claude plugin test claudecode                        # Claude Code plugin tests
 bun run --cwd opencode typecheck                     # tsc --noEmit
 ```
+
+For a change in `bridge/` (needs a `spool` checkout beside this repo), run instead, from `bridge/`:
+
+```sh
+cargo test --workspace   # daemon, with fake hc / herdr
+make plugin-test         # scribe and trigger weftline plugins
+```
+
+A change to the `.omh/` contract runs both sets.
 
 Tests use the fake host in `core/testing/fake-host.ts`; never call real herdr, hc, agents or
 network services from tests.

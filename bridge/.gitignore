@@ -1,0 +1,7 @@
+target/
+.env
+__pycache__/
+.omh-dev/
+.trigger-state.json
+bridge.yaml
+bridge-state/
