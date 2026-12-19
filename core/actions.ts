@@ -6,12 +6,12 @@ import type { OmhWorker } from './types'
 import { BLOCKED_CHECK_URL } from './blocked-check'
 import { type BackendSetting, claudeTrustProblem, configProblems, expandArgs, isSubagentProfile, maxTaskMs, statusReportProblems, type Config } from './config'
 import { diagnose, excerpt } from './diagnose'
-import { hasText, listWorkers, ownsWorker, readGates, readJson, remove, runTag, runWorkerName, writeJson, type Closing, type DispatchFile, type WorkerFile } from './files'
+import { hasText, listWorkers, ownsWorker, readGates, readJson, remove, runTag, runWorkerName, writeAtomic, writeJson, type Closing, type DispatchFile, type WorkerFile } from './files'
 import { agentStatus, closePane, paneExists, promptWorker, readCommand, readScreen, resolveBackend, type BackendKind } from './backend'
 import { hcPane, hcRun, hcWaitReady, PASS_ENV, placement } from './hc'
 import { createTab, herdr, HerdrError, paneHome, shellQuote, splitPane, tabPanes } from './herdr'
 import { place, type TabSlot } from './layout'
-import { DONE, draftDigest, findTask, isApproved, isScout, parsePlan, planRunId, SCOUT_ID, SCOUT_INTENTS, SCOUT_RUN, TASK_ID, unknownCategory } from './plan'
+import { applyDraftEdits, DONE, draftDigest, findTask, isApproved, isScout, parsePlan, planRunId, SCOUT_ID, SCOUT_INTENTS, SCOUT_RUN, TASK_ID, unknownCategory, type DraftEdit } from './plan'
 import { code, table } from './md'
 import { formatQuota, providerOf, quotaAllows } from './quota'
 import { INTENTS, isUsualPair, pickProfile, type Intent } from './route'
@@ -684,10 +684,24 @@ async function readText($: ReturnType<typeof host>, path: string): Promise<strin
  * With `name` it starts a run (.omh/runs/<date>-<name>/draft.md) and makes it current; without, it
  * revises this session's run (the bound one, else current-run). A new run is never the default, so new
  * work cannot land in an old run. Earlier runs' drafts are left alone: each stays approvable by id.
+ * With `edits` instead of `markdown`, it revises the run's draft.md (else its plan.md) in place:
+ * each old_text must occur exactly once, and nothing is written unless every edit applies.
  */
-export async function draftPlan(markdown: string, name?: string): Promise<Answer> {
+export async function draftPlan(markdown: string, name?: string, edits?: DraftEdit[] | string): Promise<Answer> {
   const $ = host()
   const p = paths()
+  if (edits !== undefined) {
+    if (typeof edits === 'string') return fail(edits)
+    if (markdown.trim()) return fail('give either "markdown" (the whole plan) or "edits", not both')
+    if (name !== undefined) return fail('"edits" revise the current run\'s draft; a new run (with "name") needs the whole plan in "markdown"')
+    const run = await openRun()
+    if (run === null) return fail('no draft to edit yet: the first draft needs "markdown" and "name"')
+    const base = (await readText($, p.draft(run))) ?? (await readText($, p.planMd(run)))
+    if (base === null || base.trim() === '') return fail(`run ${run} has no draft.md or plan.md to edit; send the whole plan in "markdown"`)
+    const applied = applyDraftEdits(base, edits)
+    if ('error' in applied) return fail(`${applied.error} (${p.draft(run)} is unchanged)`)
+    markdown = applied.text
+  }
   if (!markdown.trim()) return fail('draft needs "markdown": the plan as markdown (goal, findings, approach, tasks with acceptance checks, risks, open questions)')
   const current = await openRun()
   let run: string
@@ -713,10 +727,10 @@ export async function draftPlan(markdown: string, name?: string): Promise<Answer
     if (current === null) return fail('the first draft of a piece of work needs "name": a short slug for it (the run becomes .omh/runs/<date>-<name>/)')
     run = current
   }
-  await $.fs.write(p.draft(run), `${markdown.trim()}\n`)
+  await writeAtomic($, p.draft(run), `${markdown.trim()}\n`)
   // A bound session keeps following its own run and leaves current-run alone; only an unbound one points it at the draft.
   const another = p.boundRun !== null && run !== p.boundRun
-  if (p.boundRun === null) await $.fs.write(p.currentRun, `${run}\n`)
+  if (p.boundRun === null) await writeAtomic($, p.currentRun, `${run}\n`)
   await refreshRun()
   const lines = markdown.trim().split('\n').length
   await logEvent('draft', run, { lines, digest: draftDigest(markdown) })
@@ -761,9 +775,9 @@ export async function approvePlan(runId?: string): Promise<Answer & { file?: str
     if (current !== null && current.trim() !== '' && current.trim() !== draft.trim()) {
       let n = 1
       while (await $.fs.exists(p.planVersion(run, n))) n++
-      await $.fs.write(p.planVersion(run, n), current)
+      await writeAtomic($, p.planVersion(run, n), current)
     }
-    await $.fs.write(p.planMd(run), draft)
+    await writeAtomic($, p.planMd(run), draft)
     await remove($, p.draft(run))
     text = draft
   } else if (current !== null && current.trim() !== '') {
@@ -771,7 +785,7 @@ export async function approvePlan(runId?: string): Promise<Answer & { file?: str
   } else {
     return fail(`run ${run} has no draft to approve (${p.draft(run)}); ask the lead to draft one first`)
   }
-  await $.fs.write(p.approval(run), `${draftDigest(text)}\n`)
+  await writeAtomic($, p.approval(run), `${draftDigest(text)}\n`)
   await refreshRun()
   const title = text.trim().split('\n').find(l => l.trim() !== '')?.replace(/^#+\s*/, '') ?? 'plan'
   return { ...ok(`approved plan.md of run ${run}: ${title}`), file: p.planMd(run), run }
@@ -1308,7 +1322,8 @@ export async function pollApprovals(): Promise<Dropped[]> {
     return []
   }
   // Nothing to claim: no run lookups on the idle poll.
-  entries = entries.filter(e => e.kind === 'file' && !e.name.includes('.claimed-') && !e.name.endsWith('.rejected'))
+  // Dotfiles are temp files still being written (`.<run>.tmp`), renamed into place when complete.
+  entries = entries.filter(e => e.kind === 'file' && !e.name.startsWith('.') && !e.name.includes('.claimed-') && !e.name.endsWith('.rejected'))
   if (entries.length === 0) return []
   const done: Dropped[] = []
   for (const e of entries) {

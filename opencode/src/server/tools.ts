@@ -3,6 +3,7 @@
 // through core/actions.ts. opencode renders tool output in full, so cap the rare very long answer.
 
 import type { Answer } from '../../../core/actions'
+import { parseDraftEdits } from '../../../core/plan'
 import { collect, dispatch, draftPlan, extendTask, finishRun, passGate, recheckTask, spawn, status, teardown, closeTask, writePlan } from '../../../core/actions'
 import { claimLead } from './lead'
 
@@ -51,7 +52,7 @@ const TOOLS = [
   {
     name: 'omh_status',
     description: [
-      'The run\'s plan and progress. action "show": waves, tasks, workers. "draft": write the plan in prose (goal, findings with file:line, approach, tasks with acceptance checks, risks, open questions) as the run\'s draft.md; give "name" to start a run for new work (.omh/runs/<date>-<name>/), leave it out to revise the current run\'s plan. Then summarise it for the user and end your turn — /omh approve makes it the run\'s plan.md.',
+      'The run\'s plan and progress. action "show": waves, tasks, workers. "draft": write the plan in prose (goal, findings with file:line, approach, tasks with acceptance checks, risks, open questions) as the run\'s draft.md; give "name" to start a run for new work (.omh/runs/<date>-<name>/), leave it out to revise the current run\'s plan. To revise, prefer "edits" (old_text → new_text replacements in the current draft) over resending the whole plan. Then summarise it for the user and end your turn — /omh approve makes it the run\'s plan.md.',
       '"plan": only after plan.md is approved, save the current run\'s plan.json derived from it (goal; waves with id, gate and tasks; each task id, title, intent, category, owns[], deps[]); tasks in one wave must not own the same files, and category is a routing name from the config, not the intent. A rejected plan can be fixed and sent again; a different plan.md needs a new draft and approval.',
       '"verified" / "abandon": close a task with a one-line `quality` note on how good the result was ("abandon" also closes a scout that brought nothing back). "gate": mark a wave\'s gate passed once all its tasks are closed; the next wave cannot be dispatched before that.',
       '"finish": after the last gate has passed, record the run as finished; the user then closes it with /omh close (nothing is merged or removed).',
@@ -62,7 +63,16 @@ const TOOLS = [
       properties: {
         action: { type: 'string', enum: ['show', 'draft', 'plan', 'verified', 'abandon', 'gate', 'recheck', 'extend', 'finish'] },
         minutes: { type: 'number', description: 'For "extend": minutes to wait before the next overtime check (default: one more limit)' },
-        markdown: { type: 'string', description: 'For "draft": the whole plan, as markdown' },
+        markdown: { type: 'string', description: 'For "draft": the whole plan, as markdown. To revise the current run\'s draft, give "edits" instead.' },
+        edits: {
+          type: 'array',
+          description: 'For "draft", instead of "markdown": replacements applied in order to the current run\'s draft.md (its plan.md if there is no draft). Each old_text must occur exactly once; if any edit fails, nothing is written.',
+          items: {
+            type: 'object',
+            properties: { old_text: { type: 'string' }, new_text: { type: 'string', description: 'Empty deletes old_text' } },
+            required: ['old_text', 'new_text'],
+          },
+        },
         name: { type: 'string', description: 'For "draft": a short slug naming new work, which starts a new run (.omh/runs/<date>-<name>/). Leave it out to revise the current run\'s plan.' },
         plan: { type: 'object', description: 'For "plan": { goal, waves: [{ id, gate, tasks: [{ id, title, intent, category, owns, deps }] }] }' },
         task: { type: 'string' },
@@ -119,7 +129,7 @@ async function serve(name: string, a: Args): Promise<Answer> {
     case 'omh_status':
       switch (a.action) {
         case 'draft':
-          return draftPlan(typeof a.markdown === 'string' ? a.markdown : '', s(a.name))
+          return draftPlan(typeof a.markdown === 'string' ? a.markdown : '', s(a.name), a.edits === undefined ? undefined : parseDraftEdits(a.edits))
         case 'plan':
           return writePlan(a.plan)
         case 'verified':

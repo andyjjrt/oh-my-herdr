@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Edit a draft instead of resending it.** `omh_status` action `draft` takes `edits`
+  (`[{ old_text, new_text }]`) in place of `markdown`: replacements applied in order to the current
+  run's `draft.md` (or its `plan.md` once approved). Each `old_text` must occur exactly once, and
+  nothing is written unless every edit applies. The `draft` event is logged as before.
+
+### Fixed
+
+- **Atomic writes.** JSON state files, `draft.md`, `plan.md`, `current-run` and approval drop files
+  are written to a dotfile beside the target and renamed into place, so a reader never sees half a
+  file.
+- **Approval drop files: dotfiles are ignored.** A temp file still being written in
+  `.omh/approvals/` (such as `.<run>.tmp`) is no longer claimed as a run and rejected.
+
 ## 0.5.1 — 2026-12-19
 
 ### Added

@@ -6,7 +6,7 @@ import { describe, expect, test } from 'bun:test'
 
 import { approveRun, closeRun, dispatch, draftPlan, finishRun, pollApprovals, spawn, status, teardown, writePlan } from '../actions'
 import { Paths, runTag } from '../files'
-import { draftDigest } from '../plan'
+import { draftDigest, parseDraftEdits } from '../plan'
 import { bindRun, currentRun, openRun, paths, reconcile, rt } from '../runtime'
 import { fakeHost } from '../testing/fake-host'
 
@@ -560,5 +560,55 @@ describe('several sessions, one .omh', () => {
       sx.restore()
     }
   })
-})
 
+
+  test('draft edits: revise the current draft in place, all or nothing; plan.md when there is no draft', async () => {
+    const mem: Mem = new Map()
+    const sx = useSessions()
+    const a = newSession(mem, 'w1:p1', '/work')
+    try {
+      await as(sx, a, async () => {
+        expect((await draftPlan('# A\n\n- T1 one\n- T2 two', 'a')).ok).toBe(true)
+        const edited = await draftPlan('', undefined, parseDraftEdits([{ old_text: '- T2 two', new_text: '- T2 two, tested' }]))
+        expect(edited.ok).toBe(true)
+        expect(mem.get(`${OMH}/runs/${A}/draft.md`)).toBe('# A\n\n- T1 one\n- T2 two, tested\n')
+        // A missing or repeated old_text writes nothing, even after an edit that applied.
+        const before = mem.get(`${OMH}/runs/${A}/draft.md`)
+        const missing = await draftPlan('', undefined, [{ old_text: '- T1 one', new_text: '- T1 uno' }, { old_text: 'nope', new_text: '' }])
+        expect(missing.ok).toBe(false)
+        expect(missing.text).toContain('edit 2: old_text not found')
+        const twice = await draftPlan('', undefined, [{ old_text: '- T', new_text: '- X' }])
+        expect(twice.text).toContain('more than once')
+        expect(mem.get(`${OMH}/runs/${A}/draft.md`)).toBe(before)
+        expect((await draftPlan('', 'b', [{ old_text: 'x', new_text: 'y' }])).ok).toBe(false)
+        expect((await draftPlan('# whole', undefined, [{ old_text: 'x', new_text: 'y' }])).ok).toBe(false)
+        expect((await draftPlan('', undefined, parseDraftEdits([]))).text).toContain('non-empty')
+        // After approval the draft is gone: edits start from plan.md and make a new draft.
+        expect((await approveRun()).ok).toBe(true)
+        expect((await draftPlan('', undefined, [{ old_text: '- T1 one', new_text: '- T1 one, faster' }])).ok).toBe(true)
+        expect(mem.get(`${OMH}/runs/${A}/draft.md`)).toContain('- T1 one, faster')
+      })
+      // Every write went through a temp file that was renamed away.
+      expect([...mem.keys()].filter(k => k.includes('.tmp-'))).toEqual([])
+    } finally {
+      sx.restore()
+    }
+  })
+
+  test('drop file: a dotfile is a temp file still being written and is left alone', async () => {
+    const mem: Mem = new Map()
+    const sx = useSessions()
+    const a = newSession(mem, 'w1:p1', '/work')
+    try {
+      await as(sx, a, async () => {
+        expect((await draftPlan('# A', 'a')).ok).toBe(true)
+        mem.set(`${OMH}/approvals/.${A}.tmp`, `${draftDigest('# A')}\n`)
+        expect(await pollApprovals()).toEqual([])
+        expect(mem.has(`${OMH}/approvals/.${A}.tmp`)).toBe(true)
+        expect(mem.has(`${OMH}/runs/${A}/plan.md`)).toBe(false)
+      })
+    } finally {
+      sx.restore()
+    }
+  })
+})

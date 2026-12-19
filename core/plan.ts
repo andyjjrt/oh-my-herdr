@@ -278,6 +278,36 @@ export function draftDigest(text: string): string {
 }
 
 /** Whether the user approved exactly this plan.md. */
+/** One replacement in a draft: `old_text` must occur exactly once in the text as it stands. */
+export type DraftEdit = { old_text: string; new_text: string }
+
+/** Read `edits` from tool arguments: a list of { old_text, new_text }, or why it is not one. */
+export function parseDraftEdits(raw: unknown): DraftEdit[] | string {
+  if (!Array.isArray(raw) || raw.length === 0) return '"edits" must be a non-empty list of { old_text, new_text }'
+  const out: DraftEdit[] = []
+  for (const [i, e] of raw.entries()) {
+    const o = e as { old_text?: unknown; new_text?: unknown } | null
+    if (o === null || typeof o !== 'object' || typeof o.old_text !== 'string' || typeof o.new_text !== 'string') {
+      return `edit ${i + 1}: give old_text and new_text as strings`
+    }
+    if (o.old_text === '') return `edit ${i + 1}: old_text is empty`
+    out.push({ old_text: o.old_text, new_text: o.new_text })
+  }
+  return out
+}
+
+/** Apply the edits in order; each `old_text` must occur exactly once at its turn. All or nothing. */
+export function applyDraftEdits(text: string, edits: readonly DraftEdit[]): { text: string } | { error: string } {
+  let out = text
+  for (const [i, e] of edits.entries()) {
+    const at = out.indexOf(e.old_text)
+    if (at < 0) return { error: `edit ${i + 1}: old_text not found in the draft` }
+    if (out.indexOf(e.old_text, at + 1) >= 0) return { error: `edit ${i + 1}: old_text occurs more than once; include more of the surrounding text` }
+    out = out.slice(0, at) + e.new_text + out.slice(at + e.old_text.length)
+  }
+  return { text: out }
+}
+
 export function isApproved(draft: string | null, approved: string | null): boolean {
   return draft !== null && draft.trim() !== '' && approved !== null && approved.trim() === draftDigest(draft)
 }

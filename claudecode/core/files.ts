@@ -153,7 +153,25 @@ export async function readJson<T>($: Engine, path: string): Promise<T | null> {
 }
 
 export async function writeJson($: Engine, path: string, value: unknown): Promise<void> {
-  await $.fs.write(path, `${JSON.stringify(value, null, 2)}\n`)
+  await writeAtomic($, path, `${JSON.stringify(value, null, 2)}\n`)
+}
+
+let tmpSeq = 0
+
+/**
+ * Write through a temp file renamed into place, so a reader (a lead, the statusline, an outside
+ * tool) never sees half a file. The temp file is a dotfile beside the target (`.<name>.tmp-<tag>`),
+ * which directory scans skip. If the rename fails, the file is written in place instead.
+ */
+export async function writeAtomic($: Engine, path: string, text: string): Promise<void> {
+  const slash = path.lastIndexOf('/')
+  const tag = `${(tmpSeq = (tmpSeq + 1) % 1_000_000).toString(36)}${Math.random().toString(36).slice(2, 8)}`
+  const tmp = `${path.slice(0, slash + 1)}.${path.slice(slash + 1)}.tmp-${tag}`
+  await $.fs.write(tmp, text)
+  const mv = await $.process.run(['mv', tmp, path], { timeoutMs: 10_000 }).catch(() => null)
+  if (mv !== null && mv.exitCode === 0) return
+  await $.fs.write(path, text)
+  await remove($, tmp)
 }
 
 export async function remove($: Engine, path: string): Promise<void> {

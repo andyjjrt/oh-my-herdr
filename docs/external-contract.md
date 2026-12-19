@@ -48,6 +48,9 @@ appear; readers ignore what they do not know.
 
 Under `.omh/runs/<run>/`:
 
+Files here are written to a dotfile beside them and renamed into place, so a reader sees either the
+old or the new content, never part of a write.
+
 - `draft.md` — the plan being drafted, until it is approved. Opaque markdown: oh-my-herdr never
   parses it, except that its first non-blank line (with leading `#`s removed) is shown as the run's
   title. Put any machine-readable lines after that first line.
@@ -64,7 +67,8 @@ digits. Examples: `""` → `811c9dc5`, `"a"` → `e40c292c`.
 ## Approval drop files (write)
 
 To approve a run from outside, write its current draft digest to `.omh/approvals/<run>` (write a
-temporary file and rename it into place). Running lead sessions poll this directory about every 7 s;
+temporary file and rename it into place). Names that start with `.` are ignored, so the temporary
+file can sit in the same directory as `.<run>.tmp`. Running lead sessions poll this directory about every 7 s;
 no session running means nothing happens until one starts.
 
 - A session claims the file by renaming it, so exactly one session acts on it.
