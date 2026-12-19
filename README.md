@@ -124,6 +124,7 @@ All commands work in both Claude Code and opencode. In opencode's TUI, read-only
 | [Quota](docs/quota.md) | How subscription quotas are checked and how to add your own provider script |
 | [Status line](docs/status-line.md) | Customizing progress display and integrating with your own Claude Code status line |
 | [Architecture](docs/architecture.md) | How the shared core, host adapters, worker state machine, guards, and `.omh/` files work |
+| [The `.omh/` contract](docs/external-contract.md) | What outside tools may read from and write to `.omh/`: events, run files, approval drop files, `OMH_RUN` |
 | [Setup reference](skills/oh-my-herdr/references/setup.md) | Detailed `herdr` and `senpi` setup instructions (also read by the lead) |
 | [The lead's workflow](skills/oh-my-herdr/SKILL.md) | The skill prompt the lead follows, plus role brief templates in [roles.md](skills/oh-my-herdr/references/roles.md) |
 | [Changelog](CHANGELOG.md) | Release history and changes |

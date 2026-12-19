@@ -1292,10 +1292,10 @@ async function approveUnbound(run: string): Promise<Approved> {
  * Approvals dropped as files (.omh/approvals/<run> holding the draft digest) by something outside: a good
  * digest approves the run, a bad one renames the file to <run>.rejected. A session claims a file by an atomic
  * rename first, so two sessions never both act on it. The session bound to the run, or the unbound one drafting
- * it (its open run), approves it with approveRun: that binds and wakes it. A run nobody is bound to or drafting is
- * approved without binding, by whichever session claims it first; a run another live session is bound to is left
- * for that session, and so is the current-run draft of a (possibly unbound) session, when this one is bound elsewhere.
- * A file for a closed run is rejected.
+ * it (its open run, when no other live lead is bound to it), approves it with approveRun: that binds and wakes it.
+ * A run nobody is bound to or drafting is approved without binding, by whichever session claims it first; a run
+ * another live session is bound to is left for that session, and so is the current-run draft of a (possibly
+ * unbound) session, when this one is bound elsewhere. A file for a closed run is rejected.
  */
 export async function pollApprovals(): Promise<Dropped[]> {
   const $ = host()
@@ -1314,9 +1314,10 @@ export async function pollApprovals(): Promise<Dropped[]> {
   for (const e of entries) {
     const run = e.name
     const closed = await isClosed(run)
-    const mine = !closed && (p.boundRun === run || (p.boundRun === null && (await openRun()) === run))
+    const other = closed || p.boundRun === run ? null : await otherLiveLead(run)
+    const mine = !closed && (p.boundRun === run || (p.boundRun === null && other === null && (await openRun()) === run))
     if (!closed && !mine) {
-      if ((await otherLiveLead(run)) !== null) continue // another live session's run: leave the file for it
+      if (other !== null) continue // another live session's run: leave the file for it
       // A bound session leaves the shared current-run draft to the unbound session that is drafting it.
       if (p.boundRun !== null && (await $.fs.read(p.currentRun).catch(() => '')).trim() === run && (await readLead(run)) === null) continue
     }

@@ -455,6 +455,23 @@ describe('approvals drop file', () => {
     expect(mem.get(`${OMH_DIR}/runs/${RUN}/plan.md`)).toContain('# Feature v2')
     expect(sent.some(t => t.includes('approved again'))).toBe(true)
   })
+
+  test('an unbound session leaves a current-run draft untouched when another live lead holds lead.json', async ($, on) => {
+    const mem: Mem = fresh()
+    world(on, mem, { hc: herdrAnswers() })
+    const sent = prompts(on)
+    const clock = await lead($, on)
+    await tool($, { action: 'draft', name: 'feat', markdown: '# Feature' })
+    mem.set(`${OMH_DIR}/runs/${RUN}/lead.json`, JSON.stringify({ pane: 'w2:p2', root: WT }))
+    mem.set(`${OMH_DIR}/approvals/${RUN}`, `${draftDigest('# Feature')}\n`)
+    await clock.advance(8_000)
+    await clock.settle()
+    expect(mem.has(`${OMH_DIR}/approvals/${RUN}`)).toBe(true)
+    expect(mem.has(`${OMH_DIR}/runs/${RUN}/plan.md`)).toBe(false)
+    expect(leadJson(mem)).toEqual({ pane: 'w2:p2', root: WT })
+    expect(await omh($, 'runs')).not.toMatch(/feat.*this session/)
+    expect(sent).toEqual([])
+  })
 })
 
 describe('events', () => {

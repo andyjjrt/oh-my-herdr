@@ -7,7 +7,7 @@ import { describe, expect, test } from 'bun:test'
 import { approveRun, closeRun, dispatch, draftPlan, finishRun, pollApprovals, spawn, status, teardown, writePlan } from '../actions'
 import { Paths, runTag } from '../files'
 import { draftDigest } from '../plan'
-import { currentRun, openRun, paths, reconcile, rt } from '../runtime'
+import { bindRun, currentRun, openRun, paths, reconcile, rt } from '../runtime'
 import { fakeHost } from '../testing/fake-host'
 
 const AGENTS = { claude: { launch: 'herdr-kind', kind: 'claude', bin: 'claude' } }
@@ -270,6 +270,60 @@ describe('several sessions, one .omh', () => {
       expect(mem.get(`${OMH}/runs/20261121-c/plan.md`)).toContain('# C')
       expect(mem.has(`${OMH}/runs/20261121-c/lead.json`)).toBe(false)
       await as(sx, a, async () => expect(paths().boundRun).toBe(A))
+    } finally {
+      sx.restore()
+    }
+  })
+
+  test('drop file: an unbound session whose current-run is bound to another live lead leaves it for that lead, but still claims its own unowned draft', async () => {
+    const mem: Mem = new Map()
+    const sx = useSessions()
+    const a = newSession(mem, 'w1:p1', '/work')
+    const b = newSession(mem, 'w2:p2', WT)
+    try {
+      // Unbound triage session A drafts run A (.omh/current-run = A).
+      await as(sx, a, async () => {
+        expect((await draftPlan('# A', 'a')).ok).toBe(true)
+        expect(paths().boundRun).toBe(null)
+      })
+      expect(mem.get(`${OMH}/current-run`)).toBe(`${A}\n`)
+      // Session B starts with OMH_RUN=A: seeds its binding and writes runs/A/lead.json with its live pane.
+      await as(sx, b, async () => {
+        await bindRun(A, WT)
+        expect(paths().boundRun).toBe(A)
+      })
+      expect(JSON.parse(mem.get(`${OMH}/runs/${A}/lead.json`)!)).toEqual({ pane: 'w2:p2', root: WT })
+      // Approval drop file for A arrives; unbound triage session A polls first and must leave it untouched.
+      mem.set(`${OMH}/approvals/${A}`, `${draftDigest('# A')}\n`)
+      expect(await as(sx, a, async () => pollApprovals())).toEqual([])
+      expect(mem.has(`${OMH}/approvals/${A}`)).toBe(true)
+      expect(mem.has(`${OMH}/runs/${A}/plan.md`)).toBe(false)
+      expect(mem.has(`${OMH}/runs/${A}/draft.md`)).toBe(true)
+      await as(sx, a, async () => expect(paths().boundRun).toBe(null))
+      expect(JSON.parse(mem.get(`${OMH}/runs/${A}/lead.json`)!)).toEqual({ pane: 'w2:p2', root: WT })
+      // Then the OMH_RUN-bound session B polls: approves and stays bound.
+      const doneB = await as(sx, b, async () => pollApprovals())
+      expect(doneB).toHaveLength(1)
+      expect(doneB[0]).toMatchObject({ run: A })
+      expect(doneB[0]!.wake).toContain('approved again')
+      expect(mem.get(`${OMH}/runs/${A}/plan.md`)).toContain('# A')
+      expect(mem.has(`${OMH}/approvals/${A}`)).toBe(false)
+      await as(sx, b, async () => expect(paths().boundRun).toBe(A))
+      expect(JSON.parse(mem.get(`${OMH}/runs/${A}/lead.json`)!)).toEqual({ pane: 'w2:p2', root: WT })
+      // Unbound session A drafting run B with NO live lead still claims the drop file and binds to B.
+      await as(sx, a, async () => {
+        expect((await draftPlan('# B', 'b')).ok).toBe(true)
+        expect(paths().boundRun).toBe(null)
+      })
+      mem.set(`${OMH}/approvals/${B}`, `${draftDigest('# B')}\n`)
+      const doneA = await as(sx, a, async () => pollApprovals())
+      expect(doneA).toHaveLength(1)
+      expect(doneA[0]).toMatchObject({ run: B })
+      expect(doneA[0]!.wake).toContain('plan.md approved')
+      expect(mem.get(`${OMH}/runs/${B}/plan.md`)).toContain('# B')
+      expect(mem.has(`${OMH}/approvals/${B}`)).toBe(false)
+      await as(sx, a, async () => expect(paths().boundRun).toBe(B))
+      expect(JSON.parse(mem.get(`${OMH}/runs/${B}/lead.json`)!)).toEqual({ pane: 'w1:p1', root: '/work' })
     } finally {
       sx.restore()
     }
