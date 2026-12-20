@@ -2,7 +2,7 @@
 
 This is the contract between requesters (weftline, through its plugins) and the omh bridge. It is a set of key conventions on top of a [spool](../../spool/README.md) store; spool itself does not know about it. Change both sides of this repository together when the protocol changes.
 
-Everything lives under the project's `<prefix>` (the bridge project's `prefix`, which defaults to the project code). Requesters write requests, intents, and feedback; the bridge writes drafts, coverage, status, and logs.
+Everything lives under the project's `<prefix>` (the bridge project's `prefix`, which defaults to the project code and may be multi-level, for example `omh/travel-spend` when all projects share one spool root). Requesters write requests, intents, and feedback; the bridge writes drafts, coverage, status, and logs.
 
 | Key | Written by | Contents |
 | --- | --- | --- |
@@ -31,7 +31,7 @@ requests: [req-1, req-2]
 ---
 kind: revise
 run: 20261219-feature-a
-feedback: omh/batches/b1/feedback/fb1.md
+feedback: omh/travel-spend/batches/b1/feedback/fb1.md
 ---
 ```
 

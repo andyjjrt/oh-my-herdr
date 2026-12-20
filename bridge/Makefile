@@ -11,6 +11,7 @@ SPOOL_IMAGE    ?= spool:latest
 WEFTLINE_IMAGE ?= weftline:latest
 HOST           ?= 127.0.0.1
 SPOOL_PORT     ?= 8787
+SPOOL_ROOT     ?= omh
 WEFTLINE_PORT  ?= 8788
 SPOOL_SRC      ?= ../../spool
 WEFTLINE_SRC   ?= ../../weftline
@@ -30,7 +31,7 @@ MAKEFLAGS   += --no-print-directory
 
 help: ## List the targets
 	@awk -F':.*## ' '/^[a-z0-9.-]+:.*## /{printf "  %-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
-	@echo "  Options: HOST=$(HOST) SPOOL_PORT=$(SPOOL_PORT) WEFTLINE_PORT=$(WEFTLINE_PORT)"
+	@echo "  Options: HOST=$(HOST) SPOOL_PORT=$(SPOOL_PORT) WEFTLINE_PORT=$(WEFTLINE_PORT) SPOOL_ROOT=$(SPOOL_ROOT)"
 	@echo "           SPOOL_IMAGE=$(SPOOL_IMAGE) WEFTLINE_IMAGE=$(WEFTLINE_IMAGE)"
 
 .env: ## Create .env: fresh tokens, LLM_* copied from $(WEFTLINE_SRC)/.env if it has them
@@ -83,14 +84,18 @@ weftline: .env images
 
 plugin-scribe: .env check-tokens ## Run the scribe MCP tool server on the host (foreground), for DISCORD_PROJECTS' projects
 	@set -a; . ./.env; set +a; \
-	  SCRIBE_PROJECTS="$${SCRIBE_PROJECTS:-$$(printf '%s' "$${DISCORD_PROJECTS:-}" | tr ';' '\n' | sed -n 's/^ *\([^= ]*\) *=.*/\1/p' | paste -sd, -)}" \
+	  SCRIBE_PROJECTS="$${SCRIBE_PROJECTS:-$$(printf '%s' "$${DISCORD_PROJECTS:-}" | tr ';' '\n' | sed -n 's/^ *\([^= ]*\) *=.*/\1/p' | paste -sd, -)}"; \
+	  if [ -z "$$SCRIBE_PROJECTS" ]; then \
+	    echo "SCRIBE_PROJECTS is required: set DISCORD_PROJECTS (or SCRIBE_PROJECTS) in .env" >&2; exit 1; \
+	  fi; \
+	  SCRIBE_PROJECTS="$$SCRIBE_PROJECTS" SPOOL_ROOT="$(SPOOL_ROOT)" \
 	  SPOOL_URL=http://$(REACH_URL):$(SPOOL_PORT) SCRIBE_HOST=0.0.0.0 \
 	  uv run weftline/scribe.py
 
 plugin-discord: .env check-tokens ## Run the Discord front end on the host (foreground); needs DISCORD_* in .env and plugin-scribe
 	@mkdir -p .omh-dev
 	@set -a; . ./.env; set +a; \
-	  SPOOL_URL=http://$(REACH_URL):$(SPOOL_PORT) \
+	  SPOOL_ROOT="$(SPOOL_ROOT)" SPOOL_URL=http://$(REACH_URL):$(SPOOL_PORT) \
 	  WEFTLINE_URL=ws://$(REACH_URL):$(WEFTLINE_PORT)/plugin/v1 \
 	  SCRIBE_URL=http://127.0.0.1:$${SCRIBE_PORT:-8790}/mcp DISCORD_STATE_DIR=.omh-dev/discord \
 	  uv run weftline/discord_bot.py

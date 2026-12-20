@@ -27,7 +27,7 @@ APPROVE: Final = "a"
 CHANGES: Final = "r"
 CANCEL: Final = "c"
 CANCEL_CONFIRM: Final = "x"
-PLAN: Final = "p"
+PLAN: Final = "p"  # retired; kept parseable so old buttons tell members to use /plan
 KINDS: Final = frozenset({APPROVE, CHANGES, CANCEL, CANCEL_CONFIRM, PLAN})
 
 TERMINAL: Final = frozenset({"finished", "closed", "cancelled", "gone"})
@@ -152,10 +152,18 @@ class CardStore:
             if isinstance(raw, dict):
                 with contextlib.suppress(TypeError, ValueError):
                     card = Card(**{k: v for k, v in raw.items() if k in known})
+                    if card.message_id is None and card.state not in TERMINAL:
+                        # Never posted (the channel refused it, e.g. a missing permission):
+                        # try again now that the bot restarted.
+                        card.dirty = True
                     self.cards[card.id] = card
         buttons = data.get("buttons")
         if isinstance(buttons, dict):
-            self.buttons = {str(k): v for k, v in buttons.items() if isinstance(v, dict)}
+            self.buttons = {
+                str(k): v
+                for k, v in buttons.items()
+                if isinstance(v, dict) and v.get("kind") != PLAN
+            }
         for raw in data.get("pings") or []:
             with contextlib.suppress(TypeError, ValueError):
                 self.pings.append(Ping(**raw))
@@ -307,21 +315,6 @@ def _card_buttons(card: Card) -> list[discord.ui.Button[Any]]:
 
 def draft_file(card: Card) -> discord.File:
     return discord.File(io.BytesIO(card.draft.encode("utf-8")), filename=DRAFT_FILE)
-
-
-def plan_view(key: str, count: int, *, done: str | None = None) -> discord.ui.View:
-    """The button under an answer that filed requests; `done` replaces it once used."""
-    view = discord.ui.View(timeout=None)
-    view.add_item(
-        discord.ui.Button(
-            style=discord.ButtonStyle.secondary if done else discord.ButtonStyle.primary,
-            label=(done or f"Plan these requests ({count})")[:80],
-            emoji="📦",
-            disabled=done is not None,
-            custom_id=custom_id(PLAN, key),
-        )
-    )
-    return view
 
 
 def confirm_cancel_view(key: str) -> discord.ui.View:

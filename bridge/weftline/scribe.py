@@ -10,9 +10,9 @@
 Environment:
     SPOOL_URL             Spool base URL (default: http://127.0.0.1:8787)
     SPOOL_WEFTLINE_TOKEN  Required Bearer token for spool
-    OMH_PREFIX            Spool key prefix (default: omh) when SCRIBE_PROJECTS is not set
-    SCRIBE_PROJECTS       Comma-separated project codes (each its spool prefix). Every tool takes
-                          `project`; bind it (e.g. to `discord.project`) so the model cannot choose.
+    SPOOL_ROOT            Spool key root (default: omh); keys go to <root>/<project>/...
+    SCRIBE_PROJECTS       Required comma-separated project codes. Every tool takes `project`;
+                          bind it (e.g. to `discord.project`) so the model cannot choose.
                           With one project, a call without `project` uses it.
     SCRIBE_HOST           Listen host (default: 127.0.0.1)
     SCRIBE_PORT           Listen port (default: 8790)
@@ -44,6 +44,7 @@ from mcp.types import CallToolResult, TextContent, ToolAnnotations
 CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
 DIGEST_RE = re.compile(r"^[0-9a-f]{8}$")
+ULID_RE = re.compile(r"^[0-7][0-9A-HJKMNP-TV-Z]{25}$")
 MAX_LIST_ITEMS = 50
 HTTP_TIMEOUT = 15.0
 
@@ -72,6 +73,17 @@ def is_valid_id(value: str) -> bool:
 
 def is_valid_digest(value: str) -> bool:
     return bool(DIGEST_RE.fullmatch(value))
+
+
+def parse_root(value: str) -> str:
+    """Normalise SPOOL_ROOT, rejecting empty values and invalid segments."""
+    root = value.strip().strip("/")
+    if not root:
+        raise ValueError("must not be empty")
+    for segment in root.split("/"):
+        if not is_valid_id(segment):
+            raise ValueError(f"invalid segment {segment!r}")
+    return root
 
 
 def _validate_session_id(session_id: str) -> str | None:
@@ -219,10 +231,12 @@ class BearerAuthMiddleware:
 
 
 class Projects:
-    """The projects this server writes to, each with its own spool prefix."""
+    """The projects this server writes to under the spool root."""
 
-    def __init__(self, base_url: str, token: str, codes: list[str]) -> None:
-        self.clients = {code: SpoolClient(base_url, token, code) for code in codes}
+    def __init__(self, base_url: str, token: str, root: str, codes: list[str]) -> None:
+        self.clients = {
+            code: SpoolClient(base_url, token, f"{root}/{code}") for code in codes
+        }
 
     def pick(self, project: str | None) -> SpoolClient | str:
         """The project's client, or why there is none."""
@@ -236,10 +250,82 @@ class Projects:
         return client
 
 
+async def unplanned_requests(spool: SpoolClient) -> list[str] | str:
+    """Request IDs of the project not in any uncancelled batch's triage intent.
+
+    Returns the sorted IDs, or an error message.
+    """
+    req_prefix = spool.key("requests/")
+    batches_prefix = spool.key("batches/")
+    try:
+        req_resp = await spool.list_prefix(req_prefix)
+        batch_resp = await spool.list_prefix(batches_prefix)
+    except httpx.HTTPError as exc:
+        return f"Failed to reach spool: {exc}"
+    if req_resp.status_code != 200:
+        return spool.describe_http_error(req_resp, f"listing {req_prefix}")
+    if batch_resp.status_code != 200:
+        return spool.describe_http_error(batch_resp, f"listing {batches_prefix}")
+
+    candidates: set[str] = set()
+    for item in req_resp.json():
+        if not isinstance(item, dict) or not isinstance(item.get("key"), str):
+            continue
+        key = item["key"]
+        if key.startswith(req_prefix) and key.endswith(".md"):
+            req_id = key[len(req_prefix) : -3]
+            if is_valid_id(req_id):  # a nested or odd key written by hand is not a request
+                candidates.add(req_id)
+
+    # Listing frontmatter has scalars only: enough for kind and run, not requests.
+    cancelled: set[str] = set()
+    triages: list[tuple[str, str]] = []
+    for item in batch_resp.json():
+        if not isinstance(item, dict) or not isinstance(item.get("key"), str):
+            continue
+        key = item["key"]
+        if not key.startswith(batches_prefix):
+            continue
+        segments = key[len(batches_prefix) :].split("/")
+        if len(segments) != 3 or segments[1] != "intent" or not segments[2].endswith(".md"):
+            continue
+        if not ULID_RE.fullmatch(segments[2][:-3].upper()):
+            continue
+        fm = item.get("frontmatter")
+        if not isinstance(fm, dict):
+            continue
+        if fm.get("kind") == "cancel" and not fm.get("run"):
+            cancelled.add(segments[0])
+        elif fm.get("kind") == "triage":
+            triages.append((segments[0], key))
+
+    planned: set[str] = set()
+    triage_keys = [key for batch_id, key in triages if batch_id not in cancelled]
+    if triage_keys:
+        try:
+            async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+                for key in triage_keys:
+                    resp = await client.get(spool._obj_url(key), headers=spool._headers)
+                    if resp.status_code == 404:
+                        continue
+                    if resp.status_code != 200:
+                        return spool.describe_http_error(resp, f"reading {key}")
+                    fm, _ = split_frontmatter(resp.text)
+                    if not isinstance(fm, dict):
+                        continue
+                    reqs = fm.get("requests")
+                    if isinstance(reqs, list):
+                        planned.update(r for r in reqs if isinstance(r, str))
+        except httpx.HTTPError as exc:
+            return f"Failed to reach spool: {exc}"
+
+    return sorted(candidates - planned)
+
+
 def build_server(projects: Projects | SpoolClient, host: str, port: int) -> FastMCP:
     if isinstance(projects, SpoolClient):
         one = projects
-        projects = Projects("", "", [])
+        projects = Projects("", "", "", [])
         projects.clients = {one.prefix: one}
     mcp = FastMCP(
         "scribe",
@@ -335,21 +421,53 @@ def build_server(projects: Projects | SpoolClient, host: str, port: int) -> Fast
             lines.append(f"... and {len(items) - MAX_LIST_ITEMS} more")
         return _ok("\n".join(lines))
 
+    plan_locks: dict[str, asyncio.Lock] = {}
+
     @mcp.tool(name="batch_open", annotations=WRITES)
     async def batch_open(
-        requests: list[str],
         session_id: str,
+        requests: list[str] | None = None,
         batch: str | None = None,
         project: str | None = None,
     ) -> CallToolResult:
-        """Open a batch by filing a triage intent for existing request IDs."""
+        """Open a batch by filing a triage intent for existing request IDs.
+
+        Pass `requests` to plan exactly those request IDs. Omit it (or pass an
+        empty list) to plan every request in the project that is not already in
+        a triage intent of an uncancelled batch.
+        """
         if err := _validate_session_id(session_id):
             return _err(err)
         spool = projects.pick(project)
         if isinstance(spool, str):
             return _err(spool)
         if not requests:
-            return _err("requests list must not be empty")
+            # Finding the unplanned requests and writing the intent must not interleave with
+            # another such call for the project, or both batches would plan the same requests.
+            async with plan_locks.setdefault(spool.prefix, asyncio.Lock()):
+                return await _open_batch(spool, None, session_id, batch, project)
+        return await _open_batch(spool, requests, session_id, batch, project)
+
+    async def _open_batch(
+        spool: SpoolClient,
+        requests: list[str] | None,
+        session_id: str,
+        batch: str | None,
+        project: str | None,
+    ) -> CallToolResult:
+        if not requests:
+            project_name = project
+            if project_name is None:
+                project_name = next(
+                    (code for code, client in projects.clients.items() if client is spool),
+                    spool.prefix,
+                )
+            pending = await unplanned_requests(spool)
+            if isinstance(pending, str):
+                return _err(pending)
+            if not pending:
+                return _err(f"No unplanned requests in project '{project_name}'.")
+            requests = pending
         for req_id in requests:
             if not is_valid_id(req_id):
                 return _err(f"invalid request id {req_id!r}")
@@ -392,7 +510,12 @@ def build_server(projects: Projects | SpoolClient, host: str, port: int) -> Fast
             return _err(f"Failed to reach spool: {exc}")
 
         if resp.status_code in (200, 201):
-            return _ok(f"Opened batch '{batch_id}' ({len(requests)} request(s)) via {intent_key}")
+            listed = ", ".join(requests[:10])
+            if len(requests) > 10:
+                listed += f", …and {len(requests) - 10} more"
+            return _ok(
+                f"Opened batch '{batch_id}' ({len(requests)} request(s)) via {intent_key}: {listed}"
+            )
         return _err(spool.describe_http_error(resp, f"writing {intent_key}"))
 
     @mcp.tool(name="batch_status", annotations=READ_ONLY)
@@ -670,8 +793,21 @@ def main() -> None:
         sys.exit(1)
 
     spool_url = os.environ.get("SPOOL_URL", "http://127.0.0.1:8787").strip()
-    prefix = os.environ.get("OMH_PREFIX", "omh").strip()
-    codes = [c.strip() for c in os.environ.get("SCRIBE_PROJECTS", "").split(",") if c.strip()]
+    raw_root = os.environ.get("SPOOL_ROOT", "omh")
+    try:
+        root = parse_root(raw_root)
+    except ValueError as exc:
+        print(f"scribe: invalid SPOOL_ROOT {raw_root!r}: {exc}", file=sys.stderr, flush=True)
+        sys.exit(1)
+    raw_projects = os.environ.get("SCRIBE_PROJECTS", "")
+    codes = [c.strip() for c in raw_projects.split(",") if c.strip()]
+    if not codes:
+        print(
+            "scribe: SCRIBE_PROJECTS is required (comma-separated project codes)",
+            file=sys.stderr,
+            flush=True,
+        )
+        sys.exit(1)
     for code in codes:
         if not is_valid_id(code):
             print(f"scribe: invalid project code {code!r} in SCRIBE_PROJECTS", file=sys.stderr, flush=True)
@@ -690,14 +826,14 @@ def main() -> None:
     if not scribe_token and host not in ("127.0.0.1", "localhost", "::1"):
         print(f"scribe: SCRIBE_TOKEN is required when listening on {host}", file=sys.stderr, flush=True)
         sys.exit(1)
-    projects = Projects(spool_url, token, codes or [prefix])
+    projects = Projects(spool_url, token, root, codes)
     mcp = build_server(projects, host, port)
     app: Any = mcp.streamable_http_app()
     if scribe_token:
         app = BearerAuthMiddleware(app, scribe_token)
 
     print(
-        f"scribe: http://{host}:{port}/mcp (spool={spool_url.rstrip('/')}, projects={','.join(projects.clients)})",
+        f"scribe: http://{host}:{port}/mcp (spool={spool_url.rstrip('/')}, root={root}, projects={','.join(projects.clients)})",
         file=sys.stderr,
         flush=True,
     )

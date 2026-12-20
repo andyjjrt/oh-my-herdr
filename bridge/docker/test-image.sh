@@ -4,8 +4,8 @@
 #
 # Checks: `--check` accepts the bundled config; bad Discord settings stop the container before
 # anything starts; without a bot token the container starts scribe and core and weftline answers
-# /healthz; scribe files a request in the project's spool prefix through MCP; the Discord plugin's
-# run client (omh_discord.runs) starts a run of the `discord` agent and its run.before hook is
+# /healthz; scribe files a request under the spool root (`omh/demo/requests/`) through MCP; the
+# Discord plugin's run client (omh_discord.runs) starts a run of the `discord` agent and its run.before hook is
 # called; the bot's run cards build with the image's discord.py; everything is still running a few
 # seconds later; `docker stop` exits cleanly. The model endpoint is a dummy, so that run fails, and
 # no Discord connection is made.
@@ -31,7 +31,8 @@ step() { echo "--- $*"; }
 
 ENV_ARGS=(-e LLM_BASE_URL=http://127.0.0.1:9/v1 -e LLM_API_KEY=dummy -e LLM_DEFAULT_MODEL=dummy
           -e SCRIBE_TOKEN="$SCRIBE" -e DISCORD_PLUGIN_TOKEN="$DPLUG"
-          -e SPOOL_URL="http://$ID-spool:8787" -e SPOOL_WEFTLINE_TOKEN="$WEFT")
+          -e SPOOL_URL="http://$ID-spool:8787" -e SPOOL_WEFTLINE_TOKEN="$WEFT"
+          -e SCRIBE_PROJECTS=demo)
 
 step "config check"
 docker run --rm "${ENV_ARGS[@]}" "$IMAGE" --check --config /etc/weftline/weftline.yaml \
@@ -41,8 +42,12 @@ step "Discord settings are checked before anything starts"
 OUT="$(docker run --rm "${ENV_ARGS[@]}" -e DISCORD_BOT_TOKEN=dummy "$IMAGE" 2>&1)" && fail "started without an allowlist"
 grep -q "DISCORD_ALLOWED_USERS is required" <<<"$OUT" || { echo "$OUT" >&2; fail "no allowlist error"; }
 OUT="$(docker run --rm "${ENV_ARGS[@]}" -e DISCORD_BOT_TOKEN=dummy -e DISCORD_ALLOWED_USERS=1 \
-  -e DISCORD_PROJECTS='omh=2;rosetta=2' "$IMAGE" 2>&1)" && fail "started with a channel in two projects"
-grep -q "channel 2 is in both 'omh' and 'rosetta'" <<<"$OUT" || { echo "$OUT" >&2; fail "no project map error"; }
+  -e DISCORD_PROJECTS='demo=2;rosetta=2' "$IMAGE" 2>&1)" && fail "started with a channel in two projects"
+grep -q "channel 2 is in both 'demo' and 'rosetta'" <<<"$OUT" || { echo "$OUT" >&2; fail "no project map error"; }
+
+step "headless mode requires SCRIBE_PROJECTS"
+OUT="$(docker run --rm "${ENV_ARGS[@]}" -e SCRIBE_PROJECTS= "$IMAGE" 2>&1)" && fail "started without SCRIBE_PROJECTS"
+grep -q "SCRIBE_PROJECTS is required" <<<"$OUT" || { echo "$OUT" >&2; fail "no SCRIBE_PROJECTS error"; }
 
 step "spool ($SPOOL_IMAGE)"
 docker network create "$NET" >/dev/null
@@ -59,7 +64,7 @@ for _ in $(seq 150); do
   [ "$(docker inspect -f '{{.State.Running}}' "$ID-weft")" = true ] || fail "container exited during startup"
   sleep 0.2
 done
-docker logs "$ID-weft" 2>&1 | grep -q 'omh-weftline: ready (projects: omh)' || fail "not ready in 30 s"
+docker logs "$ID-weft" 2>&1 | grep -q 'omh-weftline: ready (projects: demo)' || fail "not ready in 30 s"
 curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null || fail "/healthz not reachable from the host"
 
 step "scribe files a request in spool"
@@ -77,13 +82,13 @@ async def main():
                 await s.initialize()
                 res = await s.call_tool("request_add", {"title": "smoke", "body": "from test-image.sh",
                                                         "session_id": "smoke-session", "id": "smoke",
-                                                        "project": "omh"})
+                                                        "project": "demo"})
                 assert not res.isError, res.content
 asyncio.run(main())
 PY
 docker exec "$ID-weft" python -c "
 import urllib.request
-req = urllib.request.Request('http://$ID-spool:8787/o?prefix=omh/requests/', headers={'Authorization': 'Bearer $ADMIN'})
+req = urllib.request.Request('http://$ID-spool:8787/o?prefix=omh/demo/requests/', headers={'Authorization': 'Bearer $ADMIN'})
 body = urllib.request.urlopen(req, timeout=5).read().decode()
 assert 'smoke' in body, body
 " || fail "request not found in spool"
@@ -110,7 +115,7 @@ async def main():
     )
     await runs.start()
     try:
-        ctx = {"user_id": "3", "guild_id": "1", "channel_id": "2", "message_id": "1", "project": "omh"}
+        ctx = {"user_id": "3", "guild_id": "1", "channel_id": "2", "message_id": "1", "project": "demo"}
         handle = await runs.run(RunRequest(message_id=1, channel_id=2, session="1:2:3",
                                            text="hello", context=ctx, metadata={}))
         events = [e async for e in handle]
@@ -134,8 +139,8 @@ from omh_discord.reports import apply_document
 
 store = C.CardStore(Path(tempfile.mkdtemp()) / "cards.json")
 draft = "---\nrun: r1\ndigest: 0123abcd\ncovers: [smoke]\n---\n# Smoke\n\ncovers: smoke\n"
-assert apply_document(store, "omh", SessionAddress(1, 2, 3), "draft", "b1", "r1", draft)
-view = C.card_view(store.cards["omh/b1/r1"])
+assert apply_document(store, "demo", SessionAddress(1, 2, 3), "draft", "b1", "r1", draft)
+view = C.card_view(store.cards["demo/b1/r1"])
 payload = view.to_components()
 labels = [i.label for i in view.walk_children() if isinstance(i, discord.ui.Button)]
 assert labels == ["Approve", "Request changes", "Cancel"], labels

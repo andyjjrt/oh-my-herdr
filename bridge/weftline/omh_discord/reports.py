@@ -1,10 +1,10 @@
 """Bridge news for Discord: run cards in the requester's channel, and background for the model.
 
-One spool watcher per project (trigger.py's SpoolTrigger with the project's prefix), limited to
-this plugin's sessions; trigger.py itself is not run beside the bot. Every document still becomes
-a short report that the model gets as background named `omh` on that member's next turn. Drafts
-and run states also update the run's card (cards.py): one message per run, edited in place, and a
-separate message that mentions the requester only when a run needs them.
+One spool watcher for every configured project under `<root>/` (trigger.py's SpoolTrigger),
+limited to this plugin's sessions; trigger.py itself is not run beside the bot. Every document
+still becomes a short report that the model gets as background named `omh` on that member's next
+turn. Drafts and run states also update the run's card (cards.py): one message per run, edited
+in place, and a separate message that mentions the requester only when a run needs them.
 """
 
 from __future__ import annotations
@@ -173,37 +173,49 @@ def apply_document(
     return False
 
 
-class ProjectWatch(SpoolTrigger):
-    """One project's spool events: background for the model and the cards."""
+class SpoolWatch(SpoolTrigger):
+    """All configured projects' spool events under one root: background and cards."""
 
     def __init__(
         self,
         *,
-        project: str,
         plugin: str,
         cards: CardStore,
         changed: Callable[[], None],
         spool_url: str,
         spool_token: str,
+        root: str,
+        projects: tuple[str, ...],
         state: TriggerState,
     ) -> None:
-        super().__init__(spool_url=spool_url, spool_token=spool_token, prefix=project, state=state)
-        self.project = project
+        super().__init__(
+            spool_url=spool_url,
+            spool_token=spool_token,
+            root=root,
+            projects=projects,
+            state=state,
+        )
         self._plugin = plugin
         self._cards = cards
         self._changed = changed
 
     async def handle_document(
-        self, http: httpx.AsyncClient, kind: str, batch: str, run_fallback: str, text: str
+        self,
+        http: httpx.AsyncClient,
+        project: str,
+        kind: str,
+        batch: str,
+        run_fallback: str,
+        text: str,
     ) -> None:
-        await super().handle_document(http, kind, batch, run_fallback, text)
+        await super().handle_document(http, project, kind, batch, run_fallback, text)
         if kind == "log":
             return
-        session = await self.resolve_batch_session(http, batch)
+        session = await self.resolve_batch_session(http, project, batch)
         address = None if session is None else parse_session(session, self._plugin)
         if address is None:
             return  # a batch filed elsewhere (or not routed yet)
-        if apply_document(self._cards, self.project, address, kind, batch, run_fallback, text):
+        if apply_document(self._cards, project, address, kind, batch, run_fallback, text):
             self._cards.save()
             self._changed()
 
@@ -217,6 +229,7 @@ class Reports:
         projects: tuple[str, ...],
         spool_url: str,
         spool_token: str,
+        spool_root: str,
         state_dir: Path,
         summarize: Summarize,
     ) -> None:
@@ -227,29 +240,28 @@ class Reports:
         self.cards = CardStore(state_dir / "cards.json")
         self.cards.load()
         self._wake = asyncio.Event()
-        self.watches: list[ProjectWatch] = []
-        for project in projects:
-            state = TriggerState(
-                state_dir / f"spool-{project}.json", accepts=lambda s: s.startswith(self._prefix)
-            )
-            state.load()
-            self.watches.append(
-                ProjectWatch(
-                    project=project,
-                    plugin=plugin,
-                    cards=self.cards,
-                    changed=self.wake,
-                    spool_url=spool_url,
-                    spool_token=spool_token,
-                    state=state,
-                )
-            )
+        state = TriggerState(
+            state_dir / "spool.json", accepts=lambda s: s.startswith(self._prefix)
+        )
+        state.load()
+        self.watch = SpoolWatch(
+            plugin=plugin,
+            cards=self.cards,
+            changed=self.wake,
+            spool_url=spool_url,
+            spool_token=spool_token,
+            root=spool_root,
+            projects=projects,
+            state=state,
+        )
         self._stop = asyncio.Event()
         self._tasks: list[asyncio.Task[None]] = []
 
     def start(self) -> None:
-        self._tasks = [asyncio.create_task(w.poll_loop(self._stop)) for w in self.watches]
-        self._tasks.append(asyncio.create_task(self._sync_loop()))
+        self._tasks = [
+            asyncio.create_task(self.watch.poll_loop(self._stop)),
+            asyncio.create_task(self._sync_loop()),
+        ]
 
     def wake(self) -> None:
         self._wake.set()
@@ -270,12 +282,11 @@ class Reports:
         except (KeyError, TypeError, ValueError):
             return {}
         session = f"{self._prefix}{name}"
-        reports: list[str] = []
-        for watch in self.watches:
-            if queued := watch.state.queues.pop(session, []):
-                reports.extend(f"[{watch.project}] {report}" for report in queued)
-                watch.state.save()
-        return {"omh": pack_reports(reports)} if reports else {}
+        reports = self.watch.state.queues.pop(session, [])
+        if not reports:
+            return {}
+        self.watch.state.save()
+        return {"omh": pack_reports(reports)}
 
     # --- Discord -------------------------------------------------------------------------------
 

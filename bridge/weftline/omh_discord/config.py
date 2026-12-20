@@ -13,7 +13,7 @@ class ConfigError(Exception):
     pass
 
 
-# A project code is also its spool prefix and the bridge.yaml project code.
+# A project code is a folder under <root>/<code> and also the bridge.yaml project code.
 PROJECT_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
 
 
@@ -31,6 +31,7 @@ class Settings:
     agent: str
     spool_url: str
     spool_token: str
+    spool_root: str
     scribe_url: str
     scribe_token: str | None
     state_dir: Path
@@ -51,7 +52,8 @@ class Settings:
             f"Settings(plugin={self.plugin!r}, agent={self.agent!r}, "
             f"users={len(self.allowed_users)}, projects={self.projects!r}, "
             f"weftline_url={self.weftline_url!r}, spool_url={self.spool_url!r}, "
-            f"scribe_url={self.scribe_url!r}, state_dir={str(self.state_dir)!r})"
+            f"spool_root={self.spool_root!r}, scribe_url={self.scribe_url!r}, "
+            f"state_dir={str(self.state_dir)!r})"
         )
 
 
@@ -105,6 +107,20 @@ def _projects(env: Mapping[str, str], name: str) -> dict[int, str]:
     return mapping
 
 
+def _spool_root(env: Mapping[str, str], name: str) -> str:
+    raw = env.get(name)
+    if raw is None:
+        return "omh"
+    cleaned = raw.strip().strip("/")
+    if not cleaned:
+        raise ConfigError(f"{name}: must not be empty")
+    segments = cleaned.split("/")
+    for seg in segments:
+        if not PROJECT_RE.fullmatch(seg) or seg in {".", ".."}:
+            raise ConfigError(f"{name}: invalid segment {seg!r}")
+    return "/".join(segments)
+
+
 def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     env = os.environ if env is None else env
     return Settings(
@@ -117,6 +133,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         agent=env.get("DISCORD_AGENT", "").strip() or "discord",
         spool_url=env.get("SPOOL_URL", "").strip() or "http://127.0.0.1:8787",
         spool_token=_required(env, "SPOOL_WEFTLINE_TOKEN"),
+        spool_root=_spool_root(env, "SPOOL_ROOT"),
         scribe_url=env.get("SCRIBE_URL", "").strip() or "http://127.0.0.1:8790/mcp",
         scribe_token=env.get("SCRIBE_TOKEN", "").strip() or None,
         state_dir=Path(env.get("DISCORD_STATE_DIR", "").strip() or "./.omh-discord"),

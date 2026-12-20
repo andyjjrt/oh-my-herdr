@@ -9,16 +9,17 @@
 """Bring omh-bridge spool reports back into the weftline conversation.
 
 Registers as a weftline `run.before` mutate hook plugin and long-polls spool
-events under `{OMH_PREFIX}/batches/`. Reports are queued per requester session
+events under `{SPOOL_ROOT}/`. Reports are queued per requester session
 and injected as `background` on that session's next run.
 
 Required env:
   TRIGGER_PLUGIN_TOKEN   weftline plugin token (allow: [hook:run.before])
-  SPOOL_WEFTLINE_TOKEN   spool bearer token with read access on {OMH_PREFIX}/
+  SPOOL_WEFTLINE_TOKEN   spool bearer token with read access on {SPOOL_ROOT}/
+  TRIGGER_PROJECTS       comma-separated project codes to watch under {SPOOL_ROOT}/
 Optional env:
   WEFTLINE_URL           default ws://127.0.0.1:8787/plugin/v1
   SPOOL_URL              default http://127.0.0.1:8787
-  OMH_PREFIX             default omh
+  SPOOL_ROOT             default omh
   TRIGGER_STATE          default ./.trigger-state.json
   TRIGGER_SKIP_SESSION_PREFIXES
                          comma-separated session ID prefixes (such as `discord/`) whose reports
@@ -36,7 +37,7 @@ import signal
 import sys
 import tempfile
 from pathlib import Path
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 import httpx
@@ -45,7 +46,7 @@ from weftline_plugin import FatalError, WeftlineClient
 
 DEFAULT_WEFTLINE_URL = "ws://127.0.0.1:8787/plugin/v1"
 DEFAULT_SPOOL_URL = "http://127.0.0.1:8787"
-DEFAULT_OMH_PREFIX = "omh"
+DEFAULT_SPOOL_ROOT = "omh"
 DEFAULT_STATE_PATH = "./.trigger-state.json"
 
 POLL_WAIT_SECONDS = 25
@@ -54,8 +55,28 @@ MAX_HOOK_REPLIES = 64
 MAX_REPORT_BYTES = 24 * 1024  # well below weftline's 32 KiB max_added_bytes
 MIN_BACKOFF, MAX_BACKOFF = 0.5, 30.0
 
+SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
 ULID_RE = re.compile(r"^[0-7][0-9A-HJKMNP-TV-Z]{25}$")
 BACKGROUND_TAG_RE = re.compile(r"<(\s*/?\s*background[^>]*)>", re.IGNORECASE)
+
+
+def is_valid_project(code: str) -> bool:
+    return isinstance(code, str) and code not in (".", "..") and bool(SEGMENT_RE.fullmatch(code))
+
+
+def parse_root(value: str) -> str:
+    cleaned = value.strip("/")
+    if not cleaned:
+        raise ValueError("spool root must not be empty")
+    segments = cleaned.split("/")
+    for seg in segments:
+        if not is_valid_project(seg):
+            raise ValueError(f"invalid spool root segment: {seg!r}")
+    return "/".join(segments)
+
+
+def batch_key(project: str, batch: str) -> str:
+    return f"{project}/{batch}"
 
 
 def log(message: str) -> None:
@@ -352,15 +373,16 @@ class TriggerState:
         if len(q) > MAX_QUEUE_ITEMS:
             del q[:-MAX_QUEUE_ITEMS]
 
-    def enqueue_unrouted(self, batch: str, report: str) -> None:
-        q = self.unrouted.setdefault(batch, [])
+    def enqueue_unrouted(self, project: str, batch: str, report: str) -> None:
+        q = self.unrouted.setdefault(batch_key(project, batch), [])
         q.append(report)
         if len(q) > MAX_QUEUE_ITEMS:
             del q[:-MAX_QUEUE_ITEMS]
 
-    def set_batch_session(self, batch: str, session: str) -> int:
-        self.batch_sessions[batch] = session
-        pending = self.unrouted.pop(batch, [])
+    def set_batch_session(self, project: str, batch: str, session: str) -> int:
+        key = batch_key(project, batch)
+        self.batch_sessions[key] = session
+        pending = self.unrouted.pop(key, [])
         for report in pending:
             self.enqueue_for_session(session, report)
         return len(pending)
@@ -374,11 +396,19 @@ class TriggerState:
 class SpoolTrigger:
     """Coordinates spool polling and weftline run.before hook replies."""
 
-    def __init__(self, *, spool_url: str, spool_token: str, prefix: str, state: TriggerState) -> None:
+    def __init__(
+        self,
+        *,
+        spool_url: str,
+        spool_token: str,
+        root: str,
+        projects: Iterable[str],
+        state: TriggerState,
+    ) -> None:
         self.spool_url = spool_url.rstrip("/")
         self.spool_token = spool_token
-        self.prefix = prefix.strip("/")
-        self.batches_prefix = f"{self.prefix}/batches/" if self.prefix else "batches/"
+        self.root = root.strip("/")
+        self.projects = frozenset(projects)
         self.state = state
 
     def _headers(self) -> dict[str, str]:
@@ -392,12 +422,14 @@ class SpoolTrigger:
         etag = resp.headers.get("etag", "").strip().strip('"') or None
         return resp.text, etag
 
-    async def resolve_batch_session(self, http: httpx.AsyncClient, batch: str) -> str | None:
+    async def resolve_batch_session(
+        self, http: httpx.AsyncClient, project: str, batch: str
+    ) -> str | None:
         """Find requester_session from the earliest ULID triage intent for batch."""
-        if (cached := self.state.batch_sessions.get(batch)) is not None:
+        if (cached := self.state.batch_sessions.get(batch_key(project, batch))) is not None:
             return cached
 
-        intent_prefix = f"{self.batches_prefix}{batch}/intent/"
+        intent_prefix = f"{self.root}/{project}/batches/{batch}/intent/"
         resp = await http.get(
             f"{self.spool_url}/o", params={"prefix": intent_prefix}, headers=self._headers()
         )
@@ -421,7 +453,7 @@ class SpoolTrigger:
             fm = item.get("frontmatter")
             if isinstance(fm, dict) and fm.get("kind") == "triage":
                 if (sess := normalize_session_id(fm.get("requester_session"))) is not None:
-                    self.state.set_batch_session(batch, sess)
+                    self.state.set_batch_session(project, batch, sess)
                     return sess
             text, _ = await self._get_object(http, item["key"])
             if text is None:
@@ -432,7 +464,7 @@ class SpoolTrigger:
                 continue
             if full_fm.get("kind") == "triage":
                 if (sess := normalize_session_id(full_fm.get("requester_session"))) is not None:
-                    self.state.set_batch_session(batch, sess)
+                    self.state.set_batch_session(project, batch, sess)
                     return sess
         return None
 
@@ -440,26 +472,30 @@ class SpoolTrigger:
         if event.get("op") != "put":
             return
         key = event.get("key")
-        if not isinstance(key, str) or not key.startswith(self.batches_prefix):
+        root_prefix = f"{self.root}/"
+        if not isinstance(key, str) or not key.startswith(root_prefix):
             return
-        parts = key[len(self.batches_prefix):].split("/")
-        if len(parts) < 2 or not parts[0]:
+        rest = key[len(root_prefix):].split("/")
+        if len(rest) < 4:
             return
-        batch = parts[0]
+        project, section, batch = rest[0], rest[1], rest[2]
+        if project not in self.projects or section != "batches" or not batch:
+            return
+        tail = rest[3:]
 
-        if parts[1] == "intent":
-            if batch not in self.state.batch_sessions:
-                if (session := await self.resolve_batch_session(http, batch)) is not None:
-                    log(f"routed batch {batch} -> {session}")
+        if tail[0] == "intent":
+            if batch_key(project, batch) not in self.state.batch_sessions:
+                if (session := await self.resolve_batch_session(http, project, batch)) is not None:
+                    log(f"routed batch {project}/{batch} -> {session}")
             return
 
-        if len(parts) == 3 and parts[1] == "drafts" and parts[2].endswith(".md"):
-            kind, run_fallback = "draft", parts[2][:-3]
-        elif len(parts) == 2 and parts[1] == "coverage.md":
+        if len(tail) == 2 and tail[0] == "drafts" and tail[1].endswith(".md"):
+            kind, run_fallback = "draft", tail[1][:-3]
+        elif len(tail) == 1 and tail[0] == "coverage.md":
             kind, run_fallback = "coverage", ""
-        elif len(parts) == 2 and parts[1] == "status.md":
+        elif len(tail) == 1 and tail[0] == "status.md":
             kind, run_fallback = "status", ""
-        elif len(parts) == 3 and parts[1] == "log" and parts[2].endswith(".md"):
+        elif len(tail) == 2 and tail[0] == "log" and tail[1].endswith(".md"):
             kind, run_fallback = "log", ""
         else:
             return
@@ -478,7 +514,7 @@ class SpoolTrigger:
             return
 
         try:
-            await self.handle_document(http, kind, batch, run_fallback, text)
+            await self.handle_document(http, project, kind, batch, run_fallback, text)
         except (ValueError, yaml.YAMLError) as exc:
             log(f"warning: failed to parse {key}: {exc}")
             if effective_etag:
@@ -488,13 +524,20 @@ class SpoolTrigger:
             self.state.etags[key] = effective_etag
 
     async def handle_document(
-        self, http: httpx.AsyncClient, kind: str, batch: str, run_fallback: str, text: str
+        self,
+        http: httpx.AsyncClient,
+        project: str,
+        kind: str,
+        batch: str,
+        run_fallback: str,
+        text: str,
     ) -> None:
         """Turn one new draft, coverage, status or log document into reports.
 
         A parse error (ValueError, YAMLError) skips the document; any other error leaves state as
         it was, so the event is retried. Subclasses may handle documents differently.
         """
+        bkey = batch_key(project, batch)
         report: str | None = None
         updated_runs: dict[str, Any] | None = None
         if kind == "draft":
@@ -502,35 +545,37 @@ class SpoolTrigger:
         elif kind == "coverage":
             report = format_coverage_report(batch, text)
         elif kind == "status":
-            report, updated_runs = format_status_report(batch, text, self.state.last_runs.get(batch, {}))
+            report, updated_runs = format_status_report(batch, text, self.state.last_runs.get(bkey, {}))
         elif kind == "log":
             report = format_log_report(batch, text)
 
         # Resolve the session before touching state: if this raises, the event is retried
         # with etags/last_runs unchanged, so the report is not lost.
-        session = await self.resolve_batch_session(http, batch) if report else None
+        session = await self.resolve_batch_session(http, project, batch) if report else None
         if updated_runs is not None:
-            self.state.last_runs[batch] = updated_runs
+            self.state.last_runs[bkey] = updated_runs
         if not report:
             return
+        tagged = f"[{project}] {report}"
         if session is not None:
-            self.state.enqueue_for_session(session, report)
+            self.state.enqueue_for_session(session, tagged)
         else:
-            self.state.enqueue_unrouted(batch, report)
+            self.state.enqueue_unrouted(project, batch, tagged)
 
     async def poll_loop(self, stop: asyncio.Event) -> None:
         timeout = httpx.Timeout(connect=10.0, read=POLL_WAIT_SECONDS + 15.0, write=10.0, pool=10.0)
         backoff = MIN_BACKOFF
+        root_prefix = f"{self.root}/"
         async with httpx.AsyncClient(timeout=timeout) as http:
             while not stop.is_set():
                 try:
                     if self.state.cursor is None:
                         # First start: no `since` starts at the tip. Events that land between the
                         # tip capture and the read come back in this response and are processed below.
-                        params = {"prefix": self.batches_prefix, "wait": "0"}
+                        params = {"prefix": root_prefix, "wait": "0"}
                     else:
                         params = {
-                            "prefix": self.batches_prefix,
+                            "prefix": root_prefix,
                             "since": str(self.state.cursor),
                             "wait": str(POLL_WAIT_SECONDS),
                         }
@@ -608,7 +653,29 @@ async def amain() -> int:
 
     weftline_url = os.environ.get("WEFTLINE_URL", DEFAULT_WEFTLINE_URL).strip() or DEFAULT_WEFTLINE_URL
     spool_url = os.environ.get("SPOOL_URL", DEFAULT_SPOOL_URL).strip() or DEFAULT_SPOOL_URL
-    prefix = os.environ.get("OMH_PREFIX", DEFAULT_OMH_PREFIX).strip() or DEFAULT_OMH_PREFIX
+    raw_root = os.environ.get("SPOOL_ROOT")
+    if raw_root is None:
+        root = DEFAULT_SPOOL_ROOT
+    else:
+        try:
+            root = parse_root(raw_root.strip())
+        except ValueError as exc:
+            log(f"error: invalid SPOOL_ROOT: {exc}")
+            return 1
+
+    raw_projects = os.environ.get("TRIGGER_PROJECTS", "").strip()
+    if not raw_projects:
+        log("error: TRIGGER_PROJECTS is not set")
+        return 1
+    projects: list[str] = []
+    for part in raw_projects.split(","):
+        code = part.strip()
+        if not is_valid_project(code):
+            log(f"error: invalid project in TRIGGER_PROJECTS: {code!r}")
+            return 1
+        if code not in projects:
+            projects.append(code)
+
     state_path = Path(os.environ.get("TRIGGER_STATE", DEFAULT_STATE_PATH).strip() or DEFAULT_STATE_PATH)
 
     skip = tuple(
@@ -618,7 +685,13 @@ async def amain() -> int:
     )
     state = TriggerState(state_path, accepts=(lambda s: not s.startswith(skip)) if skip else None)
     state.load()
-    trigger = SpoolTrigger(spool_url=spool_url, spool_token=spool_token, prefix=prefix, state=state)
+    trigger = SpoolTrigger(
+        spool_url=spool_url,
+        spool_token=spool_token,
+        root=root,
+        projects=projects,
+        state=state,
+    )
     client = WeftlineClient(
         weftline_url, plugin_token, "trigger/0.1.0",
         hooks=["run.before"], on_hook=trigger.on_hook, request_timeout=30,

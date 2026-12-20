@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -12,8 +15,17 @@ import yaml
 from trigger import TriggerState
 
 from omh_discord import cards as C
-from omh_discord.bot import NOT_ALLOWED_REPLY, STALE_REPLY, OmhBot, project_for, summary_prompt
+from omh_discord.bot import (
+    NOT_ALLOWED_REPLY,
+    PLAN_BUSY_REPLY,
+    PLAN_BUTTON_GONE_REPLY,
+    STALE_REPLY,
+    OmhBot,
+    project_for,
+    summary_prompt,
+)
 from omh_discord.config import ConfigError, load_settings
+from omh_discord.events import Completed, ToolFinished, ToolStarted
 from omh_discord.message import ParsedMessage, SessionAddress, parse_session, session_name
 from omh_discord.reports import Reports, apply_document
 from omh_discord.scribe_client import ToolAnswer, created_request_id, opened_batch_id
@@ -45,8 +57,19 @@ def test_settings_parse_projects_and_defaults(tmp_path: Path) -> None:
     assert s.project_of(99, 31) == "rosetta"  # a thread (unknown) of a mapped parent
     assert s.project_of(21, 31) == "omh"  # the channel itself wins
     assert s.project_of(99) is None
-    assert (s.plugin, s.agent, s.scribe_url) == ("discord", "discord", "http://127.0.0.1:8790/mcp")
+    assert (s.plugin, s.agent, s.scribe_url, s.spool_root) == (
+        "discord",
+        "discord",
+        "http://127.0.0.1:8790/mcp",
+        "omh",
+    )
     assert "bot-token" not in repr(s) and "p" * 24 not in repr(s)
+    assert "spool_root='omh'" in repr(s)
+
+
+def test_settings_spool_root_accepts_nested_and_slashes() -> None:
+    assert load_settings({**BASE_ENV, "SPOOL_ROOT": "a/b"}).spool_root == "a/b"
+    assert load_settings({**BASE_ENV, "SPOOL_ROOT": "/omh/"}).spool_root == "omh"
 
 
 @pytest.mark.parametrize(
@@ -56,11 +79,18 @@ def test_settings_parse_projects_and_defaults(tmp_path: Path) -> None:
         ("DISCORD_PROJECTS", " ; ", "DISCORD_PROJECTS is required"),
         ("DISCORD_PROJECTS", "omh", "is not <project>=<channel id>"),
         ("DISCORD_PROJECTS", "bad/name=21", "is not <project>=<channel id>"),
+        ("DISCORD_PROJECTS", ".=21", "is not <project>=<channel id>"),
+        ("DISCORD_PROJECTS", "..=21", "is not <project>=<channel id>"),
         ("DISCORD_PROJECTS", "omh=", "DISCORD_PROJECTS is required"),
         ("DISCORD_PROJECTS", "omh=21;rosetta=21", "channel 21 is in both 'omh' and 'rosetta'"),
         ("DISCORD_PROJECTS", "omh=21,x", "'x' is not a Discord ID"),
         ("DISCORD_BOT_TOKEN", "", "DISCORD_BOT_TOKEN is required"),
         ("DISCORD_PLUGIN_TOKEN", "", "DISCORD_PLUGIN_TOKEN is required"),
+        ("SPOOL_ROOT", "", "SPOOL_ROOT"),
+        ("SPOOL_ROOT", "/", "SPOOL_ROOT"),
+        ("SPOOL_ROOT", "..", "SPOOL_ROOT"),
+        ("SPOOL_ROOT", "a//b", "SPOOL_ROOT"),
+        ("SPOOL_ROOT", "a/./b", "SPOOL_ROOT"),
     ],
 )
 def test_settings_fail_closed(name: str, value: str, message: str) -> None:
@@ -141,8 +171,8 @@ def test_trigger_state_filter_and_outbox(tmp_path: Path) -> None:
     state.enqueue_for_session("discord/1:2:3", "draft ready")
     assert state.queues == {"discord/1:2:3": ["draft ready"]}
     assert state.outbox == [{"session": "discord/1:2:3", "report": "draft ready"}]
-    state.enqueue_unrouted("b1", "early")
-    state.set_batch_session("b1", "cli/default")
+    state.enqueue_unrouted("omh", "b1", "early")
+    state.set_batch_session("omh", "b1", "cli/default")
     assert "cli/default" not in state.queues
     state.save()
     again = TriggerState(tmp_path / "s.json", outbox=True)
@@ -314,7 +344,7 @@ def test_summary_prompt_fences_the_draft(tmp_path: Path) -> None:
 
 
 def test_scribe_answers_are_read() -> None:
-    assert created_request_id("Created request 'fix-login-ab12' at omh/requests/x.md") == "fix-login-ab12"
+    assert created_request_id("Created request 'fix-login-ab12' at omh/omh/requests/x.md") == "fix-login-ab12"
     assert created_request_id("Request 'x' already exists") is None
     assert opened_batch_id("Opened batch 'b-20261219-ab12' (2 request(s)) via k") == "b-20261219-ab12"
 
@@ -363,7 +393,14 @@ class FakeClient:
         return None
 
 
-def _reports(tmp_path: Path, client: FakeClient, summarized: list[Any], *, ok: bool = True) -> Reports:
+def _reports(
+    tmp_path: Path,
+    client: FakeClient,
+    summarized: list[Any],
+    *,
+    ok: bool = True,
+    spool_root: str = "omh",
+) -> Reports:
     async def summarize(card: C.Card, summary: C.Summary) -> bool:
         summarized.append((card.id, summary.digest))
         return ok
@@ -374,23 +411,115 @@ def _reports(tmp_path: Path, client: FakeClient, summarized: list[Any], *, ok: b
         projects=("omh", "rosetta"),
         spool_url="http://127.0.0.1:1",
         spool_token="t",
+        spool_root=spool_root,
         state_dir=tmp_path,
         summarize=summarize,
     )
 
 
-async def test_background_pops_every_projects_queue(tmp_path: Path) -> None:
+async def test_background_pops_every_projects_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     reports = _reports(tmp_path, FakeClient({}), [])
-    omh, rosetta = reports.watches
-    assert (omh.project, omh.batches_prefix) == ("omh", "omh/batches/")
-    omh.state.enqueue_for_session("discord/1:2:3", "draft ready, digest abcd1234")
-    rosetta.state.enqueue_for_session("discord/1:2:3", "run r9: running")
-    rosetta.state.enqueue_for_session("cli/x", "not ours")
+    watch = reports.watch
+    assert (watch.root, watch.projects) == ("omh", frozenset({"omh", "rosetta"}))
+
+    async def fake_resolve(_http: Any, _project: str, _batch: str) -> str | None:
+        return "discord/1:2:3"
+
+    monkeypatch.setattr(watch, "resolve_batch_session", fake_resolve)
+    await watch.handle_document(None, "omh", "draft", "b1", "r1", _draft("abcd1234"))  # type: ignore[arg-type]
+    await watch.handle_document(
+        None, "rosetta", "status", "b2", "", _status(r9={"state": "running"})  # type: ignore[arg-type]
+    )
+    watch.state.enqueue_for_session("cli/x", "[rosetta] not ours")
+
     ctx = {"guild_id": "1", "channel_id": "2", "user_id": "3"}
     assert await reports.background({**ctx, "user_id": "4"}) == {}
     blocks = await reports.background(ctx)
-    assert "[omh] draft ready" in blocks["omh"] and "[rosetta] run r9" in blocks["omh"]
+    assert "[omh] Draft for run r1 in batch b1:" in blocks["omh"]
+    assert "[rosetta] Batch b2 run r9: running" in blocks["omh"]
+    assert "[omh] [omh]" not in blocks["omh"]
+    assert "[rosetta] [rosetta]" not in blocks["omh"]
     assert await reports.background(ctx) == {}
+    assert (tmp_path / "spool.json").is_file()
+    assert not list(tmp_path.glob("spool-*.json"))
+
+
+async def test_reports_start_one_poll_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    reports = _reports(tmp_path, FakeClient({}), [])
+    calls: list[object] = []
+
+    async def fake_poll(stop: asyncio.Event) -> None:
+        calls.append(stop)
+
+    monkeypatch.setattr(reports.watch, "poll_loop", fake_poll)
+    reports.start()
+    await asyncio.sleep(0)
+    await reports.aclose()
+    assert len(calls) == 1
+
+
+async def test_single_watch_routes_two_projects_and_isolates_same_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reports = _reports(tmp_path, FakeClient({}), [])
+    watch = reports.watch
+    objects = {
+        "omh/omh/batches/b1/drafts/r1.md": (_draft("aaaaaaaa"), "e1"),
+        "omh/rosetta/batches/b1/drafts/r1.md": (_draft("bbbbbbbb"), "e2"),
+        "omh/other/batches/b1/drafts/r1.md": (_draft("cccccccc"), "e3"),
+    }
+    sessions = {
+        ("omh", "b1"): "discord/1:21:11",
+        ("rosetta", "b1"): "discord/1:31:12",
+    }
+
+    async def fake_get(_http: Any, key: str) -> tuple[str | None, str | None]:
+        return objects[key]
+
+    async def fake_resolve(_http: Any, project: str, batch: str) -> str | None:
+        sess = sessions.get((project, batch))
+        if sess is not None:
+            watch.state.set_batch_session(project, batch, sess)
+        return sess
+
+    monkeypatch.setattr(watch, "_get_object", fake_get)
+    monkeypatch.setattr(watch, "resolve_batch_session", fake_resolve)
+
+    # Events for two configured projects with the same batch id, plus one unconfigured project.
+    await watch.process_event(
+        None,  # type: ignore[arg-type]
+        {"seq": 1, "op": "put", "key": "omh/omh/batches/b1/drafts/r1.md", "etag": "e1"},
+    )
+    await watch.process_event(
+        None,  # type: ignore[arg-type]
+        {"seq": 2, "op": "put", "key": "omh/rosetta/batches/b1/drafts/r1.md", "etag": "e2"},
+    )
+    await watch.process_event(
+        None,  # type: ignore[arg-type]
+        {"seq": 3, "op": "put", "key": "omh/other/batches/b1/drafts/r1.md", "etag": "e3"},
+    )
+
+    # Separate cards for omh/b1/r1 and rosetta/b1/r1; unconfigured project skipped.
+    assert set(reports.cards.cards) == {"omh/b1/r1", "rosetta/b1/r1"}
+    assert reports.cards.cards["omh/b1/r1"].channel_id == 21
+    assert reports.cards.cards["omh/b1/r1"].digest == "aaaaaaaa"
+    assert reports.cards.cards["rosetta/b1/r1"].channel_id == 31
+    assert reports.cards.cards["rosetta/b1/r1"].digest == "bbbbbbbb"
+
+    # Separate batch_sessions and per-session queues.
+    assert watch.state.batch_sessions == {
+        "omh/b1": "discord/1:21:11",
+        "rosetta/b1": "discord/1:31:12",
+    }
+    omh_bg = await reports.background({"guild_id": "1", "channel_id": "21", "user_id": "11"})
+    rosetta_bg = await reports.background({"guild_id": "1", "channel_id": "31", "user_id": "12"})
+    assert "[omh] Draft for run r1 in batch b1:" in omh_bg["omh"]
+    assert "rosetta" not in omh_bg["omh"]
+    assert "[rosetta] Draft for run r1 in batch b1:" in rosetta_bg["omh"]
+    assert "omh" not in rosetta_bg["omh"]
+    assert "other" not in watch.state.etags
 
 
 async def test_sync_posts_then_edits_the_card(tmp_path: Path) -> None:
@@ -605,30 +734,53 @@ async def test_cancel_asks_first(bot: OmhBot) -> None:
     assert len(bot.scribe.calls) == 1  # type: ignore[attr-defined]
 
 
-async def test_plan_button_opens_one_batch(bot: OmhBot) -> None:
-    bot.scribe = FakeScribe(  # type: ignore[assignment]
-        {"batch_open": ToolAnswer(ok=True, text="Opened batch 'b-1' (2 request(s)) via k")}
-    )
-    key = bot.cards.new_key({"kind": C.PLAN, "project": "omh", "requests": ["req-1", "req-2"]})
-    press = _interaction(C.custom_id(C.PLAN, key))
+async def test_old_plan_button_tells_member_to_use_slash_plan(bot: OmhBot) -> None:
+    press = _interaction(C.custom_id(C.PLAN, "oldkey123"))
     await bot.on_interaction(press)
-    assert bot.scribe.calls == [  # type: ignore[attr-defined]
-        (
-            "batch_open",
-            {"requests": ["req-1", "req-2"], "session_id": "discord/1:21:12", "project": "omh"},
-        )
-    ]
-    assert bot.cards.buttons[key]["batch"] == "b-1"
-    done = press.message_edits[-1]["view"].children[0]
-    assert done.disabled and "b-1" in done.label
-    again = _interaction(C.custom_id(C.PLAN, key))
-    await bot.on_interaction(again)
-    assert "Already planning" in again.log[0][1]
-    # Requests of one project cannot be planned from another project's channel.
-    other = bot.cards.new_key({"kind": C.PLAN, "project": "omh", "requests": ["req-9"]})
-    elsewhere = _interaction(C.custom_id(C.PLAN, other), channel=31)
-    await bot.on_interaction(elsewhere)
-    assert elsewhere.log == [("send", STALE_REPLY, {"ephemeral": True})]
+    assert press.log == [("send", PLAN_BUTTON_GONE_REPLY, {"ephemeral": True})]
+    assert bot.scribe.calls == []  # type: ignore[attr-defined]
+
+
+def test_old_plan_entries_in_cards_json_load_and_are_ignored(tmp_path: Path) -> None:
+    path = tmp_path / "cards.json"
+    path.write_text(
+        json.dumps(
+            {
+                "cards": {},
+                "buttons": {
+                    "oldplan": {"kind": C.PLAN, "project": "omh", "requests": ["req-1"]},
+                    "keepme": {"kind": C.APPROVE, "card": "omh/b1/r1", "digest": "aaaaaaaa"},
+                },
+                "pings": [],
+                "summaries": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    store = C.CardStore(path)
+    store.load()
+    assert "oldplan" not in store.buttons
+    assert "keepme" in store.buttons
+
+
+def test_unposted_cards_are_retried_after_a_restart(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    apply_document(store, "omh", ADDRESS, "draft", "b1", "r1", _draft("aaaaaaaa"))
+    apply_document(store, "omh", ADDRESS, "draft", "b1", "r2", _draft("bbbbbbbb", run="r2"))
+    apply_document(store, "omh", ADDRESS, "draft", "b1", "r3", _draft("cccccccc", run="r3"))
+    store.cards["omh/b1/r2"].message_id = 99  # posted
+    store.cards["omh/b1/r3"].state = "cancelled"  # over: nothing to show
+    for card in store.cards.values():
+        card.dirty = False  # e.g. the channel refused it (403)
+    store.save()
+
+    again = _store(tmp_path)
+    again.load()
+    assert {cid: c.dirty for cid, c in again.cards.items()} == {
+        "omh/b1/r1": True,
+        "omh/b1/r2": False,
+        "omh/b1/r3": False,
+    }
 
 
 async def test_request_changes_hands_the_turn_to_the_model(
@@ -649,3 +801,265 @@ async def test_request_changes_hands_the_turn_to_the_model(
     assert started[0][:3] == ("omh/b1/r1", 12, 555)
     assert started[0][3].startswith("[omh button]") and "run_revise" in started[0][3]
     assert bot.scribe.calls == []  # type: ignore[attr-defined]
+
+
+# --- /plan command ----------------------------------------------------------------------------
+
+
+def _plan_interaction(
+    *, user: int = 12, channel: int = 21, parent: int | None = None, guild_id: int | None = 1
+) -> Any:
+    log: list[Any] = []
+
+    async def follow(content: str, **kwargs: Any) -> None:
+        log.append(("follow", content, kwargs))
+
+    async def delete_original() -> None:
+        log.append(("delete_original",))
+
+    async def channel_send(content: str, **kwargs: Any) -> None:
+        log.append(("channel", content))
+
+    return SimpleNamespace(
+        id=777,
+        type=discord.InteractionType.application_command,
+        data={"name": "plan"},
+        channel=SimpleNamespace(
+            id=channel,
+            parent=None if parent is None else SimpleNamespace(id=parent),
+            send=channel_send,
+        ),
+        guild_id=guild_id,
+        user=SimpleNamespace(id=user),
+        response=FakeResponse(log),
+        followup=SimpleNamespace(send=follow),
+        delete_original_response=delete_original,
+        log=log,
+    )
+
+
+async def test_plan_command_opens_batch_for_project(bot: OmhBot) -> None:
+    bot.scribe = FakeScribe(  # type: ignore[assignment]
+        {
+            "batch_open": ToolAnswer(
+                ok=True,
+                text="Opened batch 'b-20261220-ab12' (2 request(s)) via omh/omh/batches/b-20261220-ab12/intent/01.md: req-1, req-2",
+            )
+        }
+    )
+    interaction = _plan_interaction(user=12, channel=21)
+    await bot._plan_command(interaction)
+    assert bot.scribe.calls == [  # type: ignore[attr-defined]
+        ("batch_open", {"session_id": "discord/1:21:12", "project": "omh"})
+    ]
+    assert "requests" not in bot.scribe.calls[0][1]  # type: ignore[attr-defined]
+    assert interaction.log[0] == ("defer", {"ephemeral": True, "thinking": True})
+    kind, content = interaction.log[1]
+    assert kind == "channel"
+    assert interaction.log[2:] == [("delete_original",)]
+    assert "`b-20261220-ab12`" in content
+    assert "2 request(s)" in content
+    assert "req-1" in content and "req-2" in content
+    assert len(content) < 2000
+
+
+async def test_plan_command_works_in_thread_of_mapped_channel(bot: OmhBot) -> None:
+    bot.scribe = FakeScribe(  # type: ignore[assignment]
+        {
+            "batch_open": ToolAnswer(
+                ok=True,
+                text="Opened batch 'b-1' (1 request(s)) via k: req-9",
+            )
+        }
+    )
+    interaction = _plan_interaction(user=11, channel=99, parent=31)
+    await bot._plan_command(interaction)
+    assert bot.scribe.calls == [  # type: ignore[attr-defined]
+        ("batch_open", {"session_id": "discord/1:99:11", "project": "rosetta"})
+    ]
+
+
+@pytest.mark.parametrize(
+    ("user", "channel"), [(13, 21), (12, 40)], ids=["not a member", "not a mapped channel"]
+)
+async def test_plan_command_rejects_unauthorized_or_unmapped(
+    bot: OmhBot, user: int, channel: int
+) -> None:
+    interaction = _plan_interaction(user=user, channel=channel)
+    await bot._plan_command(interaction)
+    assert interaction.log == [("send", NOT_ALLOWED_REPLY, {"ephemeral": True})]
+    assert bot.scribe.calls == []  # type: ignore[attr-defined]
+
+
+async def test_plan_command_reports_scribe_error_ephemerally(bot: OmhBot) -> None:
+    bot.scribe = FakeScribe(  # type: ignore[assignment]
+        {"batch_open": ToolAnswer(ok=False, text="No unplanned requests in project 'omh'.")}
+    )
+    interaction = _plan_interaction(user=12, channel=21)
+    await bot._plan_command(interaction)
+    assert interaction.log == [
+        ("defer", {"ephemeral": True, "thinking": True}),
+        ("follow", "No unplanned requests in project 'omh'.", {"ephemeral": True}),
+    ]
+
+
+async def test_plan_command_in_a_dm_is_not_allowed(bot: OmhBot) -> None:
+    interaction = _plan_interaction(user=12, channel=21, guild_id=None)
+    await bot._plan_command(interaction)
+    assert interaction.log == [("send", NOT_ALLOWED_REPLY, {"ephemeral": True})]
+    assert bot.scribe.calls == []  # type: ignore[attr-defined]
+
+
+async def test_plan_command_gives_up_waiting_for_another_plan(
+    bot: OmhBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("omh_discord.bot._PLAN_LOCK_WAIT", 0.01)
+    lock = bot._plan_locks.setdefault("omh", asyncio.Lock())
+    await lock.acquire()
+    interaction = _plan_interaction(user=12, channel=21)
+    try:
+        await bot._plan_command(interaction)
+    finally:
+        lock.release()
+    assert bot.scribe.calls == []  # type: ignore[attr-defined]
+    assert interaction.log[-1] == ("follow", PLAN_BUSY_REPLY, {"ephemeral": True})
+
+
+async def test_plan_command_truncates_many_request_ids_under_2000_chars(bot: OmhBot) -> None:
+    # scribe's own answer: ten IDs, then "…and n more".
+    ten = ", ".join(f"req-{i:02d}-" + "x" * 60 for i in range(10))
+    bot.scribe = FakeScribe(  # type: ignore[assignment]
+        {
+            "batch_open": ToolAnswer(
+                ok=True,
+                text=f"Opened batch 'b-many' (15 request(s)) via k: {ten}, …and 5 more",
+            )
+        }
+    )
+    interaction = _plan_interaction(user=12, channel=21)
+    await bot._plan_command(interaction)
+    kind, content = interaction.log[1]
+    assert kind == "channel"
+    assert "`b-many`" in content
+    assert "`req-09-" in content
+    assert content.count("`req-") == 10
+    assert "… and 5 more" in content
+    assert len(content) < 2000
+
+
+async def test_concurrent_plan_in_same_project_does_not_overlap(bot: OmhBot) -> None:
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    in_flight = 0
+    max_in_flight = 0
+    calls = 0
+
+    class BlockingScribe:
+        async def call(self, tool: str, arguments: dict[str, Any]) -> ToolAnswer:
+            nonlocal in_flight, max_in_flight, calls
+            calls += 1
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            try:
+                if calls == 1:
+                    entered.set()
+                    await release.wait()
+                    return ToolAnswer(
+                        ok=True, text="Opened batch 'b-first' (1 request(s)) via k: req-1"
+                    )
+                return ToolAnswer(ok=False, text="No unplanned requests in project 'omh'.")
+            finally:
+                in_flight -= 1
+
+    bot.scribe = BlockingScribe()  # type: ignore[assignment]
+    first = _plan_interaction(user=11, channel=21)
+    second = _plan_interaction(user=12, channel=22)
+
+    t1 = asyncio.create_task(bot._plan_command(first))
+    await asyncio.wait_for(entered.wait(), timeout=1.0)
+    t2 = asyncio.create_task(bot._plan_command(second))
+    await asyncio.sleep(0.02)
+    assert calls == 1
+    release.set()
+    await asyncio.gather(t1, t2)
+
+    assert calls == 2
+    assert max_in_flight == 1
+    assert first.log[1][0] == "channel"
+    assert "b-first" in first.log[1][1]
+    assert second.log[-1] == (
+        "follow",
+        "No unplanned requests in project 'omh'.",
+        {"ephemeral": True},
+    )
+
+
+async def test_filing_requests_adds_no_plan_button(bot: OmhBot) -> None:
+    channel = FakeChannel(channel_id=21)
+    answer = bot._answers.open(channel, 9001)
+
+    class FakeHandle:
+        run_id = "run_01"
+
+        def __aiter__(self) -> Any:
+            return self._events()
+
+        async def _events(self) -> Any:
+            yield ToolStarted(call_id="c1", tool="scribe.request_add")
+            yield ToolFinished(
+                call_id="c1",
+                ok=True,
+                text="Created request 'fix-login-ab12' at omh/omh/requests/fix-login-ab12.md",
+            )
+            yield Completed(text="Saved request `fix-login-ab12`.")
+
+        async def cancel(self) -> None:
+            return None
+
+        async def finish(self) -> None:
+            return None
+
+    await bot._render_and_finish(answer, FakeHandle())  # type: ignore[arg-type]
+    assert all("view" not in kwargs for kwargs in channel.sent)
+    assert all("view" not in kwargs for _, kwargs in channel.edits)
+    assert not any(v.get("kind") == C.PLAN for v in bot.cards.buttons.values())
+
+
+async def test_sync_commands_per_guild_and_logs_warning_on_failure(
+    bot: OmhBot, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    g1 = SimpleNamespace(id=10, name="guild-one")
+    g2 = SimpleNamespace(id=20, name="guild-two")
+    monkeypatch.setattr(type(bot), "guilds", property(lambda _self: [g1, g2]))
+
+    copied: list[int] = []
+    synced: list[int] = []
+
+    def fake_copy(*, guild: Any) -> None:
+        copied.append(guild.id)
+
+    async def fake_sync(*, guild: Any = None) -> list[Any]:
+        synced.append(guild.id)
+        if guild.id == 10:
+            raise discord.Forbidden(SimpleNamespace(status=403, reason="missing scope"), "no scope")
+        return []
+
+    monkeypatch.setattr(bot.tree, "copy_global_to", fake_copy)
+    monkeypatch.setattr(bot.tree, "sync", fake_sync)
+
+    with caplog.at_level(logging.WARNING, logger="omh_discord.bot"):
+        await bot._sync_commands()
+
+    assert copied == [10, 20]
+    assert synced == [10, 20]
+    assert any("guild 10" in rec.getMessage() for rec in caplog.records)
+
+    # A second ready (full reconnect) syncs only the guild that failed.
+    await bot._sync_commands()
+    assert synced == [10, 20, 10]
+
+
+async def test_plan_command_registered_on_tree(bot: OmhBot) -> None:
+    cmd = bot.tree.get_command("plan")
+    assert cmd is not None
+    assert cmd.name == "plan"

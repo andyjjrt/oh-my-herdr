@@ -1,5 +1,9 @@
 # spool for `make devdep`, inside the container (see ../Makefile).
 # Tokens come from ../.env; `make .env` generates them.
+#
+# Every project lives under one root (`omh/`, see SPOOL_ROOT), so tokens are granted on the
+# whole root once: adding a project only touches DISCORD_PROJECTS and bridge.yaml, never this
+# file, and spool needs no restart.
 data_dir: /data
 bind: 0.0.0.0:8787
 max_body_bytes: 16777216
@@ -14,17 +18,18 @@ tokens:
     read: [""]
     write: [""]
   # omh-bridge (bridge.yaml token_env: SPOOL_BRIDGE_TOKEN).
-  - name: bridge-omh
+  - name: bridge
     token_env: SPOOL_BRIDGE_TOKEN
     read: ["omh/"]
-    write: ["omh/batches/"]
+    write: ["omh/"]
   # Leads read requests and feedback over the spool MCP.
-  - name: lead-omh
+  - name: lead
     token_env: SPOOL_LEAD_TOKEN
     read: ["omh/"]
     write: []
-  # weftline plugins (scribe / trigger): write requests, intents and feedback.
-  - name: weftline-omh
+  # weftline plugins (scribe / trigger): read requests and feedback, write requests, intents
+  # and feedback under any project.
+  - name: weftline
     token_env: SPOOL_WEFTLINE_TOKEN
     read: ["omh/"]
-    write: ["omh/requests/", "omh/batches/"]
+    write: ["omh/"]

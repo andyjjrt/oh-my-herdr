@@ -1,9 +1,9 @@
 """Entrypoint of the omh-weftline image: weftline core, the scribe tool server and the Discord bot.
 
 Checks the Discord settings, then starts scribe (MCP tool server on 127.0.0.1:8790, for the
-projects in DISCORD_PROJECTS), then weftline core, then the Discord bot once core answers /healthz.
-Without DISCORD_BOT_TOKEN only scribe and core run (SCRIBE_PROJECTS, or OMH_PREFIX, names the
-projects), which is of use only to a front end of your own.
+projects in DISCORD_PROJECTS under SPOOL_ROOT, default omh), then weftline core, then the Discord
+bot once core answers /healthz. Without DISCORD_BOT_TOKEN only scribe and core run (SCRIBE_PROJECTS
+is required and names the projects), which is of use only to a front end of your own.
 If any of them exits, the others are stopped and the container exits, so the container's restart
 policy restarts them together. SIGTERM / SIGINT stop them in reverse order.
 
@@ -131,9 +131,13 @@ def main() -> int:
             return 2
         # scribe writes only to the projects that have a channel.
         env["SCRIBE_PROJECTS"] = ",".join(settings.projects)
+        env["SPOOL_ROOT"] = settings.spool_root
     else:
+        if not env.get("SCRIBE_PROJECTS", "").strip():
+            log("SCRIBE_PROJECTS is required when DISCORD_BOT_TOKEN is not set")
+            return 2
         log("DISCORD_BOT_TOKEN is not set: no front end, only weftline core and scribe")
-    projects = env.get("SCRIBE_PROJECTS", "").strip() or env.get("OMH_PREFIX", "").strip() or "omh"
+    projects = env.get("SCRIBE_PROJECTS", "").strip()
     env["SCRIBE_HOST"] = "127.0.0.1"
     env["SCRIBE_PORT"] = str(SCRIBE_PORT)
     port = weftline_port()

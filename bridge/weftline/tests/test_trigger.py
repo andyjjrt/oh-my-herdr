@@ -125,11 +125,11 @@ class SpoolServer:
             "  - name: bridge\n"
             "    token_env: TEST_SPOOL_BRIDGE_TOKEN\n"
             "    read: [\"omh/\"]\n"
-            "    write: [\"omh/batches/\"]\n"
+            "    write: [\"omh/\"]\n"
             "  - name: weftline\n"
             "    token_env: TEST_SPOOL_WEFTLINE_TOKEN\n"
             "    read: [\"omh/\"]\n"
-            "    write: [\"omh/requests/\", \"omh/batches/\"]\n",
+            "    write: [\"omh/\"]\n",
             encoding="utf-8",
         )
         env = os.environ.copy()
@@ -340,14 +340,16 @@ async def start_trigger(
     spool_url: str,
     state_path: Path,
     *,
-    prefix: str = "omh",
+    root: str = "omh",
+    projects: str = "proj",
 ) -> asyncio.subprocess.Process:
     env = os.environ.copy()
     env["WEFTLINE_URL"] = core.url
     env["TRIGGER_PLUGIN_TOKEN"] = PLUGIN_TOKEN
     env["SPOOL_URL"] = spool_url
     env["SPOOL_WEFTLINE_TOKEN"] = WEFTLINE_SPOOL_TOKEN
-    env["OMH_PREFIX"] = prefix
+    env["SPOOL_ROOT"] = root
+    env["TRIGGER_PROJECTS"] = projects
     env["TRIGGER_STATE"] = str(state_path)
     proc = await asyncio.create_subprocess_exec(
         sys.executable,
@@ -469,16 +471,30 @@ class TriggerUnitTests(unittest.TestCase):
         self.assertNotIn("</background>", sanitized)
         self.assertNotIn("\0", sanitized)
 
+    def test_parse_root_and_project_validation(self) -> None:
+        self.assertEqual(self.mod.parse_root("omh"), "omh")
+        self.assertEqual(self.mod.parse_root("a/b"), "a/b")
+        self.assertEqual(self.mod.parse_root("/omh/"), "omh")
+        for bad in ("", "/", "..", "a//b", "a/./b", "a/../b", "bad space"):
+            with self.assertRaises(ValueError, msg=f"expected ValueError for {bad!r}"):
+                self.mod.parse_root(bad)
+
+        self.assertTrue(self.mod.is_valid_project("alpha"))
+        self.assertTrue(self.mod.is_valid_project("my-proj_1.0"))
+        for bad in ("", ".", "..", "a/b", "a b"):
+            self.assertFalse(self.mod.is_valid_project(bad), f"expected invalid for {bad!r}")
+
     @async_test(timeout=10.0)
     async def test_same_etag_event_skipped_without_fetch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             state = self.mod.TriggerState(Path(tmp) / "state.json")
-            state.batch_sessions["b1"] = "cli/default"
-            state.etags["omh/batches/b1/log/01ARZ3NDEKTSV4RRFFQ69G5FAV.md"] = "abcd1234"
+            state.batch_sessions["proj/b1"] = "cli/default"
+            state.etags["omh/proj/batches/b1/log/01ARZ3NDEKTSV4RRFFQ69G5FAV.md"] = "abcd1234"
             trig = self.mod.SpoolTrigger(
                 spool_url="http://127.0.0.1:1",
                 spool_token="tok",
-                prefix="omh",
+                root="omh",
+                projects=("proj",),
                 state=state,
             )
             async with httpx.AsyncClient() as http:
@@ -487,16 +503,29 @@ class TriggerUnitTests(unittest.TestCase):
                     http,
                     {
                         "seq": 5,
-                        "key": "omh/batches/b1/log/01ARZ3NDEKTSV4RRFFQ69G5FAV.md",
+                        "key": "omh/proj/batches/b1/log/01ARZ3NDEKTSV4RRFFQ69G5FAV.md",
                         "etag": "abcd1234",
                         "op": "put",
                     },
                 )
             self.assertEqual(state.queues, {})
 
-    def _offline_trigger(self, tmp: str, objects: dict[str, tuple[str, str]]) -> Any:
+    def _offline_trigger(
+        self,
+        tmp: str,
+        objects: dict[str, tuple[str, str]],
+        *,
+        root: str = "omh",
+        projects: tuple[str, ...] = ("proj",),
+    ) -> Any:
         state = self.mod.TriggerState(Path(tmp) / "state.json")
-        trig = self.mod.SpoolTrigger(spool_url="http://127.0.0.1:1", spool_token="tok", prefix="omh", state=state)
+        trig = self.mod.SpoolTrigger(
+            spool_url="http://127.0.0.1:1",
+            spool_token="tok",
+            root=root,
+            projects=projects,
+            state=state,
+        )
 
         async def fake_get(_http: Any, key: str) -> tuple[str | None, str | None]:
             text, etag = objects[key]
@@ -507,26 +536,44 @@ class TriggerUnitTests(unittest.TestCase):
 
     @async_test(timeout=10.0)
     async def test_two_events_for_one_key_report_once(self) -> None:
-        key = "omh/batches/b1/drafts/r1.md"
+        key = "omh/proj/batches/b1/drafts/r1.md"
         draft = "---\nrun: r1\ndigest: 0a1b2c3d\ncovers: [req-a]\n---\n# Plan\n"
         with tempfile.TemporaryDirectory() as tmp:
             trig, state = self._offline_trigger(tmp, {key: (draft, "h2")})
-            state.batch_sessions["b1"] = "cli/default"
+            state.batch_sessions["proj/b1"] = "cli/default"
             async with httpx.AsyncClient() as http:
                 # Both events GET the newest object (h2): only one report.
                 await trig.process_event(http, {"seq": 1, "key": key, "etag": "h1", "op": "put"})
                 await trig.process_event(http, {"seq": 2, "key": key, "etag": "h2", "op": "put"})
             self.assertEqual(len(state.queues["cli/default"]), 1)
+            self.assertTrue(state.queues["cli/default"][0].startswith("[proj] "))
+
+    @async_test(timeout=10.0)
+    async def test_multi_level_root_routes_and_skips_unknown(self) -> None:
+        key = "a/b/proj/batches/b1/drafts/r1.md"
+        other = "a/b/nope/batches/b1/drafts/r1.md"
+        draft = "---\nrun: r1\ndigest: 0a1b2c3d\ncovers: [req-a]\n---\n# Plan\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            trig, state = self._offline_trigger(
+                tmp, {key: (draft, "h1"), other: (draft, "h2")}, root="a/b"
+            )
+            state.batch_sessions["proj/b1"] = "cli/default"
+            async with httpx.AsyncClient() as http:
+                await trig.process_event(http, {"seq": 1, "key": other, "etag": "h2", "op": "put"})
+                await trig.process_event(http, {"seq": 2, "key": key, "etag": "h1", "op": "put"})
+            self.assertEqual(len(state.queues["cli/default"]), 1)
+            self.assertTrue(state.queues["cli/default"][0].startswith("[proj] "))
+            self.assertNotIn(other, state.etags)
 
     @async_test(timeout=10.0)
     async def test_resolve_failure_keeps_report_for_retry(self) -> None:
-        key = "omh/batches/b1/drafts/r1.md"
+        key = "omh/proj/batches/b1/drafts/r1.md"
         draft = "---\nrun: r1\ndigest: 0a1b2c3d\ncovers: [req-a]\n---\n# Plan\n"
         with tempfile.TemporaryDirectory() as tmp:
             trig, state = self._offline_trigger(tmp, {key: (draft, "h1")})
             calls = {"n": 0}
 
-            async def flaky_resolve(_http: Any, _batch: str) -> str | None:
+            async def flaky_resolve(_http: Any, _project: str, _batch: str) -> str | None:
                 calls["n"] += 1
                 if calls["n"] == 1:
                     raise httpx.ConnectError("spool down")
@@ -540,6 +587,48 @@ class TriggerUnitTests(unittest.TestCase):
                 self.assertNotIn(key, state.etags)
                 await trig.process_event(http, event)  # the poll loop retries the event
             self.assertEqual(len(state.queues["cli/default"]), 1)
+            self.assertTrue(state.queues["cli/default"][0].startswith("[proj] "))
+
+    @async_test(timeout=10.0)
+    async def test_same_batch_id_in_two_projects_kept_separate(self) -> None:
+        alpha_status = "omh/alpha/batches/b1/status.md"
+        beta_status = "omh/beta/batches/b1/status.md"
+        st_draft = "---\nruns:\n  r1:\n    state: draft\n---\n# Status\n"
+        st_approved = "---\nruns:\n  r1:\n    state: approved\n---\n# Status\n"
+        objects = {
+            alpha_status: (st_draft, "a1"),
+            beta_status: (st_approved, "b1"),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            trig, state = self._offline_trigger(tmp, objects, projects=("alpha", "beta"))
+
+            async def no_session(_http: Any, _project: str, _batch: str) -> str | None:
+                return None
+
+            trig.resolve_batch_session = no_session
+            async with httpx.AsyncClient() as http:
+                await trig.process_event(http, {"seq": 1, "key": alpha_status, "etag": "a1", "op": "put"})
+                await trig.process_event(http, {"seq": 2, "key": beta_status, "etag": "b1", "op": "put"})
+
+            # last_runs and unrouted are isolated per project/batch
+            self.assertEqual(state.last_runs["alpha/b1"], {"r1": "draft"})
+            self.assertEqual(state.last_runs["beta/b1"], {"r1": "approved"})
+            self.assertEqual(state.unrouted["alpha/b1"], ["[alpha] Batch b1 run r1: draft"])
+            self.assertEqual(state.unrouted["beta/b1"], ["[beta] Batch b1 run r1: approved"])
+
+            # Routing alpha/b1 flushes only alpha/b1 unrouted, leaving beta/b1 untouched
+            flushed = state.set_batch_session("alpha", "b1", "cli/alpha")
+            self.assertEqual(flushed, 1)
+            self.assertEqual(state.batch_sessions, {"alpha/b1": "cli/alpha"})
+            self.assertEqual(state.queues["cli/alpha"], ["[alpha] Batch b1 run r1: draft"])
+            self.assertNotIn("alpha/b1", state.unrouted)
+            self.assertEqual(state.unrouted["beta/b1"], ["[beta] Batch b1 run r1: approved"])
+
+            # Routing beta/b1 flushes beta/b1 to its own session
+            flushed_beta = state.set_batch_session("beta", "b1", "cli/beta")
+            self.assertEqual(flushed_beta, 1)
+            self.assertEqual(state.batch_sessions["beta/b1"], "cli/beta")
+            self.assertEqual(state.queues["cli/beta"], ["[beta] Batch b1 run r1: approved"])
 
     def test_missing_tokens_exit_nonzero(self) -> None:
         for missing in ("TRIGGER_PLUGIN_TOKEN", "SPOOL_WEFTLINE_TOKEN"):
@@ -561,6 +650,38 @@ class TriggerUnitTests(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0, f"expected failure when {missing} unset")
             self.assertIn(missing, proc.stderr)
 
+    def test_missing_projects_or_invalid_root_exit_nonzero(self) -> None:
+        base_env = {
+            "PATH": os.environ.get("PATH", ""),
+            "TRIGGER_PLUGIN_TOKEN": PLUGIN_TOKEN,
+            "SPOOL_WEFTLINE_TOKEN": WEFTLINE_SPOOL_TOKEN,
+        }
+        proc = subprocess.run(
+            [sys.executable, str(TRIGGER_SCRIPT)],
+            cwd=str(REPO_ROOT),
+            env=base_env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("TRIGGER_PROJECTS", proc.stderr)
+
+        for bad_root in ("", "..", "a//b", "a/./b"):
+            env = {**base_env, "TRIGGER_PROJECTS": "proj", "SPOOL_ROOT": bad_root}
+            proc = subprocess.run(
+                [sys.executable, str(TRIGGER_SCRIPT)],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0, f"expected failure for SPOOL_ROOT={bad_root!r}")
+            self.assertIn("SPOOL_ROOT", proc.stderr)
+
 
 class TriggerIntegrationTests(unittest.TestCase):
     @async_test(timeout=30.0)
@@ -574,12 +695,12 @@ class TriggerIntegrationTests(unittest.TestCase):
             proc = None
             try:
                 spool.put(
-                    "omh/batches/b-old/intent/01ARZ3NDEKTSV4RRFFQ69G5FAV.md",
+                    "omh/proj/batches/b-old/intent/01ARZ3NDEKTSV4RRFFQ69G5FAV.md",
                     "---\nkind: triage\nrequests: [req-1]\nrequester_session: cli/default\n---\n",
                     token=WEFTLINE_SPOOL_TOKEN,
                 )
                 spool.put(
-                    "omh/batches/b-old/drafts/r-old.md",
+                    "omh/proj/batches/b-old/drafts/r-old.md",
                     "---\nrun: r-old\ndigest: deadbeef\ncovers: [req-1]\nupdated_at: 2026-12-19T00:00:00Z\n---\n\n# Old Draft\n",
                 )
                 state_path = tmp_path / "state.json"
@@ -608,7 +729,7 @@ class TriggerIntegrationTests(unittest.TestCase):
                 proc = await start_trigger(core, spool.url, state_path)
 
                 spool.put(
-                    "omh/batches/b1/intent/01ARZ3NDEKTSV4RRFFQ69G5FAV.md",
+                    "omh/proj/batches/b1/intent/01ARZ3NDEKTSV4RRFFQ69G5FAV.md",
                     "---\nkind: triage\nrequests: [req-1]\nrequester_session: cli/default\n---\n",
                     token=WEFTLINE_SPOOL_TOKEN,
                 )
@@ -616,16 +737,16 @@ class TriggerIntegrationTests(unittest.TestCase):
                     "---\nrun: r1\ndigest: 1a2b3c4d\ncovers: [req-1]\n"
                     "updated_at: 2026-12-19T10:00:00Z\n---\n\n# Implement feature X\n"
                 )
-                spool.put("omh/batches/b1/drafts/r1.md", draft_content)
+                spool.put("omh/proj/batches/b1/drafts/r1.md", draft_content)
                 spool.put(
-                    "omh/batches/b1/status.md",
+                    "omh/proj/batches/b1/status.md",
                     "---\nruns:\n  r1:\n    state: draft\n---\n# Batch Status\n",
                 )
                 spool.put(
-                    "omh/batches/b1/status.md",
+                    "omh/proj/batches/b1/status.md",
                     "---\nruns:\n  r1:\n    state: approved\n---\n# Batch Status\n",
                 )
-                spool.append_log("omh/batches/b1/log", "[2026-12-19T10:01:00Z] approved r1\n")
+                spool.append_log("omh/proj/batches/b1/log", "[2026-12-19T10:01:00Z] approved r1\n")
 
                 # Wait until all 4 reports (draft, status draft, status approved, log) are queued.
                 deadline = time.monotonic() + 5.0
@@ -647,11 +768,11 @@ class TriggerIntegrationTests(unittest.TestCase):
                 self.assertEqual(len(bg), 1)
                 self.assertEqual(bg[0]["name"], "omh")
                 text = bg[0]["text"]
-                self.assertIn("Draft for run r1 in batch b1: Implement feature X", text)
+                self.assertIn("[proj] Draft for run r1 in batch b1: Implement feature X", text)
                 self.assertIn("digest 1a2b3c4d", text)
                 self.assertIn("covers req-1", text)
-                self.assertIn("run r1: draft → approved", text)
-                self.assertIn("approved r1", text)
+                self.assertIn("[proj] Batch b1 run r1: draft → approved", text)
+                self.assertIn("[proj] Batch b1 log: [2026-12-19T10:01:00Z] approved r1", text)
 
                 # Repeated hook_id returns exact same reply.
                 repeat_reply = await core.call_hook(hook_id="hook_dup", session="cli/default")
@@ -662,7 +783,7 @@ class TriggerIntegrationTests(unittest.TestCase):
                 self.assertEqual(next_reply, {"action": "continue"})
 
                 # Re-putting identical draft content (same etag) does not duplicate.
-                spool.put("omh/batches/b1/drafts/r1.md", draft_content)
+                spool.put("omh/proj/batches/b1/drafts/r1.md", draft_content)
                 await asyncio.sleep(0.25)
                 reput_reply = await core.call_hook(hook_id="hook_reput", session="cli/default")
                 self.assertEqual(reput_reply, {"action": "continue"})
@@ -686,12 +807,12 @@ class TriggerIntegrationTests(unittest.TestCase):
                 proc = await start_trigger(core, spool.url, state_path)
 
                 spool.put(
-                    "omh/batches/b2/intent/01ARZ3NDEKTSV4RRFFQ69G5FAV.md",
+                    "omh/proj/batches/b2/intent/01ARZ3NDEKTSV4RRFFQ69G5FAV.md",
                     "---\nkind: triage\nrequests: [req-1]\nrequester_session: cli/default\n---\n",
                     token=WEFTLINE_SPOOL_TOKEN,
                 )
                 spool.put(
-                    "omh/batches/b2/coverage.md",
+                    "omh/proj/batches/b2/coverage.md",
                     "---\nok: true\n---\n\n# Coverage\n",
                 )
                 await asyncio.sleep(0.3)
@@ -699,14 +820,14 @@ class TriggerIntegrationTests(unittest.TestCase):
                 self.assertEqual(ok_reply, {"action": "continue"})
 
                 spool.put(
-                    "omh/batches/b2/coverage.md",
+                    "omh/proj/batches/b2/coverage.md",
                     "---\nok: false\n---\n\n# Coverage\n\n## Errors\n\n- request 'req-2' is uncovered\n",
                 )
                 _, err_reply = await wait_for_hook_modify(
                     core, session="cli/default", prefix_id="cov_err"
                 )
                 self.assertIn(
-                    "request 'req-2' is uncovered",
+                    "[proj] Coverage errors in batch b2:\n- request 'req-2' is uncovered",
                     err_reply["data"]["background"][0]["text"],
                 )
             finally:
@@ -729,25 +850,25 @@ class TriggerIntegrationTests(unittest.TestCase):
                 proc = await start_trigger(core, spool.url, state_path)
 
                 spool.put(
-                    "omh/batches/b3/intent/01ARZ3NDEKTSV4RRFFQ69G5FAV.md",
+                    "omh/proj/batches/b3/intent/01ARZ3NDEKTSV4RRFFQ69G5FAV.md",
                     "---\nkind: triage\nrequests: [req-1]\nrequester_session: cli/default\n---\n",
                     token=WEFTLINE_SPOOL_TOKEN,
                 )
                 spool.put(
-                    "omh/batches/b3/drafts/r1.md",
+                    "omh/proj/batches/b3/drafts/r1.md",
                     "---\nrun: r1\ndigest: aaaa1111\ncovers: [req-1]\nupdated_at: 2026-12-19T10:00:00Z\n---\n\n# First Draft\n",
                 )
                 _, first_reply = await wait_for_hook_modify(
                     core, session="cli/default", prefix_id="rst_first"
                 )
-                self.assertIn("First Draft", first_reply["data"]["background"][0]["text"])
+                self.assertIn("[proj] Draft for run r1 in batch b3: First Draft", first_reply["data"]["background"][0]["text"])
 
                 # Stop trigger, write a new draft while stopped, then restart trigger.
                 await stop_trigger(proc)
                 proc = None
 
                 spool.put(
-                    "omh/batches/b3/drafts/r2.md",
+                    "omh/proj/batches/b3/drafts/r2.md",
                     "---\nrun: r2\ndigest: bbbb2222\ncovers: [req-1]\nupdated_at: 2026-12-19T10:05:00Z\n---\n\n# Second Draft\n",
                 )
 
@@ -756,7 +877,7 @@ class TriggerIntegrationTests(unittest.TestCase):
                     core, session="cli/default", prefix_id="rst_second"
                 )
                 text = second_reply["data"]["background"][0]["text"]
-                self.assertIn("Second Draft", text)
+                self.assertIn("[proj] Draft for run r2 in batch b3: Second Draft", text)
                 self.assertNotIn("First Draft", text)
             finally:
                 if proc is not None:
@@ -779,7 +900,7 @@ class TriggerIntegrationTests(unittest.TestCase):
 
                 # Put draft BEFORE triage intent exists.
                 spool.put(
-                    "omh/batches/b-late/drafts/r-late.md",
+                    "omh/proj/batches/b-late/drafts/r-late.md",
                     "---\nrun: r-late\ndigest: cccc3333\ncovers: [req-9]\nupdated_at: 2026-12-19T10:00:00Z\n---\n\n# Early Draft\n",
                 )
                 await asyncio.sleep(0.3)
@@ -788,14 +909,130 @@ class TriggerIntegrationTests(unittest.TestCase):
 
                 # Now triage intent arrives with requester_session.
                 spool.put(
-                    "omh/batches/b-late/intent/01ARZ3NDEKTSV4RRFFQ69G5FAV.md",
+                    "omh/proj/batches/b-late/intent/01ARZ3NDEKTSV4RRFFQ69G5FAV.md",
                     "---\nkind: triage\nrequests: [req-9]\nrequester_session: cli/late\n---\n",
                     token=WEFTLINE_SPOOL_TOKEN,
                 )
                 _, routed_reply = await wait_for_hook_modify(
                     core, session="cli/late", prefix_id="late_after"
                 )
-                self.assertIn("Early Draft", routed_reply["data"]["background"][0]["text"])
+                self.assertIn(
+                    "[proj] Draft for run r-late in batch b-late: Early Draft",
+                    routed_reply["data"]["background"][0]["text"],
+                )
+            finally:
+                if proc is not None:
+                    await stop_trigger(proc)
+                await core.stop()
+                spool.stop()
+
+    @async_test(timeout=30.0)
+    async def test_two_projects_in_one_stream_routed_with_tags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            spool = SpoolServer(tmp_path)
+            spool.start()
+            core = FakeCore()
+            await core.start()
+            proc = None
+            try:
+                state_path = tmp_path / "state.json"
+                proc = await start_trigger(core, spool.url, state_path, projects="alpha,beta")
+
+                spool.put(
+                    "omh/alpha/batches/b1/intent/01ARZ3NDEKTSV4RRFFQ69G5FAV.md",
+                    "---\nkind: triage\nrequests: [req-a]\nrequester_session: cli/alpha\n---\n",
+                    token=WEFTLINE_SPOOL_TOKEN,
+                )
+                spool.put(
+                    "omh/beta/batches/b1/intent/01ARZ3NDEKTSV4RRFFQ69G5FAV.md",
+                    "---\nkind: triage\nrequests: [req-b]\nrequester_session: cli/beta\n---\n",
+                    token=WEFTLINE_SPOOL_TOKEN,
+                )
+                spool.put(
+                    "omh/alpha/batches/b1/drafts/r1.md",
+                    "---\nrun: r1\ndigest: 1111aaaa\ncovers: [req-a]\n---\n\n# Alpha Plan\n",
+                )
+                spool.put(
+                    "omh/beta/batches/b1/drafts/r1.md",
+                    "---\nrun: r1\ndigest: 2222bbbb\ncovers: [req-b]\n---\n\n# Beta Plan\n",
+                )
+
+                _, alpha_reply = await wait_for_hook_modify(
+                    core, session="cli/alpha", prefix_id="multi_alpha"
+                )
+                _, beta_reply = await wait_for_hook_modify(
+                    core, session="cli/beta", prefix_id="multi_beta"
+                )
+                alpha_text = alpha_reply["data"]["background"][0]["text"]
+                beta_text = beta_reply["data"]["background"][0]["text"]
+                self.assertIn("[alpha] Draft for run r1 in batch b1: Alpha Plan", alpha_text)
+                self.assertNotIn("Beta Plan", alpha_text)
+                self.assertIn("[beta] Draft for run r1 in batch b1: Beta Plan", beta_text)
+                self.assertNotIn("Alpha Plan", beta_text)
+            finally:
+                if proc is not None:
+                    await stop_trigger(proc)
+                await core.stop()
+                spool.stop()
+
+    @async_test(timeout=30.0)
+    async def test_unknown_project_skipped_and_cursor_advances(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            spool = SpoolServer(tmp_path)
+            spool.start()
+            core = FakeCore()
+            await core.start()
+            proc = None
+            try:
+                state_path = tmp_path / "state.json"
+                proc = await start_trigger(core, spool.url, state_path, projects="alpha")
+
+                initial_cursor = json.loads(state_path.read_text(encoding="utf-8"))["cursor"]
+
+                # Put events for an unconfigured project.
+                spool.put(
+                    "omh/other/batches/b1/intent/01ARZ3NDEKTSV4RRFFQ69G5FAV.md",
+                    "---\nkind: triage\nrequests: [req-o]\nrequester_session: cli/other\n---\n",
+                    token=WEFTLINE_SPOOL_TOKEN,
+                )
+                spool.put(
+                    "omh/other/batches/b1/drafts/r1.md",
+                    "---\nrun: r1\ndigest: 9999ffff\ncovers: [req-o]\n---\n\n# Ignored Plan\n",
+                )
+
+                # Cursor must advance past the skipped events.
+                deadline = time.monotonic() + 5.0
+                advanced_cursor = initial_cursor
+                while time.monotonic() < deadline:
+                    data = json.loads(state_path.read_text(encoding="utf-8"))
+                    if data["cursor"] > initial_cursor:
+                        advanced_cursor = data["cursor"]
+                        break
+                    await asyncio.sleep(0.05)
+                self.assertGreater(advanced_cursor, initial_cursor)
+
+                other_reply = await core.call_hook(hook_id="unk_other", session="cli/other")
+                self.assertEqual(other_reply, {"action": "continue"})
+
+                # Configured project still works after the skipped events.
+                spool.put(
+                    "omh/alpha/batches/b2/intent/01ARZ3NDEKTSV4RRFFQ69G5FAV.md",
+                    "---\nkind: triage\nrequests: [req-a]\nrequester_session: cli/alpha\n---\n",
+                    token=WEFTLINE_SPOOL_TOKEN,
+                )
+                spool.put(
+                    "omh/alpha/batches/b2/drafts/r2.md",
+                    "---\nrun: r2\ndigest: 3333cccc\ncovers: [req-a]\n---\n\n# Active Plan\n",
+                )
+                _, alpha_reply = await wait_for_hook_modify(
+                    core, session="cli/alpha", prefix_id="unk_alpha"
+                )
+                self.assertIn(
+                    "[alpha] Draft for run r2 in batch b2: Active Plan",
+                    alpha_reply["data"]["background"][0]["text"],
+                )
             finally:
                 if proc is not None:
                     await stop_trigger(proc)

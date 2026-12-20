@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib.util
 import os
 import re
 import socket
@@ -108,7 +109,7 @@ def validate_intent_against_bridge_rules(
     key: str,
     md: str,
     *,
-    prefix: str = "omh",
+    prefix: str = "omh/omh",
     expected_batch: str,
     expected_session: str,
 ) -> dict[str, Any]:
@@ -224,8 +225,8 @@ tokens:
     write: [""]
   - name: weftline-omh
     token_env: TEST_SPOOL_WEFTLINE_TOKEN
-    read: ["omh/", "rosetta/"]
-    write: ["omh/requests/", "omh/batches/", "rosetta/requests/", "rosetta/batches/"]
+    read: ["omh/"]
+    write: ["omh/"]
 """,
             encoding="utf-8",
         )
@@ -297,19 +298,16 @@ async def start_scribe(
     spool_url: str,
     spool_token: str,
     *,
-    prefix: str = "omh",
+    root: str = "omh",
     scribe_token: str | None = None,
-    projects: str | None = None,
+    projects: str = "omh",
 ) -> AsyncIterator[RunningScribe]:
     port = free_port()
     env = os.environ.copy()
     env["SPOOL_URL"] = spool_url
     env["SPOOL_WEFTLINE_TOKEN"] = spool_token
-    env["OMH_PREFIX"] = prefix
-    if projects is not None:
-        env["SCRIBE_PROJECTS"] = projects
-    else:
-        env.pop("SCRIBE_PROJECTS", None)
+    env["SPOOL_ROOT"] = root
+    env["SCRIBE_PROJECTS"] = projects
     env["SCRIBE_HOST"] = "127.0.0.1"
     env["SCRIBE_PORT"] = str(port)
     if scribe_token is not None:
@@ -367,6 +365,56 @@ async def start_scribe(
         await scribe.stop()
 
 
+async def run_scribe_to_exit(
+    env_updates: dict[str, str | None], timeout: float = 20
+) -> tuple[int, str]:
+    env = os.environ.copy()
+    env["SPOOL_URL"] = "http://127.0.0.1:1"
+    env["SPOOL_WEFTLINE_TOKEN"] = "test-token"
+    env["SCRIBE_PROJECTS"] = "omh"
+    env.pop("SPOOL_ROOT", None)
+    for key, value in env_updates.items():
+        if value is None:
+            env.pop(key, None)
+        else:
+            env[key] = value
+    proc = await asyncio.create_subprocess_exec(
+        "uv",
+        "run",
+        "--script",
+        str(SCRIBE_SCRIPT),
+        cwd=str(REPO_ROOT),
+        env=env,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, stderr = await asyncio.wait_for(proc.communicate(), timeout)
+    return proc.returncode, stderr.decode(errors="replace")
+
+
+class ParseRootTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        spec = importlib.util.spec_from_file_location("scribe_under_test", SCRIBE_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        cls.scribe = module
+
+    def test_accepts_valid_roots(self) -> None:
+        self.assertEqual(self.scribe.parse_root("omh"), "omh")
+        self.assertEqual(self.scribe.parse_root("/omh/"), "omh")
+        self.assertEqual(self.scribe.parse_root("a/b"), "a/b")
+        self.assertEqual(self.scribe.parse_root(" omh "), "omh")
+
+    def test_rejects_invalid_roots(self) -> None:
+        for bad in ("", "/", "..", "a//b", "a/../b", "a/./b", "."):
+            with self.subTest(root=bad):
+                with self.assertRaises(ValueError):
+                    self.scribe.parse_root(bad)
+
+
 class ScribeStartupTests(unittest.TestCase):
     @async_test(30)
     async def test_missing_spool_token_exits_nonzero(self) -> None:
@@ -386,6 +434,20 @@ class ScribeStartupTests(unittest.TestCase):
         _, stderr = await asyncio.wait_for(proc.communicate(), 20)
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("SPOOL_WEFTLINE_TOKEN", stderr.decode(errors="replace"))
+
+    @async_test(30)
+    async def test_missing_scribe_projects_exits_nonzero(self) -> None:
+        returncode, stderr = await run_scribe_to_exit({"SCRIBE_PROJECTS": None})
+        self.assertNotEqual(returncode, 0)
+        self.assertIn("SCRIBE_PROJECTS is required", stderr)
+
+    @async_test(60)
+    async def test_invalid_spool_root_exits_nonzero(self) -> None:
+        for bad_root in ("", "/", "..", "a//b"):
+            with self.subTest(root=bad_root):
+                returncode, stderr = await run_scribe_to_exit({"SPOOL_ROOT": bad_root})
+                self.assertNotEqual(returncode, 0)
+                self.assertIn("invalid SPOOL_ROOT", stderr)
 
 
 class ScribeIntegrationTests(unittest.TestCase):
@@ -436,9 +498,9 @@ class ScribeIntegrationTests(unittest.TestCase):
                 },
             )
             self.assertFalse(r1.isError, result_text(r1))
-            self.assertIn("omh/requests/req-pagination.md", result_text(r1))
+            self.assertIn("omh/omh/requests/req-pagination.md", result_text(r1))
 
-            req_doc = await spool.get_admin("omh/requests/req-pagination.md")
+            req_doc = await spool.get_admin("omh/omh/requests/req-pagination.md")
             self.assertFalse(req_doc.startswith("---"))
             self.assertIn("# Add pagination to orders\n", req_doc)
             self.assertIn("Support cursor-based pagination on GET /orders.", req_doc)
@@ -467,7 +529,7 @@ class ScribeIntegrationTests(unittest.TestCase):
                 },
             )
             self.assertFalse(r2.isError, result_text(r2))
-            m = re.search(r"omh/requests/([a-z0-9-]+)\.md", result_text(r2))
+            m = re.search(r"omh/omh/requests/([a-z0-9-]+)\.md", result_text(r2))
             self.assertIsNotNone(m, result_text(r2))
             assert m is not None
             gen_id = m.group(1)
@@ -496,7 +558,7 @@ class ScribeIntegrationTests(unittest.TestCase):
             )
             self.assertTrue(bad_open.isError)
             self.assertIn("no-such-req", result_text(bad_open))
-            self.assertEqual(await spool.list_admin("omh/batches/b1/intent/"), [])
+            self.assertEqual(await spool.list_admin("omh/omh/batches/b1/intent/"), [])
 
             opened = await session.call_tool(
                 "batch_open",
@@ -504,11 +566,12 @@ class ScribeIntegrationTests(unittest.TestCase):
             )
             self.assertFalse(opened.isError, result_text(opened))
 
-            b1_intents = await spool.list_admin("omh/batches/b1/intent/")
+            b1_intents = await spool.list_admin("omh/omh/batches/b1/intent/")
             self.assertEqual(len(b1_intents), 1)
             triage_fm = validate_intent_against_bridge_rules(
                 b1_intents[0],
                 await spool.get_admin(b1_intents[0]),
+                prefix="omh/omh",
                 expected_batch="b1",
                 expected_session=session_id,
             )
@@ -526,7 +589,7 @@ class ScribeIntegrationTests(unittest.TestCase):
             run_id = "20261219-orders"
             digest = "1a2b3c4d"
             await spool.put_admin(
-                "omh/batches/b1/status.md",
+                "omh/omh/batches/b1/status.md",
                 f"""---
 requests:
   - req-pagination
@@ -541,7 +604,7 @@ runs:
 """,
             )
             await spool.put_admin(
-                f"omh/batches/b1/drafts/{run_id}.md",
+                f"omh/omh/batches/b1/drafts/{run_id}.md",
                 f"""---
 run: {run_id}
 digest: {digest}
@@ -557,7 +620,7 @@ Plan details here.
 """,
             )
             await spool.put_admin(
-                "omh/batches/b1/coverage.md",
+                "omh/omh/batches/b1/coverage.md",
                 f"""---
 ok: false
 ---
@@ -600,11 +663,11 @@ ok: false
             )
             self.assertFalse(rev.isError, result_text(rev))
 
-            fb_keys = await spool.list_admin("omh/batches/b1/feedback/")
+            fb_keys = await spool.list_admin("omh/omh/batches/b1/feedback/")
             self.assertEqual(len(fb_keys), 1)
             self.assertIn("Please also cover CSV export", await spool.get_admin(fb_keys[0]))
 
-            b1_intents = await spool.list_admin("omh/batches/b1/intent/")
+            b1_intents = await spool.list_admin("omh/omh/batches/b1/intent/")
             self.assertEqual(len(b1_intents), 2)
             revise_key = [k for k in b1_intents if k not in {b1_intents[0]}][-1]
             # Validate all intents in batch b1 so far
@@ -613,6 +676,7 @@ ok: false
                 fm = validate_intent_against_bridge_rules(
                     k,
                     await spool.get_admin(k),
+                    prefix="omh/omh",
                     expected_batch="b1",
                     expected_session=session_id,
                 )
@@ -651,12 +715,13 @@ ok: false
             self.assertFalse(cancel_all.isError, result_text(cancel_all))
 
             # Validate EVERY intent written in b1 against daemon/src/intent/parse.rs rules
-            all_intents = await spool.list_admin("omh/batches/b1/intent/")
+            all_intents = await spool.list_admin("omh/omh/batches/b1/intent/")
             self.assertEqual(len(all_intents), 5)
             parsed_intents = [
                 validate_intent_against_bridge_rules(
                     k,
                     await spool.get_admin(k),
+                    prefix="omh/omh",
                     expected_batch="b1",
                     expected_session=session_id,
                 )
@@ -723,8 +788,8 @@ ok: false
 
             made = await session.call_tool("request_add", {**args, "project": "rosetta"})
             self.assertFalse(made.isError, result_text(made))
-            self.assertEqual(await spool.list_admin("rosetta/requests/"), ["rosetta/requests/fix-1.md"])
-            self.assertEqual(await spool.list_admin("omh/requests/"), [])
+            self.assertEqual(await spool.list_admin("omh/rosetta/requests/"), ["omh/rosetta/requests/fix-1.md"])
+            self.assertEqual(await spool.list_admin("omh/omh/requests/"), [])
             in_omh = await session.call_tool(
                 "request_list", {"session_id": "discord/1:2:3", "project": "omh"}
             )
@@ -739,8 +804,311 @@ ok: false
                 {"requests": ["fix-1"], "session_id": "discord/1:2:3", "project": "rosetta", "batch": "b1"},
             )
             self.assertFalse(opened.isError, result_text(opened))
-            intents = await spool.list_admin("rosetta/batches/b1/intent/")
+            intents = await spool.list_admin("omh/rosetta/batches/b1/intent/")
             self.assertEqual(len(intents), 1)
+
+    @async_test(60)
+    async def test_concurrent_plan_all_calls_do_not_share_requests(self) -> None:
+        assert self.spool_bin is not None
+        session_id = "sess-concurrent"
+        async with (
+            start_spool(self.spool_bin) as spool,
+            start_scribe(spool.base_url, spool.weftline_token) as scribe,
+            streamable_http_client(scribe.url) as (read, write, _),
+            ClientSession(read, write) as session,
+        ):
+            await session.initialize()
+            for req_id in ("req-a", "req-b", "req-c"):
+                made = await session.call_tool(
+                    "request_add",
+                    {"title": req_id, "body": "", "session_id": session_id, "id": req_id},
+                )
+                self.assertFalse(made.isError, result_text(made))
+            results = await asyncio.gather(
+                *(
+                    session.call_tool("batch_open", {"session_id": session_id, "batch": f"c-{i}"})
+                    for i in range(3)
+                )
+            )
+            ok = [r for r in results if not r.isError]
+            self.assertEqual(len(ok), 1, [result_text(r) for r in results])
+            for r in results:
+                if r.isError:
+                    self.assertEqual(result_text(r), "No unplanned requests in project 'omh'.")
+
+    @async_test(60)
+    async def test_batch_open_plans_all_unplanned_requests(self) -> None:
+        assert self.spool_bin is not None
+        session_id = "sess-all-unplanned"
+        async with (
+            start_spool(self.spool_bin) as spool,
+            start_scribe(spool.base_url, spool.weftline_token) as scribe,
+            streamable_http_client(scribe.url) as (read, write, _),
+            ClientSession(read, write) as session,
+        ):
+            await session.initialize()
+            for req_id in ("req-a", "req-b"):
+                made = await session.call_tool(
+                    "request_add",
+                    {"title": req_id, "body": "", "session_id": session_id, "id": req_id},
+                )
+                self.assertFalse(made.isError, result_text(made))
+
+            # Omitting requests plans every request in the project.
+            opened = await session.call_tool(
+                "batch_open", {"session_id": session_id, "batch": "all-1"}
+            )
+            self.assertFalse(opened.isError, result_text(opened))
+            self.assertIn("Opened batch 'all-1' (2 request(s)) via ", result_text(opened))
+            self.assertTrue(result_text(opened).endswith(": req-a, req-b"), result_text(opened))
+            intents = await spool.list_admin("omh/omh/batches/all-1/intent/")
+            self.assertEqual(len(intents), 1)
+            fm = validate_intent_against_bridge_rules(
+                intents[0],
+                await spool.get_admin(intents[0]),
+                expected_batch="all-1",
+                expected_session=session_id,
+            )
+            self.assertEqual(fm["kind"], "triage")
+            self.assertEqual(fm["requests"], ["req-a", "req-b"])
+
+            # A second call has nothing left to plan.
+            again = await session.call_tool(
+                "batch_open", {"session_id": session_id, "batch": "all-2"}
+            )
+            self.assertTrue(again.isError)
+            self.assertEqual(result_text(again), "No unplanned requests in project 'omh'.")
+            self.assertEqual(await spool.list_admin("omh/omh/batches/all-2/"), [])
+
+            # A request filed afterwards is planned alone.
+            made = await session.call_tool(
+                "request_add",
+                {"title": "req-c", "body": "", "session_id": session_id, "id": "req-c"},
+            )
+            self.assertFalse(made.isError, result_text(made))
+            opened = await session.call_tool(
+                "batch_open", {"session_id": session_id, "batch": "all-3"}
+            )
+            self.assertFalse(opened.isError, result_text(opened))
+            self.assertTrue(result_text(opened).endswith(": req-c"), result_text(opened))
+            intents = await spool.list_admin("omh/omh/batches/all-3/intent/")
+            self.assertEqual(len(intents), 1)
+            fm = validate_intent_against_bridge_rules(
+                intents[0],
+                await spool.get_admin(intents[0]),
+                expected_batch="all-3",
+                expected_session=session_id,
+            )
+            self.assertEqual(fm["requests"], ["req-c"])
+
+            # An empty list means the same as omitting requests.
+            made = await session.call_tool(
+                "request_add",
+                {"title": "req-d", "body": "", "session_id": session_id, "id": "req-d"},
+            )
+            self.assertFalse(made.isError, result_text(made))
+            opened = await session.call_tool(
+                "batch_open", {"session_id": session_id, "requests": [], "batch": "all-4"}
+            )
+            self.assertFalse(opened.isError, result_text(opened))
+            self.assertTrue(result_text(opened).endswith(": req-d"), result_text(opened))
+
+            # More than 10 requests: show 10 IDs and count the rest.
+            for index in range(1, 12):
+                req_id = f"many-{index:02d}"
+                made = await session.call_tool(
+                    "request_add",
+                    {"title": req_id, "body": "", "session_id": session_id, "id": req_id},
+                )
+                self.assertFalse(made.isError, result_text(made))
+            opened = await session.call_tool(
+                "batch_open", {"session_id": session_id, "batch": "all-5"}
+            )
+            self.assertFalse(opened.isError, result_text(opened))
+            self.assertTrue(
+                result_text(opened).endswith(
+                    ": many-01, many-02, many-03, many-04, many-05, many-06, many-07, "
+                    "many-08, many-09, many-10, …and 1 more"
+                ),
+                result_text(opened),
+            )
+
+    @async_test(60)
+    async def test_whole_batch_cancel_frees_requests_again(self) -> None:
+        assert self.spool_bin is not None
+        session_id = "sess-cancel-free"
+        async with (
+            start_spool(self.spool_bin) as spool,
+            start_scribe(spool.base_url, spool.weftline_token) as scribe,
+            streamable_http_client(scribe.url) as (read, write, _),
+            ClientSession(read, write) as session,
+        ):
+            await session.initialize()
+            for req_id in ("req-a", "req-b"):
+                made = await session.call_tool(
+                    "request_add",
+                    {"title": req_id, "body": "", "session_id": session_id, "id": req_id},
+                )
+                self.assertFalse(made.isError, result_text(made))
+            opened = await session.call_tool(
+                "batch_open", {"session_id": session_id, "batch": "b1"}
+            )
+            self.assertFalse(opened.isError, result_text(opened))
+
+            made = await session.call_tool(
+                "request_add",
+                {"title": "req-c", "body": "", "session_id": session_id, "id": "req-c"},
+            )
+            self.assertFalse(made.isError, result_text(made))
+            opened = await session.call_tool(
+                "batch_open", {"session_id": session_id, "batch": "b2"}
+            )
+            self.assertFalse(opened.isError, result_text(opened))
+            self.assertTrue(result_text(opened).endswith(": req-c"), result_text(opened))
+
+            # Cancelling a single run does not free the batch's requests.
+            cancel_run = await session.call_tool(
+                "batch_cancel", {"batch": "b2", "run": "r1", "session_id": session_id}
+            )
+            self.assertFalse(cancel_run.isError, result_text(cancel_run))
+            still_planned = await session.call_tool(
+                "batch_open", {"session_id": session_id, "batch": "b2x"}
+            )
+            self.assertTrue(still_planned.isError)
+            self.assertEqual(
+                result_text(still_planned), "No unplanned requests in project 'omh'."
+            )
+
+            # A cancel intent without run cancels b1 as a whole, freeing its requests.
+            await spool.put_admin(
+                "omh/omh/batches/b1/intent/01ARZ3NDEKTSV4RRFFQ69G5FAV.md",
+                "---\nkind: cancel\nbatch: b1\n---\n",
+            )
+            reopened = await session.call_tool(
+                "batch_open", {"session_id": session_id, "batch": "b3"}
+            )
+            self.assertFalse(reopened.isError, result_text(reopened))
+            self.assertTrue(result_text(reopened).endswith(": req-a, req-b"), result_text(reopened))
+            intents = await spool.list_admin("omh/omh/batches/b3/intent/")
+            self.assertEqual(len(intents), 1)
+            fm = validate_intent_against_bridge_rules(
+                intents[0],
+                await spool.get_admin(intents[0]),
+                expected_batch="b3",
+                expected_session=session_id,
+            )
+            self.assertEqual(fm["requests"], ["req-a", "req-b"])
+
+            # req-c is still planned by b2 (its only cancel names a single run).
+            none_left = await session.call_tool(
+                "batch_open", {"session_id": session_id, "batch": "b4"}
+            )
+            self.assertTrue(none_left.isError)
+            self.assertEqual(result_text(none_left), "No unplanned requests in project 'omh'.")
+
+    @async_test(60)
+    async def test_unplanned_requests_are_per_project(self) -> None:
+        assert self.spool_bin is not None
+        session_id = "discord/1:2:3"
+        async with (
+            start_spool(self.spool_bin) as spool,
+            start_scribe(spool.base_url, spool.weftline_token, projects="omh,rosetta") as scribe,
+            streamable_http_client(scribe.url) as (read, write, _),
+            ClientSession(read, write) as session,
+        ):
+            await session.initialize()
+            for project, req_id in (("omh", "o-1"), ("omh", "o-2"), ("rosetta", "r-1")):
+                made = await session.call_tool(
+                    "request_add",
+                    {
+                        "title": req_id,
+                        "body": "",
+                        "session_id": session_id,
+                        "id": req_id,
+                        "project": project,
+                    },
+                )
+                self.assertFalse(made.isError, result_text(made))
+
+            opened = await session.call_tool(
+                "batch_open", {"session_id": session_id, "project": "omh", "batch": "o-b1"}
+            )
+            self.assertFalse(opened.isError, result_text(opened))
+            self.assertTrue(result_text(opened).endswith(": o-1, o-2"), result_text(opened))
+            intents = await spool.list_admin("omh/omh/batches/o-b1/intent/")
+            self.assertEqual(len(intents), 1)
+            fm = validate_intent_against_bridge_rules(
+                intents[0],
+                await spool.get_admin(intents[0]),
+                expected_batch="o-b1",
+                expected_session=session_id,
+            )
+            self.assertEqual(fm["requests"], ["o-1", "o-2"])
+            self.assertEqual(await spool.list_admin("omh/rosetta/batches/"), [])
+
+            opened = await session.call_tool(
+                "batch_open",
+                {"session_id": session_id, "project": "rosetta", "batch": "r-b1"},
+            )
+            self.assertFalse(opened.isError, result_text(opened))
+            self.assertTrue(result_text(opened).endswith(": r-1"), result_text(opened))
+            intents = await spool.list_admin("omh/rosetta/batches/r-b1/intent/")
+            self.assertEqual(len(intents), 1)
+            fm = validate_intent_against_bridge_rules(
+                intents[0],
+                await spool.get_admin(intents[0]),
+                prefix="omh/rosetta",
+                expected_batch="r-b1",
+                expected_session=session_id,
+            )
+            self.assertEqual(fm["requests"], ["r-1"])
+
+            # A new omh request does not leak into rosetta's unplanned set.
+            made = await session.call_tool(
+                "request_add",
+                {
+                    "title": "o-3",
+                    "body": "",
+                    "session_id": session_id,
+                    "id": "o-3",
+                    "project": "omh",
+                },
+            )
+            self.assertFalse(made.isError, result_text(made))
+            none_left = await session.call_tool(
+                "batch_open",
+                {"session_id": session_id, "project": "rosetta", "batch": "r-b2"},
+            )
+            self.assertTrue(none_left.isError)
+            self.assertEqual(
+                result_text(none_left), "No unplanned requests in project 'rosetta'."
+            )
+            # ...and rosetta's batch did not plan omh's new request.
+            opened = await session.call_tool(
+                "batch_open", {"session_id": session_id, "project": "omh", "batch": "o-b2"}
+            )
+            self.assertFalse(opened.isError, result_text(opened))
+            self.assertTrue(result_text(opened).endswith(": o-3"), result_text(opened))
+
+    @async_test(45)
+    async def test_spool_root_nested_path(self) -> None:
+        assert self.spool_bin is not None
+        async with (
+            start_spool(self.spool_bin) as spool,
+            start_scribe(spool.base_url, spool.admin_token, root="a/b", projects="omh") as scribe,
+            streamable_http_client(scribe.url) as (read, write, _),
+            ClientSession(read, write) as session,
+        ):
+            await session.initialize()
+            made = await session.call_tool(
+                "request_add",
+                {"title": "Nested root", "body": "", "session_id": "sess-nested", "id": "nested-1"},
+            )
+            self.assertFalse(made.isError, result_text(made))
+            self.assertEqual(
+                await spool.list_admin("a/b/omh/requests/"),
+                ["a/b/omh/requests/nested-1.md"],
+            )
 
 
 if __name__ == "__main__":
