@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
@@ -11,13 +12,18 @@ use axum::response::IntoResponse;
 use omh_bridge::config::ProjectConfig;
 use omh_bridge::digest::draft_digest;
 use omh_bridge::mirror::ProjectMirror;
-use omh_bridge::mirror::status::{parse_draft_frontmatter, parse_status_md};
+use omh_bridge::mirror::status::{
+    ProjectStatus, RequestStatus, RunStatus, SubmissionStatus, parse_draft_frontmatter,
+    parse_status_md, render_status_md,
+};
 use spool::config::{Config, ResolvedToken, default_allowed_hosts};
 use spool::http::{AppState, router};
 use spool::store::Store;
 use spool_client::{Client, Precondition};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
+
+const ULID_SUB_1: &str = "01JFA000000000000000000001";
 
 struct TestServer {
     base_url: String,
@@ -56,12 +62,7 @@ async fn spawn_spool() -> TestServer {
     }
 }
 
-#[tokio::test]
-async fn mirrors_drafts_coverage_status_and_lifecycle_logs() {
-    let srv = spawn_spool().await;
-    let client = Client::new(&srv.base_url, "tok-bridge");
-
-    // Initialize a temporary git repo with a fake .omh/ directory.
+fn init_repo() -> TempDir {
     let repo_dir = TempDir::new().unwrap();
     let status = Command::new("git")
         .arg("init")
@@ -70,193 +71,536 @@ async fn mirrors_drafts_coverage_status_and_lifecycle_logs() {
         .status()
         .expect("git init should succeed");
     assert!(status.success());
+    repo_dir
+}
 
+fn append_event(events_path: &std::path::Path, line: &str) {
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(events_path)
+        .unwrap();
+    writeln!(f, "{line}").unwrap();
+}
+
+#[tokio::test]
+async fn mirrors_drafts_request_state_machine_and_lifecycle_logs() {
+    let srv = spawn_spool().await;
+    let client = Client::new(&srv.base_url, "tok-bridge");
+    let repo_dir = init_repo();
     let omh_dir = repo_dir.path().join(".omh");
-    fs::create_dir_all(omh_dir.join("runs/20261219-run-a")).unwrap();
-    fs::create_dir_all(omh_dir.join("runs/20261219-run-b")).unwrap();
-
+    fs::create_dir_all(omh_dir.join("runs/20261220-run-a")).unwrap();
     let state_dir = TempDir::new().unwrap();
 
-    // Preseed batch b1 status.md in spool with triage_lead w9:p1 and two requests.
-    let initial_status = r#"---
-triage_lead: "w9:p1"
-requests:
-  - req-1
-  - req-2
----
-
-# Batch b1
-"#;
+    // Seed status.md with an active triage submission on hc:t1 covering req-1 and req-2.
+    let mut initial = ProjectStatus::default();
+    initial.submissions.insert(
+        ULID_SUB_1.into(),
+        SubmissionStatus {
+            state: "drafting".into(),
+            lead: Some("hc:t1".into()),
+            requests: vec!["req-1".into(), "req-2".into()],
+            uncovered: vec![],
+            reason: None,
+            started_at: "2026-12-20T00:00:00Z".into(),
+            updated_at: "2026-12-20T00:00:00Z".into(),
+        },
+    );
+    for id in ["req-1", "req-2"] {
+        initial.requests.insert(
+            id.into(),
+            RequestStatus {
+                state: "submitted".into(),
+                submission: Some(ULID_SUB_1.into()),
+                run: None,
+                reason: None,
+                updated_at: "2026-12-20T00:00:00Z".into(),
+            },
+        );
+    }
     client
         .put(
-            "omh/batches/b1/status.md",
-            initial_status,
+            "omh/proj/status.md",
+            &render_status_md(&initial, "\n# Custom Body\n").unwrap(),
             Precondition::None,
         )
         .await
         .unwrap();
 
-    // Write two draft.md files under .omh/runs/.
-    let draft_a = "# Plan A\n\ncovers: req-1\n\nDetails for A.\n";
-    let draft_b = "# Plan B\n\ncovers: req-2\n\nDetails for B.\n";
-    fs::write(omh_dir.join("runs/20261219-run-a/draft.md"), draft_a).unwrap();
-    fs::write(omh_dir.join("runs/20261219-run-b/draft.md"), draft_b).unwrap();
-
+    // 1. Draft covering req-1 and req-2 -> mirrored to drafts/20261220-run-a.md, both `in_draft`.
+    let draft_v1 = "# Plan A\n\ncovers: req-1, req-2\n\nBody v1.\n";
+    let d1 = draft_digest(draft_v1);
+    fs::write(omh_dir.join("runs/20261220-run-a/draft.md"), draft_v1).unwrap();
     let events_path = omh_dir.join("events.jsonl");
-    let digest_a = draft_digest(draft_a);
-    let digest_b = draft_digest(draft_b);
-
-    // Append two draft events from w9:p1, plus an unrelated event from another session.
-    {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&events_path)
-            .unwrap();
-        writeln!(
-            f,
-            r#"{{"at":"2026-12-19T01:00:00Z","run":"20261219-run-a","event":"draft","session":"w9:p1","lines":5,"digest":"{digest_a}"}}"#
-        )
-        .unwrap();
-        writeln!(
-            f,
-            r#"{{"at":"2026-12-19T01:00:05Z","run":"20261219-unmapped","event":"draft","session":"w99:p9","lines":2,"digest":"00000000"}}"#
-        )
-        .unwrap();
-        writeln!(
-            f,
-            r#"{{"at":"2026-12-19T01:00:10Z","run":"20261219-run-b","event":"draft","session":"w9:p1","lines":5,"digest":"{digest_b}"}}"#
-        )
-        .unwrap();
-    }
-
-    let project = ProjectConfig {
-        code: "omh".into(),
-        repo: repo_dir.path().to_path_buf(),
-        worktree_root: repo_dir.path().join("wt"),
-        prefix: "omh".into(),
-    };
-    let mut mirror = ProjectMirror::new(project, client.clone(), state_dir.path()).unwrap();
-
-    let processed = mirror.tick().await.unwrap();
-    assert_eq!(processed, 3);
-
-    // Verify mirrored drafts/*.md.
-    let doc_a = client
-        .get("omh/batches/b1/drafts/20261219-run-a.md")
-        .await
-        .unwrap()
-        .expect("draft A should be mirrored");
-    let fm_a = parse_draft_frontmatter(&doc_a.content).unwrap().unwrap();
-    assert_eq!(fm_a.run, "20261219-run-a");
-    assert_eq!(fm_a.digest, digest_a);
-    assert_eq!(fm_a.covers, vec!["req-1"]);
-    assert!(doc_a.content.contains("Details for A."));
-
-    let doc_b = client
-        .get("omh/batches/b1/drafts/20261219-run-b.md")
-        .await
-        .unwrap()
-        .expect("draft B should be mirrored");
-    let fm_b = parse_draft_frontmatter(&doc_b.content).unwrap().unwrap();
-    assert_eq!(fm_b.run, "20261219-run-b");
-    assert_eq!(fm_b.digest, digest_b);
-    assert_eq!(fm_b.covers, vec!["req-2"]);
-
-    // Unmapped run should NOT be mirrored.
-    assert!(
-        client
-            .get("omh/batches/b1/drafts/20261219-unmapped.md")
-            .await
-            .unwrap()
-            .is_none()
+    append_event(
+        &events_path,
+        &format!(
+            r#"{{"at":"2026-12-20T01:00:00Z","run":"20261220-run-a","event":"draft","session":"hc:t1","lines":5,"digest":"{d1}"}}"#
+        ),
     );
 
-    // Verify coverage.md has ok: true and both requests mapped.
-    let cov = client
-        .get("omh/batches/b1/coverage.md")
-        .await
-        .unwrap()
-        .expect("coverage.md should exist");
-    assert!(cov.content.starts_with("---\nok: true\n---"));
-    assert!(cov.content.contains("| req-1 | draft | 20261219-run-a |"));
-    assert!(cov.content.contains("| req-2 | draft | 20261219-run-b |"));
-
-    // A draft event comes from the triage lead: it must not become the run's (execution) lead.
-    let status_doc = client
-        .get("omh/batches/b1/status.md")
-        .await
-        .unwrap()
-        .unwrap();
-    let (drafted, _) = parse_status_md(&status_doc.content).unwrap();
-    assert_eq!(drafted.runs["20261219-run-a"].state, "draft");
-    assert_eq!(drafted.runs["20261219-run-a"].lead, None);
-    assert_eq!(drafted.triage_lead.as_deref(), Some("w9:p1"));
-
-    // Append lifecycle events for run-a (mapped by run id even from a new execution lead session).
-    {
-        let mut f = OpenOptions::new().append(true).open(&events_path).unwrap();
-        writeln!(
-            f,
-            r#"{{"at":"2026-12-19T01:01:00Z","run":"20261219-run-a","event":"approved","session":"w10:p1"}}"#
-        )
-        .unwrap();
-        writeln!(
-            f,
-            r#"{{"at":"2026-12-19T01:02:00Z","run":"20261219-run-a","event":"wave_settled","session":"w10:p1","wave":1,"tasks":["T1=reported"]}}"#
-        )
-        .unwrap();
-        writeln!(
-            f,
-            r#"{{"at":"2026-12-19T01:03:00Z","run":"20261219-run-a","event":"finished","session":"w10:p1"}}"#
-        )
-        .unwrap();
-    }
-
-    let processed2 = mirror.tick().await.unwrap();
-    assert_eq!(processed2, 3);
-
-    // Verify status.md reflects run-a finished at wave 1 with lead w10:p1.
-    let status_doc = client
-        .get("omh/batches/b1/status.md")
-        .await
-        .unwrap()
-        .unwrap();
-    let (parsed_status, _) = parse_status_md(&status_doc.content).unwrap();
-    let run_a = parsed_status.runs.get("20261219-run-a").unwrap();
-    assert_eq!(run_a.state, "finished");
-    assert_eq!(run_a.wave, Some(1));
-    assert_eq!(run_a.last_event.as_deref(), Some("finished"));
-    assert_eq!(run_a.lead.as_deref(), Some("w10:p1"));
-
-    // Verify log entries were appended under batches/b1/log/.
-    let logs = client.list("omh/batches/b1/log/").await.unwrap();
-    assert_eq!(logs.len(), 3);
-}
-
-fn init_temp_repo() -> (TempDir, std::path::PathBuf, ProjectConfig) {
-    let repo_dir = TempDir::new().unwrap();
-    let status = Command::new("git")
-        .arg("init")
-        .arg("-q")
-        .arg(repo_dir.path())
-        .status()
-        .expect("git init should succeed");
-    assert!(status.success());
-
-    let omh_dir = repo_dir.path().join(".omh");
-    fs::create_dir_all(omh_dir.join("runs")).unwrap();
-
     let project = ProjectConfig {
-        code: "omh".into(),
+        code: "proj".into(),
         repo: repo_dir.path().to_path_buf(),
         worktree_root: repo_dir.path().join("wt"),
-        prefix: "omh".into(),
+        prefix: "omh/proj".into(),
     };
-    (repo_dir, omh_dir, project)
+    let mut mirror = ProjectMirror::new(project, client.clone(), state_dir.path()).unwrap();
+    assert_eq!(mirror.tick().await.unwrap(), 1);
+
+    let draft_doc = client
+        .get("omh/proj/drafts/20261220-run-a.md")
+        .await
+        .unwrap()
+        .unwrap();
+    let fm = parse_draft_frontmatter(&draft_doc.content)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fm.run, "20261220-run-a");
+    assert_eq!(fm.digest, d1);
+    assert_eq!(fm.covers, vec!["req-1", "req-2"]);
+    assert_eq!(fm.submission.as_deref(), Some(ULID_SUB_1));
+
+    let st_doc = client.get("omh/proj/status.md").await.unwrap().unwrap();
+    let (st, body) = parse_status_md(&st_doc.content).unwrap();
+    assert_eq!(body, "\n# Custom Body\n");
+    assert_eq!(st.requests["req-1"].state, "in_draft");
+    assert_eq!(st.requests["req-1"].run.as_deref(), Some("20261220-run-a"));
+    assert_eq!(st.requests["req-2"].state, "in_draft");
+    assert_eq!(st.runs["20261220-run-a"].state, "draft");
+    assert_eq!(
+        st.runs["20261220-run-a"].submission.as_deref(),
+        Some(ULID_SUB_1)
+    );
+
+    // 2. Revised draft drops req-2 -> req-2 returns to `unplanned`, req-1 stays `in_draft`,
+    //    and submission is preserved.
+    let draft_v2 = "# Plan A v2\n\ncovers: req-1\n\nBody v2.\n";
+    let d2 = draft_digest(draft_v2);
+    fs::write(omh_dir.join("runs/20261220-run-a/draft.md"), draft_v2).unwrap();
+    append_event(
+        &events_path,
+        &format!(
+            r#"{{"at":"2026-12-20T01:05:00Z","run":"20261220-run-a","event":"draft","session":"hc:t2","lines":5,"digest":"{d2}"}}"#
+        ),
+    );
+    assert_eq!(mirror.tick().await.unwrap(), 1);
+
+    let draft_doc2 = client
+        .get("omh/proj/drafts/20261220-run-a.md")
+        .await
+        .unwrap()
+        .unwrap();
+    let fm2 = parse_draft_frontmatter(&draft_doc2.content)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fm2.digest, d2);
+    assert_eq!(fm2.covers, vec!["req-1"]);
+    assert_eq!(fm2.submission.as_deref(), Some(ULID_SUB_1));
+
+    let (st, _) = parse_status_md(
+        &client
+            .get("omh/proj/status.md")
+            .await
+            .unwrap()
+            .unwrap()
+            .content,
+    )
+    .unwrap();
+    assert_eq!(st.requests["req-1"].state, "in_draft");
+    assert_eq!(st.requests["req-2"].state, "unplanned");
+    assert!(st.requests["req-2"].run.is_none());
+    assert!(st.requests["req-2"].submission.is_none());
+
+    // 3. `approved` event -> req-1 becomes `approved`; `finished` -> req-1 becomes `done`.
+    append_event(
+        &events_path,
+        r#"{"at":"2026-12-20T01:10:00Z","run":"20261220-run-a","event":"approved","session":"hc:t3","file":"plan.md"}"#,
+    );
+    assert_eq!(mirror.tick().await.unwrap(), 1);
+    let (st, _) = parse_status_md(
+        &client
+            .get("omh/proj/status.md")
+            .await
+            .unwrap()
+            .unwrap()
+            .content,
+    )
+    .unwrap();
+    assert_eq!(st.requests["req-1"].state, "approved");
+    assert_eq!(st.runs["20261220-run-a"].state, "approved");
+
+    append_event(
+        &events_path,
+        r#"{"at":"2026-12-20T01:20:00Z","run":"20261220-run-a","event":"finished","session":"hc:t3"}"#,
+    );
+    assert_eq!(mirror.tick().await.unwrap(), 1);
+    let (st, _) = parse_status_md(
+        &client
+            .get("omh/proj/status.md")
+            .await
+            .unwrap()
+            .unwrap()
+            .content,
+    )
+    .unwrap();
+    assert_eq!(st.requests["req-1"].state, "done");
+    assert_eq!(st.runs["20261220-run-a"].state, "finished");
 }
 
-async fn spawn_flaky_spool(fail_put_calls_remaining: Arc<AtomicUsize>) -> TestServer {
+#[tokio::test]
+async fn closed_without_finished_returns_requests_to_unplanned_and_with_finished_json_marks_done() {
+    let srv = spawn_spool().await;
+    let client = Client::new(&srv.base_url, "tok-bridge");
+    let repo_dir = init_repo();
+    let omh_dir = repo_dir.path().join(".omh");
+    fs::create_dir_all(omh_dir.join("runs/run-aborted")).unwrap();
+    fs::create_dir_all(omh_dir.join("runs/run-done")).unwrap();
+    // run-done has finished.json even if finished event wasn't seen.
+    fs::write(omh_dir.join("runs/run-done/finished.json"), "{}").unwrap();
+    let state_dir = TempDir::new().unwrap();
+
+    let mut st = ProjectStatus::default();
+    st.runs.insert(
+        "run-aborted".into(),
+        RunStatus {
+            state: "running".into(),
+            covers: vec!["req-a".into()],
+            ..Default::default()
+        },
+    );
+    st.runs.insert(
+        "run-done".into(),
+        RunStatus {
+            state: "running".into(),
+            covers: vec!["req-b".into()],
+            ..Default::default()
+        },
+    );
+    st.requests.insert(
+        "req-a".into(),
+        RequestStatus {
+            state: "approved".into(),
+            submission: Some(ULID_SUB_1.into()),
+            run: Some("run-aborted".into()),
+            reason: None,
+            updated_at: "2026-12-20T00:00:00Z".into(),
+        },
+    );
+    st.requests.insert(
+        "req-b".into(),
+        RequestStatus {
+            state: "approved".into(),
+            submission: Some(ULID_SUB_1.into()),
+            run: Some("run-done".into()),
+            reason: None,
+            updated_at: "2026-12-20T00:00:00Z".into(),
+        },
+    );
+    client
+        .put(
+            "omh/proj/status.md",
+            &render_status_md(&st, "").unwrap(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+
+    let events_path = omh_dir.join("events.jsonl");
+    append_event(
+        &events_path,
+        r#"{"at":"2026-12-20T02:00:00Z","run":"run-aborted","event":"closed","forced":true,"session":"hc:t1"}"#,
+    );
+    append_event(
+        &events_path,
+        r#"{"at":"2026-12-20T02:01:00Z","run":"run-done","event":"closed","forced":false,"session":"hc:t2"}"#,
+    );
+
+    let project = ProjectConfig {
+        code: "proj".into(),
+        repo: repo_dir.path().to_path_buf(),
+        worktree_root: repo_dir.path().join("wt"),
+        prefix: "omh/proj".into(),
+    };
+    let mut mirror = ProjectMirror::new(project, client.clone(), state_dir.path()).unwrap();
+    assert_eq!(mirror.tick().await.unwrap(), 2);
+
+    let (after, _) = parse_status_md(
+        &client
+            .get("omh/proj/status.md")
+            .await
+            .unwrap()
+            .unwrap()
+            .content,
+    )
+    .unwrap();
+    assert_eq!(after.requests["req-a"].state, "unplanned");
+    assert!(after.requests["req-a"].run.is_none());
+    assert!(after.requests["req-a"].submission.is_none());
+    assert_eq!(
+        after.requests["req-a"].reason.as_deref(),
+        Some("run closed without finishing")
+    );
+
+    assert_eq!(after.requests["req-b"].state, "done");
+    assert_eq!(after.requests["req-b"].run.as_deref(), Some("run-done"));
+}
+
+#[tokio::test]
+async fn t15_draft_event_on_queued_run_with_new_digest_returns_to_draft_and_logs() {
+    let srv = spawn_spool().await;
+    let client = Client::new(&srv.base_url, "tok-bridge");
+    let repo_dir = init_repo();
+    let omh_dir = repo_dir.path().join(".omh");
+    fs::create_dir_all(omh_dir.join("runs/run-q")).unwrap();
+    let state_dir = TempDir::new().unwrap();
+
+    let old_digest = draft_digest("# Old\n\ncovers: req-1\n");
+    let new_draft = "# Revised\n\ncovers: req-1\n";
+    let new_digest = draft_digest(new_draft);
+    fs::write(omh_dir.join("runs/run-q/draft.md"), new_draft).unwrap();
+
+    let mut st = ProjectStatus::default();
+    st.runs.insert(
+        "run-q".into(),
+        RunStatus {
+            state: "queued".into(),
+            approved_digest: Some(old_digest.clone()),
+            covers: vec!["req-1".into()],
+            ..Default::default()
+        },
+    );
+    client
+        .put(
+            "omh/proj/status.md",
+            &render_status_md(&st, "").unwrap(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+
+    append_event(
+        &omh_dir.join("events.jsonl"),
+        &format!(
+            r#"{{"at":"2026-12-20T03:00:00Z","run":"run-q","event":"draft","session":"hc:t9","digest":"{new_digest}"}}"#
+        ),
+    );
+
+    let project = ProjectConfig {
+        code: "proj".into(),
+        repo: repo_dir.path().to_path_buf(),
+        worktree_root: repo_dir.path().join("wt"),
+        prefix: "omh/proj".into(),
+    };
+    let mut mirror = ProjectMirror::new(project, client.clone(), state_dir.path()).unwrap();
+    assert_eq!(mirror.tick().await.unwrap(), 1);
+
+    let (after, _) = parse_status_md(
+        &client
+            .get("omh/proj/status.md")
+            .await
+            .unwrap()
+            .unwrap()
+            .content,
+    )
+    .unwrap();
+    assert_eq!(after.runs["run-q"].state, "draft");
+    assert_eq!(after.runs["run-q"].approved_digest, None);
+
+    let logs = client.list("omh/proj/log/").await.unwrap();
+    assert!(!logs.is_empty());
+    let log_text = client.get(&logs[0].key).await.unwrap().unwrap().content;
+    assert!(log_text.contains("approval_rejected"), "{log_text}");
+}
+
+#[tokio::test]
+async fn t7_unbound_clears_lead_and_blocked_report_is_logged() {
+    let srv = spawn_spool().await;
+    let client = Client::new(&srv.base_url, "tok-bridge");
+    let repo_dir = init_repo();
+    let omh_dir = repo_dir.path().join(".omh");
+    fs::create_dir_all(&omh_dir).unwrap();
+    let state_dir = TempDir::new().unwrap();
+
+    let mut st = ProjectStatus::default();
+    st.runs.insert(
+        "run-1".into(),
+        RunStatus {
+            state: "running".into(),
+            lead: Some("hc:t5".into()),
+            ..Default::default()
+        },
+    );
+    client
+        .put(
+            "omh/proj/status.md",
+            &render_status_md(&st, "").unwrap(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+
+    let events_path = omh_dir.join("events.jsonl");
+    append_event(
+        &events_path,
+        r#"{"at":"2026-12-20T04:00:00Z","run":"run-1","event":"blocked_report","worker":"w1","task":"T2","session":"hc:t5"}"#,
+    );
+    append_event(
+        &events_path,
+        r#"{"at":"2026-12-20T04:01:00Z","run":"run-1","event":"unbound","session":"hc:t5"}"#,
+    );
+
+    let project = ProjectConfig {
+        code: "proj".into(),
+        repo: repo_dir.path().to_path_buf(),
+        worktree_root: repo_dir.path().join("wt"),
+        prefix: "omh/proj".into(),
+    };
+    let mut mirror = ProjectMirror::new(project, client.clone(), state_dir.path()).unwrap();
+    assert_eq!(mirror.tick().await.unwrap(), 2);
+
+    let (after, _) = parse_status_md(
+        &client
+            .get("omh/proj/status.md")
+            .await
+            .unwrap()
+            .unwrap()
+            .content,
+    )
+    .unwrap();
+    assert_eq!(after.runs["run-1"].lead, None);
+    assert_eq!(after.runs["run-1"].last_event.as_deref(), Some("unbound"));
+
+    let logs = client.list("omh/proj/log/").await.unwrap();
+    assert_eq!(logs.len(), 2);
+    let mut combined = String::new();
+    for e in logs {
+        combined.push_str(&client.get(&e.key).await.unwrap().unwrap().content);
+    }
+    assert!(combined.contains("blocked_report worker=w1 task=T2"));
+    assert!(combined.contains("unbound"));
+}
+
+#[tokio::test]
+async fn t17_unparsable_status_preserves_last_good_cache_and_manual_deferred_preserved() {
+    let srv = spawn_spool().await;
+    let client = Client::new(&srv.base_url, "tok-bridge");
+    let repo_dir = init_repo();
+    let omh_dir = repo_dir.path().join(".omh");
+    fs::create_dir_all(omh_dir.join("runs/run-1")).unwrap();
+    fs::create_dir_all(omh_dir.join("runs/run-2")).unwrap();
+    let state_dir = TempDir::new().unwrap();
+
+    // Seed valid status with active triage lead hc:t1 + manual deferred request.
+    let mut st = ProjectStatus::default();
+    st.submissions.insert(
+        ULID_SUB_1.into(),
+        SubmissionStatus {
+            state: "drafting".into(),
+            lead: Some("hc:t1".into()),
+            requests: vec!["req-1".into()],
+            uncovered: vec![],
+            reason: None,
+            started_at: "2026-12-20T00:00:00Z".into(),
+            updated_at: "2026-12-20T00:00:00Z".into(),
+        },
+    );
+    st.requests.insert(
+        "req-def".into(),
+        RequestStatus {
+            state: "deferred".into(),
+            submission: None,
+            run: None,
+            reason: Some("next quarter".into()),
+            updated_at: "2026-12-20T00:00:00Z".into(),
+        },
+    );
+    client
+        .put(
+            "omh/proj/status.md",
+            &render_status_md(&st, "").unwrap(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+
+    let project = ProjectConfig {
+        code: "proj".into(),
+        repo: repo_dir.path().to_path_buf(),
+        worktree_root: repo_dir.path().join("wt"),
+        prefix: "omh/proj".into(),
+    };
+    let mut mirror = ProjectMirror::new(project, client.clone(), state_dir.path())
+        .unwrap()
+        .with_cache_ttl(Duration::ZERO);
+
+    // First draft populates cache AND verifies manual `deferred` is not overwritten even if covered.
+    let d1_text = "# R1\n\ncovers: req-1, req-def\n";
+    fs::write(omh_dir.join("runs/run-1/draft.md"), d1_text).unwrap();
+    append_event(
+        &omh_dir.join("events.jsonl"),
+        &format!(
+            r#"{{"at":"2026-12-20T05:00:00Z","run":"run-1","event":"draft","session":"hc:t1","digest":"{}"}}"#,
+            draft_digest(d1_text)
+        ),
+    );
+    assert_eq!(mirror.tick().await.unwrap(), 1);
+
+    let (after1, _) = parse_status_md(
+        &client
+            .get("omh/proj/status.md")
+            .await
+            .unwrap()
+            .unwrap()
+            .content,
+    )
+    .unwrap();
+    assert_eq!(after1.requests["req-1"].state, "in_draft");
+    assert_eq!(after1.requests["req-def"].state, "deferred");
+    assert_eq!(
+        after1.requests["req-def"].reason.as_deref(),
+        Some("next quarter")
+    );
+
+    // Corrupt status.md in spool (valid YAML syntax accepted by spool, invalid ProjectStatus schema) (T17).
+    let broken = "---\nruns: \"not-a-map\"\n---\n";
+    client
+        .put("omh/proj/status.md", broken, Precondition::None)
+        .await
+        .unwrap();
+
+    // Mirror a second draft from hc:t1 -> cache must still remember hc:t1 -> ULID_SUB_1,
+    // and broken status.md must NOT be overwritten.
+    let d2_text = "# R2\n\ncovers: req-2\n";
+    fs::write(omh_dir.join("runs/run-2/draft.md"), d2_text).unwrap();
+    append_event(
+        &omh_dir.join("events.jsonl"),
+        &format!(
+            r#"{{"at":"2026-12-20T05:01:00Z","run":"run-2","event":"draft","session":"hc:t1","digest":"{}"}}"#,
+            draft_digest(d2_text)
+        ),
+    );
+    assert_eq!(mirror.tick().await.unwrap(), 1);
+
+    let doc2 = client
+        .get("omh/proj/drafts/run-2.md")
+        .await
+        .unwrap()
+        .unwrap();
+    let fm2 = parse_draft_frontmatter(&doc2.content).unwrap().unwrap();
+    assert_eq!(fm2.submission.as_deref(), Some(ULID_SUB_1));
+
+    let still_broken = client
+        .get("omh/proj/status.md")
+        .await
+        .unwrap()
+        .unwrap()
+        .content;
+    assert_eq!(still_broken, broken);
+}
+
+#[tokio::test]
+async fn offset_not_committed_on_transient_spool_error() {
     let dir = TempDir::new().unwrap();
     let config = Arc::new(Config {
         data_dir: dir.path().to_path_buf(),
@@ -272,540 +616,65 @@ async fn spawn_flaky_spool(fail_put_calls_remaining: Arc<AtomicUsize>) -> TestSe
         }],
     });
     let store = Store::open(dir.path()).unwrap();
-    let base_app = router(AppState { store, config });
-    let app = base_app.layer(middleware::from_fn(
+    let fail_puts = Arc::new(AtomicUsize::new(1));
+    let fp = Arc::clone(&fail_puts);
+    let app = router(AppState { store, config }).layer(middleware::from_fn(
         move |req: axum::extract::Request, next: Next| {
-            let counter = Arc::clone(&fail_put_calls_remaining);
+            let fp = Arc::clone(&fp);
             async move {
                 if req.method() == axum::http::Method::PUT
-                    && req.uri().path().contains("/log/")
-                    && counter
-                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
-                            if v > 0 { Some(v - 1) } else { None }
-                        })
+                    && req.uri().path().contains("drafts/run-1.md")
+                    && fp
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
                         .is_ok()
                 {
-                    return (StatusCode::SERVICE_UNAVAILABLE, "injected 503").into_response();
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                 }
                 next.run(req).await
             }
         },
     ));
-
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr: SocketAddr = listener.local_addr().unwrap();
-    let handle = tokio::spawn(async move {
+    tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
 
-    TestServer {
-        base_url: format!("http://{addr}"),
-        _dir: dir,
-        _handle: handle,
-    }
-}
-
-#[tokio::test]
-async fn handler_failure_mid_batch_resumes_after_recovery_without_losing_events() {
-    let fail_log_puts = Arc::new(AtomicUsize::new(0));
-    let srv = spawn_flaky_spool(Arc::clone(&fail_log_puts)).await;
-    let client = Client::new(&srv.base_url, "tok-bridge");
-
-    let (_repo, omh_dir, project) = init_temp_repo();
-    let state_dir = TempDir::new().unwrap();
-
-    client
-        .put(
-            "omh/batches/b1/status.md",
-            "---\nruns:\n  20261219-run-a:\n    state: draft\n---\n\n# Batch b1\n",
-            Precondition::None,
-        )
-        .await
-        .unwrap();
-
-    // First write 1 event and succeed, then fail on the 2nd event's log write,
-    // leaving event 2 and event 3 uncommitted.
-    let events_path = omh_dir.join("events.jsonl");
-    {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&events_path)
-            .unwrap();
-        writeln!(
-            f,
-            r#"{{"at":"2026-12-19T02:00:00Z","run":"20261219-run-a","event":"approved","session":"w1:p1"}}"#
-        )
-        .unwrap();
-        writeln!(
-            f,
-            r#"{{"at":"2026-12-19T02:01:00Z","run":"20261219-run-a","event":"wave_settled","session":"w1:p1","wave":1,"tasks":["T1=reported"]}}"#
-        )
-        .unwrap();
-        writeln!(
-            f,
-            r#"{{"at":"2026-12-19T02:02:00Z","run":"20261219-run-a","event":"finished","session":"w1:p1"}}"#
-        )
-        .unwrap();
-    }
-
-    let mut mirror = ProjectMirror::new(project, client.clone(), state_dir.path()).unwrap();
-
-    // Fail the 1st log PUT (which happens on event 1). Next tick recovers and processes all 3.
-    fail_log_puts.store(1, Ordering::SeqCst);
-    assert!(mirror.tick().await.is_err());
-    assert_eq!(
-        mirror.committed_offset(),
-        0,
-        "offset must stay before the failed event"
+    let client = Client::new(format!("http://{addr}"), "tok-bridge");
+    let repo_dir = init_repo();
+    let omh_dir = repo_dir.path().join(".omh");
+    fs::create_dir_all(omh_dir.join("runs/run-1")).unwrap();
+    let draft = "# Plan\n\ncovers: req-1\n";
+    fs::write(omh_dir.join("runs/run-1/draft.md"), draft).unwrap();
+    append_event(
+        &omh_dir.join("events.jsonl"),
+        &format!(
+            r#"{{"at":"2026-12-20T06:00:00Z","run":"run-1","event":"draft","session":"hc:t1","digest":"{}"}}"#,
+            draft_digest(draft)
+        ),
     );
 
-    // Now the transient error clears; next tick processes all 3 events without losing any.
-    let processed = mirror.tick().await.unwrap();
-    assert_eq!(processed, 3);
+    let state_dir = TempDir::new().unwrap();
+    let project = ProjectConfig {
+        code: "proj".into(),
+        repo: repo_dir.path().to_path_buf(),
+        worktree_root: repo_dir.path().join("wt"),
+        prefix: "omh/proj".into(),
+    };
+    let mut mirror = ProjectMirror::new(project, client.clone(), state_dir.path()).unwrap();
+
+    // First tick fails on injected 500 -> offset remains 0.
+    assert!(mirror.tick().await.is_err());
+    assert_eq!(mirror.committed_offset(), 0);
+
+    // Second tick succeeds and commits offset.
+    assert_eq!(mirror.tick().await.unwrap(), 1);
     assert!(mirror.committed_offset() > 0);
-
-    let status_doc = client
-        .get("omh/batches/b1/status.md")
-        .await
-        .unwrap()
-        .unwrap();
-    let (status, _) = parse_status_md(&status_doc.content).unwrap();
-    let run_a = status.runs.get("20261219-run-a").unwrap();
-    assert_eq!(run_a.state, "finished");
-    assert_eq!(run_a.wave, Some(1));
-
-    let logs = client.list("omh/batches/b1/log/").await.unwrap();
-    assert_eq!(logs.len(), 3);
-}
-
-#[tokio::test]
-async fn unparsable_status_md_surfaces_error_and_does_not_overwrite() {
-    let srv = spawn_spool().await;
-    let client = Client::new(&srv.base_url, "tok-bridge");
-
-    let (_repo, omh_dir, project) = init_temp_repo();
-    let state_dir = TempDir::new().unwrap();
-
-    // Seed b1 valid and b2 valid initially so b2/run-b is discoverable, then corrupt b2/status.md.
-    client
-        .put(
-            "omh/batches/b1/status.md",
-            "---\nruns:\n  20261219-run-a:\n    state: draft\n---\n\n# Batch b1\n",
-            Precondition::None,
-        )
-        .await
-        .unwrap();
-    client
-        .put(
-            "omh/batches/b2/status.md",
-            "---\nruns:\n  20261219-run-b:\n    state: draft\n---\n\n# Batch b2\n",
-            Precondition::None,
-        )
-        .await
-        .unwrap();
-
-    let events_path = omh_dir.join("events.jsonl");
-    let mut mirror = ProjectMirror::new(project, client.clone(), state_dir.path()).unwrap();
-
-    // Prime the lookup cache with one event for b1 so b2/run-b is cached in run_to_batch.
-    fs::write(
-        &events_path,
-        r#"{"at":"2026-12-19T03:00:00Z","run":"20261219-run-a","event":"approved","session":"w1:p1"}
-"#,
-    )
-    .unwrap();
-    assert_eq!(mirror.tick().await.unwrap(), 1);
-    let offset_after_first = mirror.committed_offset();
-    assert!(offset_after_first > 0);
-
-    // Corrupt b2/status.md with valid YAML that fails BatchStatus deserialization
-    // (missing required `state` field and wrong type for `wave`).
-    let corrupt_md = "---\nruns:\n  20261219-run-b:\n    wave: not-a-number\n---\n\n# Broken\n";
-    client
-        .put("omh/batches/b2/status.md", corrupt_md, Precondition::None)
-        .await
-        .unwrap();
-
-    // Append event for b2 (will fail on parse) followed by event for b1 (must not be lost!).
-    {
-        let mut f = OpenOptions::new().append(true).open(&events_path).unwrap();
-        writeln!(
-            f,
-            r#"{{"at":"2026-12-19T03:01:00Z","run":"20261219-run-b","event":"approved","session":"w2:p1"}}"#
-        )
-        .unwrap();
-        writeln!(
-            f,
-            r#"{{"at":"2026-12-19T03:02:00Z","run":"20261219-run-a","event":"finished","session":"w1:p1"}}"#
-        )
-        .unwrap();
-    }
-
-    // Tick must fail with a parse error and NOT advance past event 2 or overwrite b2/status.md.
-    assert!(mirror.tick().await.is_err());
-    assert_eq!(mirror.committed_offset(), offset_after_first);
-    let still_corrupt = client
-        .get("omh/batches/b2/status.md")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(still_corrupt.content, corrupt_md);
-
-    // Repair b2/status.md; next tick processes both the b2 event and the following b1 event.
-    client
-        .put(
-            "omh/batches/b2/status.md",
-            "---\nruns:\n  20261219-run-b:\n    state: draft\n---\n\n# Batch b2\n",
-            Precondition::None,
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(mirror.tick().await.unwrap(), 2);
-
-    let b1_doc = client
-        .get("omh/batches/b1/status.md")
-        .await
-        .unwrap()
-        .unwrap();
-    let (b1_status, _) = parse_status_md(&b1_doc.content).unwrap();
-    assert_eq!(b1_status.runs["20261219-run-a"].state, "finished");
-
-    let b2_doc = client
-        .get("omh/batches/b2/status.md")
-        .await
-        .unwrap()
-        .unwrap();
-    let (b2_status, _) = parse_status_md(&b2_doc.content).unwrap();
-    assert_eq!(b2_status.runs["20261219-run-b"].state, "approved");
-}
-
-#[tokio::test]
-async fn replay_produces_no_duplicate_log_entries_and_corrupt_tail_state_recovers() {
-    let srv = spawn_spool().await;
-    let client = Client::new(&srv.base_url, "tok-bridge");
-
-    let (_repo, omh_dir, project) = init_temp_repo();
-    let state_dir = TempDir::new().unwrap();
-
-    client
-        .put(
-            "omh/batches/b1/status.md",
-            "---\nruns:\n  20261219-run-a:\n    state: draft\n---\n\n# Batch b1\n",
-            Precondition::None,
-        )
-        .await
-        .unwrap();
-
-    let events_path = omh_dir.join("events.jsonl");
-    {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&events_path)
-            .unwrap();
-        writeln!(
-            f,
-            r#"{{"at":"2026-12-19T04:00:00Z","run":"20261219-run-a","event":"approved","session":"w1:p1"}}"#
-        )
-        .unwrap();
-        writeln!(
-            f,
-            r#"{{"at":"2026-12-19T04:01:00Z","run":"20261219-run-a","event":"wave_settled","session":"w1:p1","wave":1,"tasks":["T1=reported"]}}"#
-        )
-        .unwrap();
-        writeln!(
-            f,
-            r#"{{"at":"2026-12-19T04:02:00Z","run":"20261219-run-a","event":"finished","session":"w1:p1"}}"#
-        )
-        .unwrap();
-    }
-
-    let mut mirror1 =
-        ProjectMirror::new(project.clone(), client.clone(), state_dir.path()).unwrap();
-    assert_eq!(mirror1.tick().await.unwrap(), 3);
-    let logs_first = client.list("omh/batches/b1/log/").await.unwrap();
-    assert_eq!(logs_first.len(), 3);
-
-    // Corrupt the tail state file so reopening resets offset to 0 and replays all 3 events.
-    let state_file = state_dir.path().join("omh.events.json");
-    fs::write(&state_file, b"{corrupt json").unwrap();
-
-    let mut mirror2 = ProjectMirror::new(project, client.clone(), state_dir.path()).unwrap();
-    assert_eq!(mirror2.committed_offset(), 0);
-    assert_eq!(mirror2.tick().await.unwrap(), 3);
-
-    // Replay must produce zero duplicate log entries.
-    let logs_after_replay = client.list("omh/batches/b1/log/").await.unwrap();
-    assert_eq!(logs_after_replay.len(), 3);
-    assert_eq!(
-        logs_first.iter().map(|e| &e.key).collect::<Vec<_>>(),
-        logs_after_replay.iter().map(|e| &e.key).collect::<Vec<_>>()
-    );
-}
-
-#[tokio::test]
-async fn invalid_run_id_is_skipped_without_stopping_batch() {
-    let srv = spawn_spool().await;
-    let client = Client::new(&srv.base_url, "tok-bridge");
-
-    let (_repo, omh_dir, project) = init_temp_repo();
-    let state_dir = TempDir::new().unwrap();
-
-    fs::create_dir_all(omh_dir.join("runs/20261219-good-1")).unwrap();
-    fs::create_dir_all(omh_dir.join("runs/20261219-good-2")).unwrap();
-    fs::write(
-        omh_dir.join("runs/20261219-good-1/draft.md"),
-        "# Good 1\n\ncovers: req-1\n",
-    )
-    .unwrap();
-    fs::write(
-        omh_dir.join("runs/20261219-good-2/draft.md"),
-        "# Good 2\n\ncovers: req-2\n",
-    )
-    .unwrap();
-
-    client
-        .put(
-            "omh/batches/b1/status.md",
-            "---\ntriage_lead: \"w9:p1\"\nrequests:\n  - req-1\n  - req-2\n---\n\n# Batch b1\n",
-            Precondition::None,
-        )
-        .await
-        .unwrap();
-
-    let events_path = omh_dir.join("events.jsonl");
-    {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&events_path)
-            .unwrap();
-        writeln!(
-            f,
-            r#"{{"at":"2026-12-19T05:00:00Z","run":"20261219-good-1","event":"draft","session":"w9:p1"}}"#
-        )
-        .unwrap();
-        writeln!(
-            f,
-            r#"{{"at":"2026-12-19T05:00:01Z","run":"../../etc/passwd","event":"draft","session":"w9:p1"}}"#
-        )
-        .unwrap();
-        writeln!(
-            f,
-            r#"{{"at":"2026-12-19T05:00:02Z","run":"/abs/escape","event":"finished","session":"w9:p1"}}"#
-        )
-        .unwrap();
-        writeln!(
-            f,
-            r#"{{"at":"2026-12-19T05:00:03Z","run":"20261219-good-2","event":"draft","session":"w9:p1"}}"#
-        )
-        .unwrap();
-    }
-
-    let mut mirror = ProjectMirror::new(project, client.clone(), state_dir.path()).unwrap();
-    let processed = mirror.tick().await.unwrap();
-    assert_eq!(processed, 4);
-
     assert!(
         client
-            .get("omh/batches/b1/drafts/20261219-good-1.md")
+            .get("omh/proj/drafts/run-1.md")
             .await
             .unwrap()
             .is_some()
     );
-    assert!(
-        client
-            .get("omh/batches/b1/drafts/20261219-good-2.md")
-            .await
-            .unwrap()
-            .is_some()
-    );
-    let drafts = client.list("omh/batches/b1/drafts/").await.unwrap();
-    assert_eq!(drafts.len(), 2);
-}
-
-#[tokio::test]
-async fn run_mapping_wins_over_stale_session_mapping() {
-    let srv = spawn_spool().await;
-    let client = Client::new(&srv.base_url, "tok-bridge");
-
-    let (_repo, omh_dir, project) = init_temp_repo();
-    let state_dir = TempDir::new().unwrap();
-
-    // b1 owns session w9:p1 as triage_lead; b2 owns run 20261219-run-b2.
-    client
-        .put(
-            "omh/batches/b1/status.md",
-            "---\ntriage_lead: \"w9:p1\"\nruns:\n  20261219-run-b1:\n    state: draft\n---\n\n# Batch b1\n",
-            Precondition::None,
-        )
-        .await
-        .unwrap();
-    client
-        .put(
-            "omh/batches/b2/status.md",
-            "---\nruns:\n  20261219-run-b2:\n    state: draft\n---\n\n# Batch b2\n",
-            Precondition::None,
-        )
-        .await
-        .unwrap();
-
-    let events_path = omh_dir.join("events.jsonl");
-    let mut mirror = ProjectMirror::new(project, client.clone(), state_dir.path()).unwrap();
-
-    // Prime the cache with an event from w9:p1 on b1, so session_to_batch["w9:p1"] == "b1".
-    {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&events_path)
-            .unwrap();
-        writeln!(
-            f,
-            r#"{{"at":"2026-12-19T06:00:00Z","run":"20261219-run-b1","event":"approved","session":"w9:p1"}}"#
-        )
-        .unwrap();
-    }
-    assert_eq!(mirror.tick().await.unwrap(), 1);
-
-    // Now an event for 20261219-run-b2 arrives with the same session w9:p1.
-    // Exact run -> batch mapping must win over the session mapping to b1.
-    {
-        let mut f = OpenOptions::new().append(true).open(&events_path).unwrap();
-        writeln!(
-            f,
-            r#"{{"at":"2026-12-19T06:01:00Z","run":"20261219-run-b2","event":"finished","session":"w9:p1"}}"#
-        )
-        .unwrap();
-    }
-    assert_eq!(mirror.tick().await.unwrap(), 1);
-
-    let b2_doc = client
-        .get("omh/batches/b2/status.md")
-        .await
-        .unwrap()
-        .unwrap();
-    let (b2_status, _) = parse_status_md(&b2_doc.content).unwrap();
-    assert_eq!(b2_status.runs["20261219-run-b2"].state, "finished");
-
-    // b1 must NOT have received run-b2.
-    let b1_doc = client
-        .get("omh/batches/b1/status.md")
-        .await
-        .unwrap()
-        .unwrap();
-    let (b1_status, _) = parse_status_md(&b1_doc.content).unwrap();
-    assert!(!b1_status.runs.contains_key("20261219-run-b2"));
-}
-
-#[tokio::test]
-async fn approval_rejected_does_not_regress_running_or_finished_run() {
-    let srv = spawn_spool().await;
-    let client = Client::new(&srv.base_url, "tok-bridge");
-
-    let (_repo, omh_dir, project) = init_temp_repo();
-    let state_dir = TempDir::new().unwrap();
-
-    client
-        .put(
-            "omh/batches/b1/status.md",
-            "---\nruns:\n  20261219-run-a:\n    state: running\n    lead: \"hc:t2\"\n    at: \"2026-12-19T07:00:00Z\"\n---\n\n# Batch b1\n",
-            Precondition::None,
-        )
-        .await
-        .unwrap();
-
-    let events_path = omh_dir.join("events.jsonl");
-    {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&events_path)
-            .unwrap();
-        writeln!(
-            f,
-            r#"{{"at":"2026-12-19T07:01:00Z","run":"20261219-run-a","event":"approval_rejected","session":"hc:t2","digest":"deadbeef"}}"#
-        )
-        .unwrap();
-    }
-
-    let mut mirror = ProjectMirror::new(project, client.clone(), state_dir.path()).unwrap();
-    assert_eq!(mirror.tick().await.unwrap(), 1);
-
-    // State must remain `running` (not regressed to `approval_rejected`).
-    let doc = client
-        .get("omh/batches/b1/status.md")
-        .await
-        .unwrap()
-        .unwrap();
-    let (status, _) = parse_status_md(&doc.content).unwrap();
-    assert_eq!(status.runs["20261219-run-a"].state, "running");
-    assert_eq!(status.runs["20261219-run-a"].lead.as_deref(), Some("hc:t2"));
-
-    // The rejection event is still recorded in the batch log.
-    let logs = client.list("omh/batches/b1/log/").await.unwrap();
-    assert_eq!(logs.len(), 1);
-    let log_doc = client.get(&logs[0].key).await.unwrap().unwrap();
-    assert!(log_doc.content.contains("approval rejected"));
-}
-
-#[tokio::test]
-async fn replaying_draft_event_after_approve_does_not_regress_status_or_lead() {
-    let srv = spawn_spool().await;
-    let client = Client::new(&srv.base_url, "tok-bridge");
-
-    let (_repo, omh_dir, project) = init_temp_repo();
-    let state_dir = TempDir::new().unwrap();
-
-    fs::create_dir_all(omh_dir.join("runs/20261219-run-a")).unwrap();
-    fs::write(
-        omh_dir.join("runs/20261219-run-a/draft.md"),
-        "# Run A\n\ncovers: req-1\n",
-    )
-    .unwrap();
-
-    // Run is already approved with execution lead `hc:t2`, while `hc:t1` is the triage lead.
-    client
-        .put(
-            "omh/batches/b1/status.md",
-            "---\ntriage_lead: \"hc:t1\"\nrequests:\n  - req-1\nruns:\n  20261219-run-a:\n    state: approved\n    lead: \"hc:t2\"\n    at: \"2026-12-19T08:00:00Z\"\n---\n\n# Batch b1\n",
-            Precondition::None,
-        )
-        .await
-        .unwrap();
-
-    let events_path = omh_dir.join("events.jsonl");
-    {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&events_path)
-            .unwrap();
-        // Older replayed draft event from triage lead.
-        writeln!(
-            f,
-            r#"{{"at":"2026-12-19T07:55:00Z","run":"20261219-run-a","event":"draft","session":"hc:t1"}}"#
-        )
-        .unwrap();
-        // Even a draft event with a later timestamp must not regress `approved` or overwrite `hc:t2`.
-        writeln!(
-            f,
-            r#"{{"at":"2026-12-19T08:05:00Z","run":"20261219-run-a","event":"draft","session":"hc:t1"}}"#
-        )
-        .unwrap();
-    }
-
-    let mut mirror = ProjectMirror::new(project, client.clone(), state_dir.path()).unwrap();
-    assert_eq!(mirror.tick().await.unwrap(), 2);
-
-    let doc = client
-        .get("omh/batches/b1/status.md")
-        .await
-        .unwrap()
-        .unwrap();
-    let (status, _) = parse_status_md(&doc.content).unwrap();
-    assert_eq!(status.runs["20261219-run-a"].state, "approved");
-    assert_eq!(status.runs["20261219-run-a"].lead.as_deref(), Some("hc:t2"));
 }

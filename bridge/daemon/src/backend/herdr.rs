@@ -82,6 +82,18 @@ fn sanitize_herdr_agent_name(name: &str) -> String {
     out
 }
 
+/// The herdr agent name a lead with these labels was started under. Must
+/// mirror the names `intent` passes to `start_lead`: `triage-<submission>`,
+/// `revise-<run>`, and `<run>` for the execution lead.
+fn expected_agent_name(labels: &BTreeMap<String, String>) -> Option<String> {
+    let base = match labels.get("role").map(String::as_str) {
+        Some("triage") => format!("triage-{}", labels.get("submission")?),
+        Some("revise") => format!("revise-{}", labels.get("run")?),
+        _ => labels.get("run")?.clone(),
+    };
+    Some(sanitize_herdr_agent_name(&base))
+}
+
 impl Backend for HerdrBackend {
     fn name(&self) -> &'static str {
         "herdr"
@@ -229,12 +241,14 @@ impl Backend for HerdrBackend {
         labels: &'a BTreeMap<String, String>,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, BackendError>> + Send + 'a>> {
         Box::pin(async move {
+            // herdr agents carry no labels and their names hold no project, so a
+            // lookup that does not name one lead (orphan sweeps) cannot be scoped:
+            // match nothing rather than every `omh-*` agent of every project.
+            let Some(target) = expected_agent_name(labels) else {
+                return Ok(Vec::new());
+            };
             let args = vec!["agent".to_owned(), "list".to_owned()];
             let json = self.herdr_json(&args).await?;
-            let expected_name = labels
-                .get("run")
-                .or_else(|| labels.get("batch"))
-                .map(|v| sanitize_herdr_agent_name(v));
 
             let agents = json
                 .get("result")
@@ -246,15 +260,55 @@ impl Backend for HerdrBackend {
             let mut out = Vec::new();
             for agent in agents {
                 let name = agent.get("name").and_then(Value::as_str).unwrap_or("");
-                let matches = match &expected_name {
-                    Some(target) => name == target,
-                    None => name.starts_with("omh-"),
-                };
-                if matches && let Some(pane) = agent.get("pane_id").and_then(Value::as_str) {
+                if name == target
+                    && let Some(pane) = agent.get("pane_id").and_then(Value::as_str)
+                {
                     out.push(pane.to_owned());
                 }
             }
             Ok(out)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn labels(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn expected_name_matches_started_name_per_role() {
+        let sub = "01JFZ8M4V9Q2C7T5R3N1K6W8XA";
+        let triage = labels(&[("role", "triage"), ("submission", sub)]);
+        assert_eq!(
+            expected_agent_name(&triage).unwrap(),
+            sanitize_herdr_agent_name(&format!("triage-{sub}"))
+        );
+
+        let revise = labels(&[("role", "revise"), ("run", "20261221-x"), ("intent", sub)]);
+        assert_eq!(
+            expected_agent_name(&revise).unwrap(),
+            sanitize_herdr_agent_name("revise-20261221-x")
+        );
+
+        let exec = labels(&[("role", "exec"), ("run", "20261221-x")]);
+        assert_eq!(
+            expected_agent_name(&exec).unwrap(),
+            sanitize_herdr_agent_name("20261221-x")
+        );
+        assert_ne!(expected_agent_name(&revise), expected_agent_name(&exec));
+
+        // Orphan sweeps carry only bridge/project/role: they must not match anything.
+        assert_eq!(expected_agent_name(&labels(&[("bridge", "omh")])), None);
+        let sweep = labels(&[("bridge", "omh"), ("project", "p"), ("role", "triage")]);
+        assert_eq!(expected_agent_name(&sweep), None);
+        let sweep = labels(&[("bridge", "omh"), ("project", "p"), ("role", "revise")]);
+        assert_eq!(expected_agent_name(&sweep), None);
     }
 }

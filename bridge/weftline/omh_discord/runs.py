@@ -11,7 +11,7 @@ import logging
 import re
 import time
 from collections import OrderedDict, deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -41,9 +41,7 @@ SOFTWARE = "omh-discord"
 
 _TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
 _MAX_QUEUED_ITEMS = 128
-_BACKGROUND_TAG_LOOKALIKE = re.compile(r"<(?=\s*/?\s*background)", re.IGNORECASE)
 
-type Background = Callable[[Mapping[str, Any]], Awaitable[Mapping[str, str]]]
 type _RawEvent = dict[str, Any]
 type _TerminalEvent = Completed | Failed | Cancelled
 
@@ -59,6 +57,8 @@ class RunRequest:
     when_busy: Literal["reject", "queue"] = "reject"
     # The caller sends this again after Unavailable, with the same content.
     retried: bool = False
+    # Optional custom request_id namespace (e.g. `side-<ulid>` for side runs).
+    request_id: str | None = None
 
 
 class Busy(Exception):
@@ -70,7 +70,9 @@ class AlreadyHandled(Exception):
 
 
 class Unavailable(Exception):
-    pass
+    def __init__(self, message: str = "", *, code: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,33 +97,6 @@ def _refusal_code(text: Any) -> str | None:
     if isinstance(code, str) and re.fullmatch(r"[a-z_]{1,40}", code):
         return code
     return "refused"
-
-
-def _unprefix_context(raw: Any, plugin: str | None) -> dict[str, Any]:
-    """Strip the plugin prefix from hook context keys."""
-    if not isinstance(raw, Mapping):
-        return {}
-    result: dict[str, Any] = {}
-    if plugin:
-        prefix = f"{plugin}."
-        for key, value in raw.items():
-            if isinstance(key, str) and key.startswith(prefix):
-                short = key[len(prefix) :]
-                if short:
-                    result[short] = value
-        return result
-    # Before initialize returns, self._client.plugin is None; split at the first dot.
-    for key, value in raw.items():
-        if isinstance(key, str):
-            namespace, sep, short = key.partition(".")
-            if sep and namespace and short:
-                result[short] = value
-    return result
-
-
-def _sanitize_background(text: str) -> str:
-    """Neutralise <background> look-alikes and drop NUL bytes."""
-    return _BACKGROUND_TAG_LOOKALIKE.sub("&lt;", text.replace("\x00", ""))
 
 
 class _RunState:
@@ -394,7 +369,6 @@ class WeftlineRuns:
         on_recovered: Callable[[PendingRun, RunHandle], Awaitable[None]],
         on_fatal: Callable[[Exception], None],
         *,
-        background: Background | None = None,
         connect_timeout: float = 10.0,
         request_timeout: float = 10.0,
         initial_backoff: float = 0.5,
@@ -409,7 +383,6 @@ class WeftlineRuns:
         self._pending = pending
         self._on_recovered = on_recovered
         self._on_fatal = on_fatal
-        self._background = background
         self._connect_timeout = connect_timeout
         self._request_timeout = request_timeout
         self._early_buffer_max_runs = early_buffer_max_runs
@@ -422,9 +395,9 @@ class WeftlineRuns:
             url,
             token,
             SOFTWARE,
-            hooks=("run.before",) if background is not None else (),
+            hooks=(),
             on_event=self._on_event,
-            on_hook=self._on_hook if background is not None else None,
+            on_hook=None,
             on_ready=self._on_ready,
             initial_backoff=initial_backoff,
             max_backoff=max_backoff,
@@ -533,34 +506,6 @@ class WeftlineRuns:
         if not state.is_terminal:
             self._live_runs[run_id] = state
         return state
-
-    async def _on_hook(self, params: dict[str, Any]) -> dict[str, Any]:
-        """Answer run.before mutate hooks with sanitized background blocks."""
-        if (
-            self._background is None
-            or params.get("point") != "run.before"
-            or params.get("mode") != "mutate"
-        ):
-            return {"action": "continue"}
-
-        context = _unprefix_context(params.get("context"), self._client.plugin)
-        try:
-            blocks = await self._background(context)
-            items = [
-                {"name": name, "text": clean}
-                for name, text in blocks.items()
-                if (clean := _sanitize_background(text)).strip()
-            ]
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            # Log only the exception type: its text may quote member messages.
-            logger.warning("Background hook failed: %s", type(exc).__name__)
-            return {"action": "continue"}
-
-        if not items:
-            return {"action": "continue"}
-        return {"action": "modify", "data": {"background": items}}
 
     async def _on_event(self, event: _RawEvent) -> None:
         """Route one event without awaiting anything."""
@@ -781,7 +726,7 @@ class WeftlineRuns:
                 if exc.code == "busy":
                     raise Busy from exc
                 logger.warning("Weftline refused run.start: code=%s", exc.code)
-                raise Unavailable(exc.code) from exc
+                raise Unavailable(exc.code, code=exc.code) from exc
             except (ConnectionLost, TimeoutError) as exc:
                 last_error = exc
                 if self._closing or self._fatal is not None:
@@ -847,7 +792,7 @@ class WeftlineRuns:
         params = {
             "agent": self._agent,
             "session": request.session,
-            "request_id": f"message-{request.message_id}",
+            "request_id": request.request_id or f"message-{request.message_id}",
             "input": [{"type": "text", "text": request.text}],
             "context": dict(request.context),
             "metadata": dict(request.metadata),
@@ -856,7 +801,7 @@ class WeftlineRuns:
 
         try:
             run_id, started_before = await self._request_start(
-                params, sent_before=request.retried and known is not None
+                params, sent_before=request.retried
             )
         except Exception:
             # The caller reports this to Discord and gets no handle to finish, so

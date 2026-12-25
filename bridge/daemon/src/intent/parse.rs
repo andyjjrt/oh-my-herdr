@@ -1,42 +1,18 @@
-//! Intent YAML frontmatter parsing, kind whitelisting, and strict ID/digest/path validation.
+//! Intent YAML frontmatter parsing, kind whitelisting, and strict ID/digest/path validation (v2).
 
-use serde::Deserialize;
+use std::collections::BTreeSet;
+
+use yaml_serde::Value;
 
 use crate::mirror::status::split_frontmatter;
 
 /// Whitelisted and validated intent actions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValidatedIntent {
-    Triage {
-        requests: Vec<String>,
-    },
-    Revise {
-        run: String,
-        feedback: String,
-    },
-    Approve {
-        run: String,
-        digest: String,
-    },
-    Cancel {
-        /// `Some(run)` cancels a single run; `None` cancels the entire batch.
-        run: Option<String>,
-    },
-}
-
-#[derive(Debug, Deserialize)]
-struct RawIntent {
-    kind: String,
-    #[serde(default)]
-    requests: Option<Vec<String>>,
-    #[serde(default)]
-    run: Option<String>,
-    #[serde(default)]
-    digest: Option<String>,
-    #[serde(default)]
-    feedback: Option<String>,
-    #[serde(default)]
-    batch: Option<String>,
+    Triage { requests: Vec<String> },
+    Revise { run: String, feedback: String },
+    Approve { run: String, digest: String },
+    Cancel { run: String },
 }
 
 /// Validate and normalize a 26-character Crockford Base32 ULID.
@@ -88,8 +64,8 @@ fn crockford_val(b: u8) -> Option<u8> {
     }
 }
 
-/// Validate an identifier (`batch`, `run`, `request` id) against `^[A-Za-z0-9._-]{1,80}$`
-/// (rejecting `.` and `..`).
+/// Validate an identifier (`project`, `run`, `request`, feedback path segment) against
+/// `^[A-Za-z0-9._-]{1,80}$` (rejecting `.` and `..`).
 #[must_use]
 pub fn is_valid_id(s: &str) -> bool {
     !s.is_empty()
@@ -108,13 +84,13 @@ pub fn is_valid_digest(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
-/// Validate that `feedback_key` lives strictly under the same batch's `feedback/` prefix.
+/// Validate that `feedback_key` lives strictly under `{project_prefix}/feedback/`.
 #[must_use]
-pub fn is_valid_feedback_key(project_prefix: &str, batch: &str, feedback_key: &str) -> bool {
+pub fn is_valid_feedback_key(project_prefix: &str, feedback_key: &str) -> bool {
     let expected_prefix = if project_prefix.is_empty() {
-        format!("batches/{batch}/feedback/")
+        "feedback/".to_owned()
     } else {
-        format!("{project_prefix}/batches/{batch}/feedback/")
+        format!("{project_prefix}/feedback/")
     };
     let Some(rest) = feedback_key.strip_prefix(&expected_prefix) else {
         return false;
@@ -125,84 +101,115 @@ pub fn is_valid_feedback_key(project_prefix: &str, batch: &str, feedback_key: &s
     rest.split('/').all(is_valid_id)
 }
 
-/// Parse and validate an intent markdown document for `(project_prefix, batch)`.
-pub fn parse_intent(
-    md: &str,
-    project_prefix: &str,
-    batch: &str,
-) -> Result<ValidatedIntent, String> {
-    if !is_valid_id(batch) {
-        return Err(format!("invalid batch id '{batch}'"));
+fn get_strict_str<'a>(map: &'a yaml_serde::Mapping, key: &str) -> Result<Option<&'a str>, String> {
+    let Some(val) = map.get(Value::String(key.to_owned())) else {
+        return Ok(None);
+    };
+    match val {
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(s.as_str())),
+        _ => Err(format!("field '{key}' must be a YAML string")),
     }
+}
 
+fn get_strict_str_list(
+    map: &yaml_serde::Mapping,
+    key: &str,
+) -> Result<Option<Vec<String>>, String> {
+    let Some(val) = map.get(Value::String(key.to_owned())) else {
+        return Ok(None);
+    };
+    match val {
+        Value::Null => Ok(None),
+        Value::Sequence(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Value::String(s) => out.push(s.clone()),
+                    _ => {
+                        return Err(format!("field '{key}' must contain only YAML strings"));
+                    }
+                }
+            }
+            Ok(Some(out))
+        }
+        _ => Err(format!("field '{key}' must be a YAML list of strings")),
+    }
+}
+
+/// Parse and validate a v2 intent markdown document for `project_prefix`.
+pub fn parse_intent(md: &str, project_prefix: &str) -> Result<ValidatedIntent, String> {
     let Some((yaml, _body)) = split_frontmatter(md) else {
         return Err("intent file is missing YAML frontmatter".into());
     };
-    let raw: RawIntent =
+    let doc: Value =
         yaml_serde::from_str(yaml).map_err(|e| format!("invalid intent frontmatter YAML: {e}"))?;
+    let map = doc
+        .as_mapping()
+        .ok_or_else(|| "intent frontmatter must be a YAML mapping".to_owned())?;
 
-    if let Some(ref declared_batch) = raw.batch
-        && declared_batch != batch
-    {
-        return Err(format!(
-            "intent batch '{declared_batch}' does not match path batch '{batch}'"
-        ));
-    }
+    let kind = get_strict_str(map, "kind")?
+        .ok_or_else(|| "intent frontmatter missing 'kind'".to_owned())?;
 
-    match raw.kind.as_str() {
+    match kind {
         "triage" => {
-            let requests = raw
-                .requests
+            let raw_requests = get_strict_str_list(map, "requests")?
                 .ok_or_else(|| "triage intent missing 'requests' list".to_owned())?;
-            if requests.is_empty() {
+            if raw_requests.is_empty() {
                 return Err("triage intent 'requests' list must not be empty".into());
             }
-            for req in &requests {
-                if !is_valid_id(req) {
+            let mut deduped = Vec::with_capacity(raw_requests.len());
+            let mut seen = BTreeSet::new();
+            for req in raw_requests {
+                if !is_valid_id(&req) {
                     return Err(format!("invalid request id '{req}'"));
                 }
+                if seen.insert(req.clone()) {
+                    deduped.push(req);
+                }
             }
-            Ok(ValidatedIntent::Triage { requests })
+            Ok(ValidatedIntent::Triage { requests: deduped })
         }
         "revise" => {
-            let run = raw
-                .run
-                .ok_or_else(|| "revise intent missing 'run'".to_owned())?;
+            let run = get_strict_str(map, "run")?
+                .ok_or_else(|| "revise intent missing 'run'".to_owned())?
+                .to_owned();
             if !is_valid_id(&run) {
                 return Err(format!("invalid run id '{run}'"));
             }
-            let feedback = raw
-                .feedback
-                .ok_or_else(|| "revise intent missing 'feedback' key".to_owned())?;
-            if !is_valid_feedback_key(project_prefix, batch, &feedback) {
+            let feedback = get_strict_str(map, "feedback")?
+                .ok_or_else(|| "revise intent missing 'feedback' key".to_owned())?
+                .to_owned();
+            if !is_valid_feedback_key(project_prefix, &feedback) {
                 return Err(format!(
-                    "feedback key '{feedback}' must be under batch '{batch}' feedback/"
+                    "feedback key '{feedback}' must be under '{project_prefix}/feedback/'"
                 ));
             }
             Ok(ValidatedIntent::Revise { run, feedback })
         }
         "approve" => {
-            let run = raw
-                .run
-                .ok_or_else(|| "approve intent missing 'run'".to_owned())?;
+            let run = get_strict_str(map, "run")?
+                .ok_or_else(|| "approve intent missing 'run'".to_owned())?
+                .to_owned();
             if !is_valid_id(&run) {
                 return Err(format!("invalid run id '{run}'"));
             }
-            let digest = raw
-                .digest
-                .ok_or_else(|| "approve intent missing 'digest'".to_owned())?;
+            let digest = get_strict_str(map, "digest")?
+                .ok_or_else(|| "approve intent missing 'digest'".to_owned())?
+                .to_owned();
             if !is_valid_digest(&digest) {
                 return Err(format!("invalid digest '{digest}'"));
             }
             Ok(ValidatedIntent::Approve { run, digest })
         }
         "cancel" => {
-            if let Some(ref run) = raw.run
-                && !is_valid_id(run)
-            {
+            let run = get_strict_str(map, "run")?
+                .ok_or_else(|| "cancel intent missing required 'run'".to_owned())?
+                .to_owned();
+            if !is_valid_id(&run) {
                 return Err(format!("invalid run id '{run}'"));
             }
-            Ok(ValidatedIntent::Cancel { run: raw.run })
+            Ok(ValidatedIntent::Cancel { run })
         }
         other => Err(format!("intent kind '{other}' is not whitelisted")),
     }
@@ -213,24 +220,59 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validates_whitelisted_kinds_and_rejects_others() {
-        let triage = "---\nkind: triage\nrequests: [req-1, req-2]\n---\nignored body\n";
+    fn validates_whitelisted_kinds_dedups_triage_and_rejects_others() {
+        let triage = "---\nkind: triage\nrequests: [req-1, req-2, req-1]\nrequester_session: discord/1:2:3\n---\nignored body\n";
         assert_eq!(
-            parse_intent(triage, "omh", "b1").unwrap(),
+            parse_intent(triage, "omh/proj").unwrap(),
             ValidatedIntent::Triage {
                 requests: vec!["req-1".into(), "req-2".into()],
             }
         );
 
-        let evil = "---\nkind: exec_shell\n---\n";
-        assert!(parse_intent(evil, "omh", "b1").is_err());
+        let revise = "---\nkind: revise\nrun: r1\nfeedback: omh/proj/feedback/r1-01J.md\n---\n";
+        assert_eq!(
+            parse_intent(revise, "omh/proj").unwrap(),
+            ValidatedIntent::Revise {
+                run: "r1".into(),
+                feedback: "omh/proj/feedback/r1-01J.md".into(),
+            }
+        );
 
-        let bad_feedback =
-            "---\nkind: revise\nrun: r1\nfeedback: omh/batches/b2/feedback/01.md\n---\n";
-        assert!(parse_intent(bad_feedback, "omh", "b1").is_err());
+        let approve = "---\nkind: approve\nrun: r1\ndigest: \"12345678\"\n---\n";
+        assert_eq!(
+            parse_intent(approve, "omh/proj").unwrap(),
+            ValidatedIntent::Approve {
+                run: "r1".into(),
+                digest: "12345678".into(),
+            }
+        );
+
+        let cancel = "---\nkind: cancel\nrun: r1\n---\n";
+        assert_eq!(
+            parse_intent(cancel, "omh/proj").unwrap(),
+            ValidatedIntent::Cancel { run: "r1".into() }
+        );
+
+        // Cancel without run is rejected in v2.
+        let cancel_no_run = "---\nkind: cancel\n---\n";
+        assert!(parse_intent(cancel_no_run, "omh/proj").is_err());
+
+        // Unquoted numeric digest is rejected by strict YAML typing.
+        let unquoted_digest = "---\nkind: approve\nrun: r1\ndigest: 12345678\n---\n";
+        assert!(parse_intent(unquoted_digest, "omh/proj").is_err());
+
+        let evil = "---\nkind: exec_shell\n---\n";
+        assert!(parse_intent(evil, "omh/proj").is_err());
+
+        let bad_feedback = "---\nkind: revise\nrun: r1\nfeedback: omh/other/feedback/01.md\n---\n";
+        assert!(parse_intent(bad_feedback, "omh/proj").is_err());
+
+        let escape_feedback =
+            "---\nkind: revise\nrun: r1\nfeedback: omh/proj/feedback/../x.md\n---\n";
+        assert!(parse_intent(escape_feedback, "omh/proj").is_err());
 
         let bad_digest = "---\nkind: approve\nrun: r1\ndigest: NOTHEX!!\n---\n";
-        assert!(parse_intent(bad_digest, "omh", "b1").is_err());
+        assert!(parse_intent(bad_digest, "omh/proj").is_err());
     }
 
     #[test]
@@ -243,7 +285,6 @@ mod tests {
             normalize_ulid("01ARZ3NDEKTSV4RRFFQ69G5FAV").as_deref(),
             Some("01ARZ3NDEKTSV4RRFFQ69G5FAV")
         );
-        // Verify 48-bit millisecond timestamp decoding.
         assert_eq!(
             ulid_timestamp_ms("01ARZ3NDEKTSV4RRFFQ69G5FAV"),
             Some(1_469_922_850_259)
@@ -254,13 +295,12 @@ mod tests {
             ulid_timestamp_ms("7ZZZZZZZZZ0000000000000000"),
             Some((1u64 << 48) - 1)
         );
-        // Reject non-ULIDs: README, too short, excluded letters I/L/O/U, first char > 7.
         assert_eq!(normalize_ulid("README"), None);
         assert_eq!(normalize_ulid("01AAA"), None);
-        assert_eq!(normalize_ulid("01ARZ3NDEKTSV4RRFFQ69G5FAI"), None); // I
-        assert_eq!(normalize_ulid("01ARZ3NDEKTSV4RRFFQ69G5FAL"), None); // L
-        assert_eq!(normalize_ulid("01ARZ3NDEKTSV4RRFFQ69G5FAO"), None); // O
-        assert_eq!(normalize_ulid("01ARZ3NDEKTSV4RRFFQ69G5FAU"), None); // U
-        assert_eq!(normalize_ulid("81ARZ3NDEKTSV4RRFFQ69G5FAV"), None); // first > 7
+        assert_eq!(normalize_ulid("01ARZ3NDEKTSV4RRFFQ69G5FAI"), None);
+        assert_eq!(normalize_ulid("01ARZ3NDEKTSV4RRFFQ69G5FAL"), None);
+        assert_eq!(normalize_ulid("01ARZ3NDEKTSV4RRFFQ69G5FAO"), None);
+        assert_eq!(normalize_ulid("01ARZ3NDEKTSV4RRFFQ69G5FAU"), None);
+        assert_eq!(normalize_ulid("81ARZ3NDEKTSV4RRFFQ69G5FAV"), None);
     }
 }

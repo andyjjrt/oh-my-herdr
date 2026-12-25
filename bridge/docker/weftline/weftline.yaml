@@ -1,8 +1,9 @@
-# weftline core in the omh-weftline image. The image's entrypoint starts the scribe tool server and
-# the Discord front end beside core on loopback; it sets SCRIBE_TOKEN and DISCORD_PLUGIN_TOKEN when
-# they are not given, and SCRIBE_PROJECTS from DISCORD_PROJECTS.
+# weftline core in the omh-weftline image. The image's entrypoint starts weftline core and the
+# merged Discord + scribe plugin (omh_discord) as two processes in the container; the plugin's
+# loopback MCP server is at http://127.0.0.1:8790/mcp. It sets SCRIBE_TOKEN and
+# DISCORD_PLUGIN_TOKEN when they are not given.
 # To use your own config, mount a directory over /etc/weftline; keep the scribe tool server
-# (http://127.0.0.1:8790/mcp), the discord plugin, and the discord agent's binds and hook.
+# (http://127.0.0.1:8790/mcp), the discord plugin, and the discord agent's binds.
 server:
   listen: 0.0.0.0:8787
   database: /data/weftline.sqlite
@@ -14,15 +15,17 @@ models:
     model: ${LLM_DEFAULT_MODEL}
 
 plugins:
-  # The Discord front end (omh_discord). Its sessions are `discord/<guild>:<channel>:<user>`; it
-  # puts the channel's project into each run's context and posts the bridge's news itself.
+  # The merged Discord front end + scribe plugin (omh_discord). Its sessions are
+  # `discord/<guild>:<channel>:<user>`; it binds channels to projects through /settings, puts the
+  # channel's project into each run's context and watches spool for drafts, submissions and
+  # project registrations itself.
   discord:
     token: ${DISCORD_PLUGIN_TOKEN}
-    allow: [trigger, subscribe, "hook:run.before"]
+    allow: [trigger, subscribe]
     agents: [discord]
 
 tools:
-  # scribe.py, started by the entrypoint on loopback.
+  # The loopback MCP server inside the merged plugin (mcp_server.py).
   scribe:
     url: http://127.0.0.1:8790/mcp
     token: ${SCRIBE_TOKEN}
@@ -30,7 +33,7 @@ tools:
 agents:
   # The Discord front end's agent. Every scribe tool gets the session and the channel's project from
   # the bot (`bind`), so the model can choose neither. Approving and cancelling are not tools here:
-  # only the buttons on a run's card file them (omh_discord/bot.py), so nothing the model reads can.
+  # only the buttons on a draft's card file them (omh_discord/bot.py), so nothing the model reads can.
   discord:
     model: main
     prompt: prompts/discord.md
@@ -45,12 +48,12 @@ agents:
         bind:
           session_id: core.session_id
           project: discord.project
-      scribe.batch_open:
+      scribe.plan_submit:
         replay: unsafe
         bind:
           session_id: core.session_id
           project: discord.project
-      scribe.batch_status:
+      scribe.project_status:
         replay: safe
         bind:
           session_id: core.session_id
@@ -60,9 +63,3 @@ agents:
         bind:
           session_id: core.session_id
           project: discord.project
-    hooks:
-      - plugin: discord
-        point: run.before
-        mode: mutate
-        timeout: 5s
-        on_failure: continue

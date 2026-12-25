@@ -1,6 +1,6 @@
 """What members see while the model uses tools.
 
-Ported from andyjjrt/rosetta (rosetta/chat/steps.py) with the scribe tools. Every tool the
+Ported from andyjjrt/rosetta (rosetta/chat/steps.py) with the v2 scribe tools. Every tool the
 `discord` agent has in docker/weftline/weftline.yaml needs a label here (tests check it).
 """
 
@@ -14,27 +14,17 @@ from typing import Any, Final
 TOOL_LABELS: Final[dict[str, str | None]] = {
     "scribe.request_add": "📝 Filing a request",
     "scribe.request_list": "📋 Listing requests",
-    "scribe.batch_open": "📦 Opening a batch",
-    "scribe.batch_status": "🔎 Checking the batch",
+    "scribe.plan_submit": "📦 Submitting plan",
+    "scribe.project_status": "🔎 Checking project status",
     "scribe.run_revise": "✏️ Asking for changes",
-    "scribe.run_approve": "✅ Approving the plan",
-    "scribe.batch_cancel": "🛑 Cancelling",
 }
 # The arguments that tell members what a step is about; the first one present is
 # shown. Everything else stays hidden, above all the IDs that the bot fills in.
 TOOL_DETAILS: Final[dict[str, tuple[str, ...]]] = {
     "scribe.request_add": ("title",),
-    "scribe.batch_status": ("batch",),
     "scribe.run_revise": ("run",),
-    "scribe.run_approve": ("run",),
-    "scribe.batch_cancel": ("run", "batch"),
 }
-# What these change stays in the finished answer in full: approving starts a lead that writes code,
-# and a quoted message could have talked the model into it, so the member must notice.
-KEPT_DETAILS: Final[dict[str, tuple[str, ...]]] = {
-    "scribe.run_approve": ("batch", "run", "digest"),
-    "scribe.batch_cancel": ("batch", "run"),
-}
+KEPT_DETAILS: Final[dict[str, tuple[str, ...]]] = {}
 _OTHER_TOOL: Final = "🔧 Using a tool"
 _MAX_LINES: Final = 6
 _DETAIL_LIMIT: Final = 80

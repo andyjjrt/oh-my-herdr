@@ -126,23 +126,23 @@ def write_draft(run: str, markdown: str) -> None:
 
 
 def triage(prompt: str) -> None:
-    batch = re.search(rf"batches/({ID})/", prompt)
     requests = re.findall(rf"requests/({ID})\.md", prompt)
-    if not batch or not requests:
+    if not requests:
         log(f"triage prompt not understood: {prompt!r}")
         return
-    b = batch.group(1)
-    run = f"{datetime.now().strftime('%Y%m%d')}-fake-{b}-{requests[0]}"
-    md = f"# Fake plan for batch {b}\n\ncovers: {', '.join(requests)}\n\nowns: src/{b}\n\nOne task per request.\n"
+    run = f"{datetime.now().strftime('%Y%m%d')}-fake-{requests[0]}"
+    md = f"# Fake plan for {requests[0]}\n\ncovers: {', '.join(requests)}\n\nowns: src/{requests[0]}\n\nOne task per request.\n"
     write_draft(run, md)
 
 
 def revise(prompt: str) -> None:
-    m = re.search(rf"run ({ID}) 的 draft", prompt)
-    if not m:
-        log(f"revise prompt not understood: {prompt!r}")
-        return
-    run = m.group(1)
+    run = os.environ.get("OMH_RUN", "").strip()
+    if not run:
+        m = re.search(rf"run ({ID})", prompt)
+        if not m:
+            log(f"revise prompt not understood: {prompt!r}")
+            return
+        run = m.group(1)
     path = os.path.join(run_dir(run), "draft.md")
     if not os.path.exists(path):
         log(f"revise: no draft for {run}")
@@ -212,9 +212,9 @@ def main() -> None:
         m = re.match(rf"/omh close ({ID})", prompt)
         if m:
             close(m.group(1))
-        elif "triage intent" in prompt:
+        elif "requests/" in prompt and "omh_status draft" in prompt:
             triage(prompt)
-        elif "/ulw" in prompt and "修改 run" in prompt:
+        elif "/ulw" in prompt and "OMH_RUN" in prompt:
             revise(prompt)
         else:
             log("prompt ignored")

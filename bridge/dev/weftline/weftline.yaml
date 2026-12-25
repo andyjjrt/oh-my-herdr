@@ -1,6 +1,6 @@
 # weftline core for `make devdep`, inside the container (see ../../Makefile).
-# Values come from ../../.env. The scribe tool server and the Discord front end
-# (../../weftline/) run on the host: `make plugin-scribe` and `make plugin-discord`.
+# Values come from ../../.env. The merged Discord + scribe plugin runs on the host with
+# `make plugin-discord`; its MCP server is reached through host.docker.internal.
 server:
   listen: 0.0.0.0:8787
   database: /data/weftline.sqlite
@@ -12,14 +12,14 @@ models:
     model: ${LLM_DEFAULT_MODEL}
 
 plugins:
-  # weftline/discord_bot.py, run on the host with `make plugin-discord`.
+  # The merged Discord + scribe plugin running on the host (`make plugin-discord`).
   discord:
     token: ${DISCORD_PLUGIN_TOKEN}
-    allow: [trigger, subscribe, "hook:run.before"]
+    allow: [trigger, subscribe]
     agents: [discord]
 
 tools:
-  # weftline/scribe.py, run on the host with `make plugin-scribe`.
+  # The loopback MCP server inside the merged plugin on the host (`make plugin-discord`).
   # The container reaches it through host.docker.internal; SCRIBE_TOKEN guards it.
   scribe:
     url: http://host.docker.internal:${SCRIBE_PORT:-8790}/mcp
@@ -28,7 +28,7 @@ tools:
 agents:
   # The Discord front end's agent. Every scribe tool gets the session and the channel's project from
   # the bot (`bind`), so the model can choose neither. Approving and cancelling are not tools here:
-  # only the buttons on a run's card file them (omh_discord/bot.py), so nothing the model reads can.
+  # only the buttons on a draft's card file them (omh_discord/bot.py), so nothing the model reads can.
   discord:
     model: main
     prompt: prompts/discord.md
@@ -43,12 +43,12 @@ agents:
         bind:
           session_id: core.session_id
           project: discord.project
-      scribe.batch_open:
+      scribe.plan_submit:
         replay: unsafe
         bind:
           session_id: core.session_id
           project: discord.project
-      scribe.batch_status:
+      scribe.project_status:
         replay: safe
         bind:
           session_id: core.session_id
@@ -58,9 +58,3 @@ agents:
         bind:
           session_id: core.session_id
           project: discord.project
-    hooks:
-      - plugin: discord
-        point: run.before
-        mode: mutate
-        timeout: 5s
-        on_failure: continue

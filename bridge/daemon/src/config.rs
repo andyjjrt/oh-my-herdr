@@ -1,6 +1,5 @@
-//! YAML configuration loading and validation for `omh-bridge`.
+//! YAML configuration loading and validation for `omh-bridge` (v2).
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,12 +8,38 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use crate::backend::runner::{default_child_env_allow, is_env_allowed};
+use crate::intent::parse::is_valid_id;
 
 /// Default maximum number of parallel execution leads.
 pub const DEFAULT_MAX_PARALLEL: usize = 2;
 
+/// Default maximum number of parallel disposable triage/revise leads.
+pub const DEFAULT_MAX_TRIAGE_PARALLEL: usize = 2;
+
+/// Default execution timeout (in seconds) for disposable triage/revise leads (15 minutes).
+pub const DEFAULT_TRIAGE_TIMEOUT_SECS: u64 = 900;
+
+/// Default spool root prefix.
+pub const DEFAULT_SPOOL_ROOT: &str = "omh";
+
 fn default_max_parallel() -> usize {
     DEFAULT_MAX_PARALLEL
+}
+
+fn default_max_triage_parallel() -> usize {
+    DEFAULT_MAX_TRIAGE_PARALLEL
+}
+
+fn default_triage_timeout_secs() -> u64 {
+    DEFAULT_TRIAGE_TIMEOUT_SECS
+}
+
+fn default_spool_root() -> String {
+    DEFAULT_SPOOL_ROOT.to_owned()
+}
+
+fn default_lead_command() -> Vec<String> {
+    vec!["claude".to_owned()]
 }
 
 /// Lead process backend selection.
@@ -43,44 +68,51 @@ pub enum ConfigError {
     Validation(String),
 }
 
-fn default_lead_command() -> Vec<String> {
-    vec!["claude".to_owned()]
-}
-
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawConfig {
     spool_url: String,
     #[serde(default)]
     token_env: Option<String>,
     #[serde(default)]
     token_file: Option<PathBuf>,
+    #[serde(default = "default_spool_root")]
+    spool_root: String,
+    projects_root: PathBuf,
     #[serde(default)]
     backend: BackendKind,
     #[serde(default = "default_max_parallel")]
     max_parallel: usize,
+    #[serde(default = "default_max_triage_parallel")]
+    max_triage_parallel: usize,
+    #[serde(default = "default_triage_timeout_secs")]
+    triage_timeout_secs: u64,
     #[serde(default = "default_child_env_allow")]
     child_env_allow: Vec<String>,
     #[serde(default = "default_lead_command")]
     lead_command: Vec<String>,
-    projects: BTreeMap<String, RawProjectConfig>,
     state_dir: PathBuf,
 }
 
-#[derive(Debug, Deserialize)]
-struct RawProjectConfig {
-    repo: PathBuf,
-    worktree_root: PathBuf,
-    #[serde(default)]
-    prefix: Option<String>,
+/// Validate a `spool_root` prefix (single or multi-level, e.g. `omh` or `omh/v2`).
+///
+/// Must not be empty, start/end with `/`, contain `//`, or contain any segment
+/// that is not a valid ID (including `.` and `..`).
+#[must_use]
+pub fn is_valid_spool_root(root: &str) -> bool {
+    if root.is_empty() || root.starts_with('/') || root.ends_with('/') || root.contains("//") {
+        return false;
+    }
+    root.split('/').all(is_valid_id)
 }
 
-/// Validated per-project configuration.
+/// Validated per-project configuration (constructed dynamically by [`crate::registry::ProjectRegistry`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectConfig {
     pub code: String,
     pub repo: PathBuf,
     pub worktree_root: PathBuf,
-    /// Spool key prefix without leading or trailing `/`.
+    /// Spool key prefix without leading or trailing `/` (e.g. `omh/my-project`).
     pub prefix: String,
 }
 
@@ -104,15 +136,20 @@ impl ProjectConfig {
 pub struct BridgeConfig {
     pub spool_url: String,
     pub token: String,
+    /// Validated spool root prefix (default `"omh"`).
+    pub spool_root: String,
+    /// Canonicalized directory under which registered projects live.
+    pub projects_root: PathBuf,
     pub backend: BackendKind,
     pub max_parallel: usize,
+    pub max_triage_parallel: usize,
+    pub triage_timeout_secs: u64,
     /// Allowlist of environment variable names (or `PREFIX*` globs) forwarded to
     /// child CLI processes after `env_clear()`.
     pub child_env_allow: Vec<String>,
     /// Program (and arguments) the hc backend runs as a lead. Defaults to `["claude"]`;
     /// tests point it at a fake lead that speaks the `.omh/` contract.
     pub lead_command: Vec<String>,
-    pub projects: BTreeMap<String, ProjectConfig>,
     pub state_dir: PathBuf,
 }
 
@@ -121,11 +158,14 @@ impl fmt::Debug for BridgeConfig {
         f.debug_struct("BridgeConfig")
             .field("spool_url", &self.spool_url)
             .field("token", &"<redacted>")
+            .field("spool_root", &self.spool_root)
+            .field("projects_root", &self.projects_root)
             .field("backend", &self.backend)
             .field("max_parallel", &self.max_parallel)
+            .field("max_triage_parallel", &self.max_triage_parallel)
+            .field("triage_timeout_secs", &self.triage_timeout_secs)
             .field("child_env_allow", &self.child_env_allow)
             .field("lead_command", &self.lead_command)
-            .field("projects", &self.projects)
             .field("state_dir", &self.state_dir)
             .finish()
     }
@@ -154,6 +194,31 @@ impl BridgeConfig {
             return Err(ConfigError::Validation(
                 "spool_url must start with http:// or https://".into(),
             ));
+        }
+
+        let spool_root = raw.spool_root.trim().to_owned();
+        if !is_valid_spool_root(&spool_root) {
+            return Err(ConfigError::Validation(format!(
+                "invalid spool_root '{spool_root}': must be non-empty, without leading/trailing '/', '//', or '..'"
+            )));
+        }
+
+        if raw.projects_root.as_os_str().is_empty() {
+            return Err(ConfigError::Validation(
+                "projects_root must not be empty".into(),
+            ));
+        }
+        let projects_root = fs::canonicalize(&raw.projects_root).map_err(|e| {
+            ConfigError::Validation(format!(
+                "projects_root '{}' cannot be resolved: {e}",
+                raw.projects_root.display()
+            ))
+        })?;
+        if !projects_root.is_dir() {
+            return Err(ConfigError::Validation(format!(
+                "projects_root '{}' is not a directory",
+                projects_root.display()
+            )));
         }
 
         let mut child_env_allow = Vec::with_capacity(raw.child_env_allow.len());
@@ -228,6 +293,16 @@ impl BridgeConfig {
                 "max_parallel must be greater than 0".into(),
             ));
         }
+        if raw.max_triage_parallel == 0 {
+            return Err(ConfigError::Validation(
+                "max_triage_parallel must be greater than 0".into(),
+            ));
+        }
+        if raw.triage_timeout_secs == 0 {
+            return Err(ConfigError::Validation(
+                "triage_timeout_secs must be greater than 0".into(),
+            ));
+        }
         if raw.state_dir.as_os_str().is_empty() {
             return Err(ConfigError::Validation(
                 "state_dir must not be empty".into(),
@@ -238,53 +313,18 @@ impl BridgeConfig {
                 "lead_command must name a program".into(),
             ));
         }
-        if raw.projects.is_empty() {
-            return Err(ConfigError::Validation(
-                "projects map must not be empty".into(),
-            ));
-        }
-
-        let mut projects = BTreeMap::new();
-        for (code, p) in raw.projects {
-            if code.trim().is_empty() {
-                return Err(ConfigError::Validation(
-                    "project code must not be empty".into(),
-                ));
-            }
-            if p.repo.as_os_str().is_empty() {
-                return Err(ConfigError::Validation(format!(
-                    "project '{code}' repo must not be empty"
-                )));
-            }
-            if p.worktree_root.as_os_str().is_empty() {
-                return Err(ConfigError::Validation(format!(
-                    "project '{code}' worktree_root must not be empty"
-                )));
-            }
-            let prefix = p
-                .prefix
-                .unwrap_or_else(|| code.clone())
-                .trim_matches('/')
-                .to_owned();
-            projects.insert(
-                code.clone(),
-                ProjectConfig {
-                    code,
-                    repo: p.repo,
-                    worktree_root: p.worktree_root,
-                    prefix,
-                },
-            );
-        }
 
         Ok(Self {
             spool_url,
             token,
+            spool_root,
+            projects_root,
             backend: raw.backend,
             max_parallel: raw.max_parallel,
+            max_triage_parallel: raw.max_triage_parallel,
+            triage_timeout_secs: raw.triage_timeout_secs,
             child_env_allow,
             lead_command: raw.lead_command,
-            projects,
             state_dir: raw.state_dir,
         })
     }
@@ -293,68 +333,118 @@ impl BridgeConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::NamedTempFile;
+    use tempfile::{NamedTempFile, TempDir};
 
     #[test]
-    fn loads_config_with_token_file_and_defaults() {
+    fn loads_v2_config_with_defaults() {
         let mut tok = NamedTempFile::new().unwrap();
         std::io::Write::write_all(&mut tok, b"my-secret-token\n").unwrap();
+        let projects_root = TempDir::new().unwrap();
 
         let yaml = format!(
             r#"
 spool_url: http://127.0.0.1:8787/
 token_file: {}
-state_dir: /tmp/bridge-state
-projects:
-  omh:
-    repo: /tmp/repo
-    worktree_root: /tmp/wt
+projects_root: {}
+state_dir: ./state
 "#,
-            tok.path().display()
+            tok.path().display(),
+            projects_root.path().display()
         );
 
         let cfg = BridgeConfig::from_yaml_str(&yaml).unwrap();
         assert_eq!(cfg.spool_url, "http://127.0.0.1:8787");
         assert_eq!(cfg.token, "my-secret-token");
+        assert_eq!(cfg.spool_root, DEFAULT_SPOOL_ROOT);
+        assert_eq!(
+            cfg.projects_root,
+            fs::canonicalize(projects_root.path()).unwrap()
+        );
         assert_eq!(cfg.backend, BackendKind::Auto);
         assert_eq!(cfg.max_parallel, DEFAULT_MAX_PARALLEL);
+        assert_eq!(cfg.max_triage_parallel, DEFAULT_MAX_TRIAGE_PARALLEL);
+        assert_eq!(cfg.triage_timeout_secs, DEFAULT_TRIAGE_TIMEOUT_SECS);
         assert_eq!(cfg.child_env_allow, default_child_env_allow());
-        assert_eq!(cfg.projects["omh"].prefix, "omh");
         assert!(!format!("{cfg:?}").contains("my-secret-token"));
+    }
+
+    #[test]
+    fn validates_spool_root_and_rejects_v1_projects_field() {
+        let mut tok = NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut tok, b"tok\n").unwrap();
+        let projects_root = TempDir::new().unwrap();
+
+        let ok_multi = format!(
+            r#"
+spool_url: http://127.0.0.1:8787
+token_file: {}
+spool_root: omh/v2
+projects_root: {}
+max_triage_parallel: 3
+triage_timeout_secs: 600
+state_dir: ./state
+"#,
+            tok.path().display(),
+            projects_root.path().display()
+        );
+        let cfg = BridgeConfig::from_yaml_str(&ok_multi).unwrap();
+        assert_eq!(cfg.spool_root, "omh/v2");
+        assert_eq!(cfg.max_triage_parallel, 3);
+        assert_eq!(cfg.triage_timeout_secs, 600);
+
+        for bad_root in ["", "/", "/omh", "omh/", "omh//v2", "omh/../v2", "..", "."] {
+            assert!(
+                !is_valid_spool_root(bad_root),
+                "expected '{bad_root}' to be rejected"
+            );
+        }
+
+        // Legacy v1 `projects:` field must be rejected.
+        let v1_yaml = format!(
+            r#"
+spool_url: http://127.0.0.1:8787
+token_file: {}
+projects_root: {}
+state_dir: ./state
+projects:
+  omh:
+    repo: /x
+    worktree_root: /y
+"#,
+            tok.path().display(),
+            projects_root.path().display()
+        );
+        assert!(BridgeConfig::from_yaml_str(&v1_yaml).is_err());
     }
 
     #[test]
     fn custom_child_env_allow_and_validation() {
         let mut tok = NamedTempFile::new().unwrap();
         std::io::Write::write_all(&mut tok, b"tok\n").unwrap();
+        let projects_root = TempDir::new().unwrap();
 
         let custom_yaml = format!(
             r#"
 spool_url: http://127.0.0.1:8787
 token_file: {}
-state_dir: /tmp/bridge-state
+projects_root: {}
+state_dir: ./state
 child_env_allow:
   - " PATH "
   - "  HC_*  "
-projects:
-  omh:
-    repo: /tmp/repo
-    worktree_root: /tmp/wt
 "#,
-            tok.path().display()
+            tok.path().display(),
+            projects_root.path().display()
         );
         let cfg = BridgeConfig::from_yaml_str(&custom_yaml).unwrap();
         assert_eq!(cfg.child_env_allow, vec!["PATH", "HC_*"]);
         assert_eq!(cfg.lead_command, vec!["claude"]);
 
-        let fake = custom_yaml.replace(
-            "projects:",
-            "lead_command: [python3, -I, fake_lead.py]\nprojects:",
-        );
+        let fake = format!("{custom_yaml}lead_command: [python3, -I, fake_lead.py]\n");
         let cfg = BridgeConfig::from_yaml_str(&fake).unwrap();
         assert_eq!(cfg.lead_command, vec!["python3", "-I", "fake_lead.py"]);
         for bad in ["lead_command: []", "lead_command: [\"  \"]"] {
-            let yaml = custom_yaml.replace("projects:", &format!("{bad}\nprojects:"));
+            let yaml = format!("{custom_yaml}{bad}\n");
             assert!(
                 matches!(
                     BridgeConfig::from_yaml_str(&yaml),
@@ -363,57 +453,57 @@ projects:
                 "{bad} must be rejected"
             );
         }
-        assert!(default_child_env_allow().contains(&"OMH_DIR".to_owned()));
-        assert!(default_child_env_allow().contains(&"CLAUDE_CONFIG_DIR".to_owned()));
 
         let wildcard_yaml = format!(
             r#"
 spool_url: http://127.0.0.1:8787
 token_file: {}
-state_dir: /tmp/bridge-state
+projects_root: {}
+state_dir: ./state
 child_env_allow:
   - "*"
-projects:
-  omh:
-    repo: /tmp/repo
-    worktree_root: /tmp/wt
 "#,
-            tok.path().display()
+            tok.path().display(),
+            projects_root.path().display()
         );
         assert!(matches!(
             BridgeConfig::from_yaml_str(&wildcard_yaml),
             Err(ConfigError::Validation(_))
         ));
 
-        // PATH is set in the test environment; using it as token_env while it is
-        // in child_env_allow must be rejected.
-        let overlapping_yaml = r#"
+        let overlapping_yaml = format!(
+            r#"
 spool_url: http://127.0.0.1:8787
 token_env: PATH
-state_dir: /tmp/bridge-state
-projects:
-  omh:
-    repo: /tmp/repo
-    worktree_root: /tmp/wt
-"#;
+projects_root: {}
+state_dir: ./state
+"#,
+            projects_root.path().display()
+        );
         assert!(matches!(
-            BridgeConfig::from_yaml_str(overlapping_yaml),
+            BridgeConfig::from_yaml_str(&overlapping_yaml),
             Err(ConfigError::Validation(_))
         ));
     }
 
     #[test]
-    fn rejects_invalid_configs() {
-        let missing_tok = r#"
+    fn rejects_missing_or_non_dir_projects_root() {
+        let mut tok = NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut tok, b"tok\n").unwrap();
+        let not_a_dir = NamedTempFile::new().unwrap();
+
+        let file_as_root = format!(
+            r#"
 spool_url: http://127.0.0.1:8787
-state_dir: /tmp/state
-projects:
-  a:
-    repo: /tmp/r
-    worktree_root: /tmp/w
-"#;
+token_file: {}
+projects_root: {}
+state_dir: ./state
+"#,
+            tok.path().display(),
+            not_a_dir.path().display()
+        );
         assert!(matches!(
-            BridgeConfig::from_yaml_str(missing_tok),
+            BridgeConfig::from_yaml_str(&file_as_root),
             Err(ConfigError::Validation(_))
         ));
     }

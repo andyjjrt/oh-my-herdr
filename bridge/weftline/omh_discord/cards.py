@@ -1,9 +1,9 @@
-"""Run cards: one Discord message per run, edited as the run moves on, with its buttons.
+"""Draft cards (v2): one Discord message per unapproved draft run, with Approve / Request changes / Cancel.
 
-A card is drawn from its state alone (`view`), so the bot can redraw it after a restart. Buttons
-carry `omh:<kind>:<key>` custom IDs; the key names an entry in the store (`buttons`), because
-Discord allows 100 characters and a batch and run ID may each be 80. The bot handles every press
-in `on_interaction`, so no view object has to survive a restart.
+After approval or cancellation, buttons are disabled and the plugin stops tracking the run.
+Buttons carry `omh:<kind>:<key>` custom IDs persisted in `cards.json` (written atomically;
+corrupt files are renamed aside). Cancel-confirm keys are bound to the card's digest with an
+expiry, and live cards' button keys are protected from eviction (C3).
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import logging
 import os
 import secrets
 import tempfile
+import time
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any, Final
@@ -30,70 +31,47 @@ CANCEL_CONFIRM: Final = "x"
 PLAN: Final = "p"  # retired; kept parseable so old buttons tell members to use /plan
 KINDS: Final = frozenset({APPROVE, CHANGES, CANCEL, CANCEL_CONFIRM, PLAN})
 
-TERMINAL: Final = frozenset({"finished", "closed", "cancelled", "gone"})
-# States in which a draft may still be approved or changed.
-DRAFT_STATES: Final = frozenset({"draft", "approval_rejected"})
-# Worth a separate message that mentions the requester.
-PING_STATES: Final = frozenset({"alert", "gone", "approval_rejected", "finished"})
+DECIDED_STATES: Final = frozenset({"approved", "cancelled"})
 
 STATE_LABELS: Final[dict[str, str]] = {
     "draft": "📝 Draft",
-    "queued": "⏳ Queued",
-    "launching": "🚀 Starting",
-    "approved": "✅ Approved",
-    "running": "⚙️ Running",
-    "alert": "⚠️ Needs attention",
-    "finished": "🏁 Finished",
-    "closed": "📕 Closed",
-    "cancelled": "🛑 Cancelled",
-    "gone": "💀 Lead gone",
-    "approval_rejected": "❌ Approval rejected",
+    "approved": "✅ 已核准",
+    "cancelled": "🛑 已取消",
 }
 _COLOURS: Final[dict[str, int]] = {
     "draft": 0x5865F2,
-    "queued": 0x99AAB5,
-    "launching": 0x57F287,
     "approved": 0x57F287,
-    "running": 0x3BA55C,
-    "alert": 0xFEE75C,
-    "finished": 0x2D7D46,
-    "closed": 0x4F545C,
     "cancelled": 0xED4245,
-    "gone": 0xED4245,
-    "approval_rejected": 0xED4245,
 }
 DRAFT_FILE: Final = "draft.md"
 _MAX_DRAFT_BYTES: Final = 256 * 1024
 _MAX_TITLE: Final = 200
-_MAX_ERRORS: Final = 8
 _MAX_BUTTON_KEYS: Final = 2000
+CANCEL_CONFIRM_TTL: Final = 15 * 60.0  # 15 minutes
 
 
-def card_id(project: str, batch: str, run: str) -> str:
-    return f"{project}/{batch}/{run}"
+def card_id(project: str, run: str) -> str:
+    return f"{project}/{run}"
 
 
 @dataclass(slots=True)
 class Card:
     project: str
-    batch: str
     run: str
     guild_id: int
     channel_id: int
-    # The requester: whose session filed the batch. Bridge news mentions them.
+    # Session owner (the /plan invoker or channel's bound_by user).
     user_id: int
     message_id: int | None = None
     title: str = ""
     digest: str | None = None
     covers: list[str] = field(default_factory=list)
+    submission: str | None = None
     state: str = "draft"
-    wave: str | None = None
-    coverage_ok: bool | None = None
-    coverage_errors: list[str] = field(default_factory=list)
     approved_by: int | None = None
     approved_digest: str | None = None
     cancelled_by: int | None = None
-    # The mirrored draft as it was, attached to the card as draft.md.
+    # The mirrored draft body, attached to the card as draft.md.
     draft: str = ""
     # Button keys of the current draft: kind -> key.
     keys: dict[str, str] = field(default_factory=dict)
@@ -101,62 +79,68 @@ class Card:
 
     @property
     def id(self) -> str:
-        return card_id(self.project, self.batch, self.run)
+        return card_id(self.project, self.run)
+
+    def is_live(self) -> bool:
+        return self.state == "draft" and self.approved_by is None and self.cancelled_by is None
 
     def can_decide(self) -> bool:
-        return self.state in DRAFT_STATES and self.digest is not None and self.approved_by is None
+        return self.is_live() and self.digest is not None
 
     def can_cancel(self) -> bool:
-        return self.state not in TERMINAL and self.cancelled_by is None
+        return self.is_live()
 
 
-@dataclass(slots=True)
-class Ping:
-    channel_id: int
-    user_id: int
-    text: str
-
-
-@dataclass(slots=True)
-class Summary:
-    """A run that has the model summarise a new draft, replying to its card."""
-
-    card: str
-    digest: str
-    # The run's request ID; the same on every try, so a retry never starts a second run.
-    request_id: int
+def _rename_corrupt(path: Path) -> Path | None:
+    target = path.with_name(f"{path.name}.corrupt.{time.time_ns()}")
+    try:
+        os.replace(path, target)
+        return target
+    except OSError:
+        logger.warning("Failed to rename corrupt card store %s", path, exc_info=True)
+        return None
 
 
 class CardStore:
-    """Cards, button keys, and the messages still to send; one JSON file, written atomically."""
+    """Draft cards and button keys; one JSON file, written atomically."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, max_button_keys: int = _MAX_BUTTON_KEYS) -> None:
         self.path = path
+        self._max_button_keys = max(1, max_button_keys)
         self.cards: dict[str, Card] = {}
         self.buttons: dict[str, dict[str, Any]] = {}
-        self.pings: list[Ping] = []
-        self.summaries: list[Summary] = []
 
     def load(self) -> None:
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
+            raw_text = self.path.read_text(encoding="utf-8")
         except FileNotFoundError:
             return
-        except (OSError, ValueError) as exc:
+        except OSError as exc:
             logger.warning("Card store %s unreadable (%s); starting empty", self.path, exc)
             return
-        if not isinstance(data, dict):
+
+        try:
+            data = json.loads(raw_text)
+            if not isinstance(data, dict):
+                raise TypeError("card store root must be an object")
+        except (ValueError, TypeError) as exc:
+            logger.warning(
+                "Corrupt card store %s (%s); renaming aside and starting empty", self.path, exc
+            )
+            _rename_corrupt(self.path)
             return
+
         known = {f.name for f in fields(Card)}
-        for raw in (data.get("cards") or {}).values():
-            if isinstance(raw, dict):
-                with contextlib.suppress(TypeError, ValueError):
-                    card = Card(**{k: v for k, v in raw.items() if k in known})
-                    if card.message_id is None and card.state not in TERMINAL:
-                        # Never posted (the channel refused it, e.g. a missing permission):
-                        # try again now that the bot restarted.
-                        card.dirty = True
-                    self.cards[card.id] = card
+        raw_cards = data.get("cards")
+        if isinstance(raw_cards, dict):
+            for raw in raw_cards.values():
+                if isinstance(raw, dict):
+                    with contextlib.suppress(TypeError, ValueError):
+                        card = Card(**{k: v for k, v in raw.items() if k in known})
+                        if card.message_id is None and card.state not in DECIDED_STATES:
+                            card.dirty = True
+                        self.cards[card.id] = card
+
         buttons = data.get("buttons")
         if isinstance(buttons, dict):
             self.buttons = {
@@ -164,40 +148,104 @@ class CardStore:
                 for k, v in buttons.items()
                 if isinstance(v, dict) and v.get("kind") != PLAN
             }
-        for raw in data.get("pings") or []:
-            with contextlib.suppress(TypeError, ValueError):
-                self.pings.append(Ping(**raw))
-        for raw in data.get("summaries") or []:
-            with contextlib.suppress(TypeError, ValueError):
-                self.summaries.append(Summary(**raw))
 
     def save(self) -> None:
         payload = {
             "cards": {cid: asdict(card) for cid, card in self.cards.items()},
             "buttons": self.buttons,
-            "pings": [asdict(p) for p in self.pings],
-            "summaries": [asdict(s) for s in self.summaries],
         }
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=f".{self.path.name}.", suffix=".tmp")
+        fd, tmp = tempfile.mkstemp(
+            dir=self.path.parent, prefix=f".{self.path.name}.", suffix=".tmp"
+        )
+        closed = False
         try:
             os.fchmod(fd, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                closed = True
                 json.dump(payload, handle, ensure_ascii=False)
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp, self.path)
         except BaseException:
+            if not closed:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
             with contextlib.suppress(OSError):
                 os.unlink(tmp)
             raise
 
-    def new_key(self, entry: dict[str, Any]) -> str:
+    def _protected_keys(self) -> set[str]:
+        protected: set[str] = set()
+        for card in self.cards.values():
+            if card.is_live():
+                protected.update(card.keys.values())
+        return protected
+
+    def prune_buttons(self, *, now: float | None = None) -> None:
+        """Remove expired cancel-confirm keys first, then evict oldest non-live keys (C3)."""
+        ts = time.time() if now is None else now
+        expired = [
+            k
+            for k, v in self.buttons.items()
+            if v.get("kind") == CANCEL_CONFIRM
+            and isinstance(v.get("expires_at"), (int, float))
+            and float(v["expires_at"]) <= ts
+        ]
+        for k in expired:
+            self.buttons.pop(k, None)
+
+        if len(self.buttons) <= self._max_button_keys:
+            return
+
+        protected = self._protected_keys()
+        for k in list(self.buttons.keys()):
+            if len(self.buttons) <= self._max_button_keys:
+                break
+            if k not in protected:
+                self.buttons.pop(k, None)
+
+    def new_key(self, entry: dict[str, Any], *, now: float | None = None) -> str:
         key = secrets.token_urlsafe(9).replace("-", "a").replace("_", "b")
         self.buttons[key] = entry
-        while len(self.buttons) > _MAX_BUTTON_KEYS:
-            del self.buttons[next(iter(self.buttons))]
+        self.prune_buttons(now=now)
         return key
+
+    def new_cancel_confirm_key(
+        self, card: Card, *, now: float | None = None, ttl: float = CANCEL_CONFIRM_TTL
+    ) -> str:
+        """Create a cancel-confirm key bound to the card's current digest with an expiry (C3)."""
+        ts = time.time() if now is None else now
+        return self.new_key(
+            {
+                "kind": CANCEL_CONFIRM,
+                "card": card.id,
+                "digest": card.digest,
+                "expires_at": ts + ttl,
+            },
+            now=ts,
+        )
+
+    def pop_key(self, key: str) -> dict[str, Any] | None:
+        """Remove a button key and immediately persist the store (C3)."""
+        entry = self.buttons.pop(key, None)
+        if entry is not None:
+            self.save()
+        return entry
+
+    def is_confirm_valid(
+        self, entry: dict[str, Any], card: Card, *, now: float | None = None
+    ) -> bool:
+        """Return True iff a cancel-confirm entry matches the card's digest and has not expired."""
+        ts = time.time() if now is None else now
+        if entry.get("kind") != CANCEL_CONFIRM:
+            return False
+        if entry.get("digest") != card.digest:
+            return False
+        expires_at = entry.get("expires_at")
+        if not isinstance(expires_at, (int, float)):
+            return False
+        return float(expires_at) > ts
 
     def card_of(self, key: str) -> Card | None:
         entry = self.buttons.get(key)
@@ -205,17 +253,39 @@ class CardStore:
             return None
         return self.cards.get(entry["card"])
 
-    def set_draft(self, card: Card, *, digest: str, title: str, covers: list[str], draft: str) -> bool:
-        """Record a new draft. Return whether it is new (old buttons then stop working)."""
+    def set_draft(
+        self,
+        card: Card,
+        *,
+        digest: str,
+        title: str,
+        covers: list[str],
+        draft: str,
+        submission: str | None = None,
+    ) -> bool:
+        """Record a new or revised draft. Return True iff the digest changed."""
         title = " ".join(title.split())[:_MAX_TITLE] or card.run
         new = digest != card.digest
-        card.title, card.covers = title, covers
+        card.title = title
+        card.covers = list(covers)
+        if submission is not None:
+            card.submission = submission
         card.draft = draft.encode("utf-8")[:_MAX_DRAFT_BYTES].decode("utf-8", "ignore")
         if new:
             for key in card.keys.values():
                 self.buttons.pop(key, None)
+            # Invalidate any stale cancel-confirm keys for this card.
+            for k in [
+                k
+                for k, v in self.buttons.items()
+                if v.get("kind") == CANCEL_CONFIRM and v.get("card") == card.id
+            ]:
+                self.buttons.pop(k, None)
             card.digest = digest
+            card.state = "draft"
             card.approved_by = None
+            card.approved_digest = None
+            card.cancelled_by = None
             card.keys = {
                 kind: self.new_key({"kind": kind, "card": card.id, "digest": digest})
                 for kind in (APPROVE, CHANGES, CANCEL)
@@ -240,25 +310,21 @@ def _line(text: str) -> str:
 
 
 def card_text(card: Card) -> list[str]:
-    """The card's text blocks, top to bottom."""
+    """The card's text blocks, top to bottom (draft-only)."""
     label = STATE_LABELS.get(card.state, card.state)
-    wave = f" · wave {card.wave}" if card.wave and card.state in {"running", "alert"} else ""
     head = (
         f"### {_line(card.title or card.run)}\n"
-        f"-# `{card.project}` · batch `{card.batch}` · run `{card.run}` · for <@{card.user_id}>"
+        f"-# `{card.project}` · run `{card.run}` · for <@{card.user_id}>"
     )
-    facts = [f"**{label}**{wave}"]
+    facts = [f"**{label}**"]
     if card.digest:
         facts.append(f"digest `{card.digest}`")
     covers = ", ".join(f"`{_line(c)}`" for c in card.covers) or "none"
     body = [" · ".join(facts), f"Covers: {covers}"]
-    if card.coverage_ok is False:
-        errors = "\n".join(f"- {_line(e)}" for e in card.coverage_errors[:_MAX_ERRORS])
-        body.append(f"⚠️ **Coverage check failed**\n{errors}".rstrip())
     if card.approved_by is not None:
-        body.append(f"✅ Approved by <@{card.approved_by}> (digest `{card.approved_digest}`)")
+        body.append(f"✅ 已核准（by <@{card.approved_by}>）")
     if card.cancelled_by is not None:
-        body.append(f"🛑 Cancel requested by <@{card.cancelled_by}>")
+        body.append(f"🛑 已取消（by <@{card.cancelled_by}>）")
     return [head, "\n".join(body)]
 
 
@@ -278,39 +344,31 @@ def card_view(card: Card) -> discord.ui.LayoutView:
 
 
 def _card_buttons(card: Card) -> list[discord.ui.Button[Any]]:
-    if card.state in TERMINAL:
-        return []
     decide = card.can_decide()
-    out: list[discord.ui.Button[Any]] = []
-    if card.state in DRAFT_STATES or card.approved_by is not None:
-        out.append(
-            discord.ui.Button(
-                style=discord.ButtonStyle.success,
-                label="Approve",
-                emoji="✅",
-                disabled=not decide or APPROVE not in card.keys,
-                custom_id=custom_id(APPROVE, card.keys.get(APPROVE, "none")),
-            )
-        )
-        out.append(
-            discord.ui.Button(
-                style=discord.ButtonStyle.secondary,
-                label="Request changes",
-                emoji="✏️",
-                disabled=not decide or CHANGES not in card.keys,
-                custom_id=custom_id(CHANGES, card.keys.get(CHANGES, "none")),
-            )
-        )
-    out.append(
+    cancel = card.can_cancel()
+    return [
+        discord.ui.Button(
+            style=discord.ButtonStyle.success,
+            label="Approve",
+            emoji="✅",
+            disabled=not decide or APPROVE not in card.keys,
+            custom_id=custom_id(APPROVE, card.keys.get(APPROVE, "none")),
+        ),
+        discord.ui.Button(
+            style=discord.ButtonStyle.secondary,
+            label="Request changes",
+            emoji="✏️",
+            disabled=not decide or CHANGES not in card.keys,
+            custom_id=custom_id(CHANGES, card.keys.get(CHANGES, "none")),
+        ),
         discord.ui.Button(
             style=discord.ButtonStyle.danger,
             label="Cancel",
             emoji="🛑",
-            disabled=not card.can_cancel() or CANCEL not in card.keys,
+            disabled=not cancel or CANCEL not in card.keys,
             custom_id=custom_id(CANCEL, card.keys.get(CANCEL, "none")),
-        )
-    )
-    return out
+        ),
+    ]
 
 
 def draft_file(card: Card) -> discord.File:
@@ -322,7 +380,7 @@ def confirm_cancel_view(key: str) -> discord.ui.View:
     view.add_item(
         discord.ui.Button(
             style=discord.ButtonStyle.danger,
-            label="Yes, cancel this run",
+            label="Yes, cancel this draft",
             custom_id=custom_id(CANCEL_CONFIRM, key),
         )
     )

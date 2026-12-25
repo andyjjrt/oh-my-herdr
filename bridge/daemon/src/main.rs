@@ -1,21 +1,14 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use omh_bridge::backend::resolve_backend;
 use omh_bridge::backend::runner::ProcessRunner;
 use omh_bridge::config::BridgeConfig;
-use omh_bridge::health::HealthChecker;
-use omh_bridge::intent::IntentProcessor;
-use omh_bridge::mirror::ProjectMirror;
+use omh_bridge::registry::ProjectRegistry;
 use spool_client::Client;
-use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
-
-const MIRROR_POLL_INTERVAL: Duration = Duration::from_secs(1);
-const HEALTH_POLL_INTERVAL: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Parser)]
 #[command(name = "omh-bridge", about = "Bridge between oh-my-herdr and spool")]
@@ -26,7 +19,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Run the mirror, intent and health loops for every configured project.
+    /// Run the dynamic project registry and per-project mirror, intent and health loops.
     Run {
         /// Path to the YAML configuration file.
         #[arg(long)]
@@ -68,61 +61,15 @@ async fn run_bridge(config_path: PathBuf) -> Result<(), Box<dyn std::error::Erro
         std::env::var("HC_TERMINAL_ID").ok(),
     )
     .await?;
-    tracing::info!(backend = backend.name(), "resolved lead backend");
+    tracing::info!(
+        backend = backend.name(),
+        spool_root = %config.spool_root,
+        projects_root = %config.projects_root.display(),
+        "starting omh-bridge v2 registry"
+    );
 
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-
-    let mut handles = Vec::new();
-    for (code, project) in &config.projects {
-        let mirror = ProjectMirror::new(project.clone(), client.clone(), &config.state_dir)?;
-        let mut rx_m = shutdown_rx.clone();
-        let code_m = code.clone();
-        handles.push(tokio::spawn(async move {
-            tracing::info!(project = %code_m, "starting omh mirror loop");
-            mirror
-                .run(MIRROR_POLL_INTERVAL, async move {
-                    let _ = rx_m.wait_for(|&stopped| stopped).await;
-                })
-                .await;
-        }));
-
-        let processor = IntentProcessor::new(
-            project.clone(),
-            client.clone(),
-            Arc::clone(&backend),
-            config.max_parallel,
-        );
-        let mut rx_i = shutdown_rx.clone();
-        let code_i = code.clone();
-        handles.push(tokio::spawn(async move {
-            tracing::info!(project = %code_i, "starting intent loop");
-            processor
-                .run(async move {
-                    let _ = rx_i.wait_for(|&stopped| stopped).await;
-                })
-                .await;
-        }));
-
-        let health = HealthChecker::new(project.clone(), client.clone(), Arc::clone(&backend));
-        let mut rx_h = shutdown_rx.clone();
-        let code_h = code.clone();
-        handles.push(tokio::spawn(async move {
-            tracing::info!(project = %code_h, "starting health check loop");
-            health
-                .run(HEALTH_POLL_INTERVAL, async move {
-                    let _ = rx_h.wait_for(|&stopped| stopped).await;
-                })
-                .await;
-        }));
-    }
-
-    shutdown_signal().await;
-    tracing::info!("shutdown signal received, stopping bridge tasks");
-    let _ = shutdown_tx.send(true);
-
-    for handle in handles {
-        let _ = handle.await;
-    }
+    let registry = ProjectRegistry::new(&config, client, backend);
+    registry.run(shutdown_signal()).await;
 
     tracing::info!("omh-bridge shut down cleanly");
     Ok(())

@@ -1,9 +1,11 @@
-# Python dependencies of weftline/scribe.py, weftline/trigger.py and weftline/discord_bot.py (their
-# inline script metadata), installed into the omh-weftline image. weftline-plugin comes from the weftline release the image
-# is built on (Dockerfile ARG WEFTLINE_VERSION).
+# Python dependencies of the merged omh_discord front-end plugin (Discord bot, weftline client,
+# spool watcher, side runs and scribe MCP server), installed into the omh-weftline image.
+# weftline-plugin comes from the weftline release the image is built on (Dockerfile
+# ARG WEFTLINE_VERSION).
 mcp>=1.30,<2
 httpx
 pyyaml
 websockets>=15,<18
 discord.py>=2.7,<3
 anyio>=4.10
+uvicorn>=0.31,<1

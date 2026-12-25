@@ -9,15 +9,12 @@ import contextlib
 import json
 import logging
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
 import pytest
-from websockets.asyncio.server import Request, Response, ServerConnection, serve
-from websockets.exceptions import ConnectionClosed
-
 from omh_discord.events import (
     Cancelled,
     Completed,
@@ -31,13 +28,14 @@ from omh_discord.pending import PendingRun, PendingStore
 from omh_discord.runs import (
     SUBSCRIPTION,
     AlreadyHandled,
-    Background,
     Busy,
     RunHandle,
     RunRequest,
     Unavailable,
     WeftlineRuns,
 )
+from websockets.asyncio.server import Request, Response, ServerConnection, serve
+from websockets.exceptions import ConnectionClosed
 
 pytestmark = pytest.mark.anyio
 
@@ -122,7 +120,7 @@ class FakeWeftlineServer:
         ) = None
         self.on_ack: Callable[[dict[str, Any]], Awaitable[None]] | None = None
 
-    async def __aenter__(self) -> FakeWeftlineServer:
+    async def __aenter__(self) -> Self:
         self._server = await serve(
             self._handle_conn,
             "127.0.0.1",
@@ -220,8 +218,7 @@ class FakeWeftlineServer:
                             await self.on_ack(params)
                         cursor = int(params["cursor"])
                         self.received_acks.append(cursor)
-                        if cursor > self.acked_cursor:
-                            self.acked_cursor = cursor
+                        self.acked_cursor = max(self.acked_cursor, cursor)
                         self._ack_event.set()
                         await self._send_result(ws, req_id, {})
                     elif method == "run.start":
@@ -416,7 +413,6 @@ def _make_client(
     store: PendingStore,
     *,
     token: str = TOKEN,
-    background: Background | None = None,
     on_recovered: Callable[[PendingRun, RunHandle], Awaitable[None]] | None = None,
     on_fatal: Callable[[Exception], None] | None = None,
     connect_timeout: float = 0.5,
@@ -430,7 +426,6 @@ def _make_client(
         return None
 
     kwargs: dict[str, Any] = {
-        "background": background,
         "connect_timeout": connect_timeout,
         "request_timeout": request_timeout,
         "initial_backoff": 0.02,
@@ -1160,28 +1155,8 @@ async def test_tools_are_logged_without_their_contents(
     assert "SECRET" not in caplog.text
 
 
-def _hook_params(
-    *,
-    point: str = "run.before",
-    mode: str = "mutate",
-    context: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    return {
-        "hook_id": "hook_01",
-        "point": point,
-        "mode": mode,
-        "agent": AGENT,
-        "run_id": "run_01",
-        "session": "discord/1:2:3",
-        "context": context
-        if context is not None
-        else {"discord.user_id": "1", "discord.guild_id": "2"},
-        "timeout_ms": 5000,
-        "data": {"input": [{"type": "text", "text": "hi"}]},
-    }
 
-
-async def test_no_hook_registered_without_background(tmp_path: Path) -> None:
+async def test_no_hook_registered(tmp_path: Path) -> None:
     store = PendingStore(tmp_path / "pending.json")
     async with FakeWeftlineServer() as server:
         runs = _make_client(server.url, store)
@@ -1195,248 +1170,43 @@ async def test_no_hook_registered_without_background(tmp_path: Path) -> None:
     assert server.initialize_params[0]["hooks"] == []
 
 
-async def test_background_hook_registers_and_modifies_with_own_namespace(
-    tmp_path: Path,
-) -> None:
+async def test_retried_duplicate_attaches_and_catches_up(tmp_path: Path) -> None:
+    """B3: retried=True attaches to a duplicate run_id and catches up its completed text."""
     store = PendingStore(tmp_path / "pending.json")
-    seen_contexts: list[dict[str, Any]] = []
-
-    async def background(context: Mapping[str, Any]) -> Mapping[str, str]:
-        seen_contexts.append(dict(context))
-        return {"clock": "2026-12-16", "memory": "Lives in Kaohsiung."}
-
     async with FakeWeftlineServer() as server:
-        runs = _make_client(server.url, store, background=background)
+        runs = _make_client(server.url, store)
         await runs.start()
         try:
             await server.wait_for_subscription(1)
-            assert server.initialize_params[0]["hooks"] == ["run.before"]
+            # Pre-register the run on the server as if an earlier attempt succeeded before reply drop.
+            params = {
+                "agent": AGENT,
+                "session": "1:2:3",
+                "request_id": "side-01TEST",
+                "input": [{"type": "text", "text": "hello"}],
+            }
+            created = server.default_start_run(params)
+            run_id = created["run_id"]
+            server.set_run_state(run_id, "completed", text="Recovered summary")
 
-            reply = await server.call_hook(
-                _hook_params(
-                    context={
-                        "discord.user_id": "1",
-                        "discord.guild_id": "2",
-                        "discord.origin": "message",
-                        "other.user_id": "999",
-                    }
-                )
+            req = RunRequest(
+                message_id=9001,
+                channel_id=2,
+                session="1:2:3",
+                text="hello",
+                context={},
+                metadata={},
+                when_busy="queue",
+                retried=True,
+                request_id="side-01TEST",
             )
-            other_point = await server.call_hook(_hook_params(point="tool.before"))
-            other_mode = await server.call_hook(_hook_params(mode="gate"))
-        finally:
-            await runs.aclose()
-
-    assert seen_contexts == [{"user_id": "1", "guild_id": "2", "origin": "message"}]
-    assert reply == {
-        "action": "modify",
-        "data": {
-            "background": [
-                {"name": "clock", "text": "2026-12-16"},
-                {"name": "memory", "text": "Lives in Kaohsiung."},
-            ]
-        },
-    }
-    assert other_point == {"action": "continue"}
-    assert other_mode == {"action": "continue"}
-
-
-async def test_background_hook_skips_blank_texts_and_continues_when_empty(
-    tmp_path: Path,
-) -> None:
-    store = PendingStore(tmp_path / "pending.json")
-    responses: list[dict[str, str]] = [
-        {"clock": "  \n\t ", "empty": "", "nul": "\x00  ", "memory": "kept"},
-        {"clock": "   ", "memory": "\x00"},
-    ]
-
-    async def background(_context: Mapping[str, Any]) -> Mapping[str, str]:
-        return responses.pop(0)
-
-    async with FakeWeftlineServer() as server:
-        runs = _make_client(server.url, store, background=background)
-        await runs.start()
-        try:
-            await server.wait_for_subscription(1)
-            first = await server.call_hook(_hook_params())
-            second = await server.call_hook(_hook_params())
-        finally:
-            await runs.aclose()
-
-    assert first == {
-        "action": "modify",
-        "data": {"background": [{"name": "memory", "text": "kept"}]},
-    }
-    assert second == {"action": "continue"}
-
-
-async def test_background_hook_error_continues_without_logging_message(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    store = PendingStore(tmp_path / "pending.json")
-
-    async def broken_background(_context: Mapping[str, Any]) -> Mapping[str, str]:
-        raise RuntimeError("member wrote SECRET_PHRASE")
-
-    async with FakeWeftlineServer() as server:
-        runs = _make_client(server.url, store, background=broken_background)
-        await runs.start()
-        try:
-            await server.wait_for_subscription(1)
-            with caplog.at_level(logging.WARNING, logger="omh_discord.runs"):
-                reply = await server.call_hook(_hook_params())
-        finally:
-            await runs.aclose()
-
-    assert reply == {"action": "continue"}
-    assert any("RuntimeError" in rec.getMessage() for rec in caplog.records)
-    assert "SECRET_PHRASE" not in caplog.text
-
-
-async def test_background_hook_neutralises_tags_and_drops_nuls(
-    tmp_path: Path,
-) -> None:
-    store = PendingStore(tmp_path / "pending.json")
-
-    async def background(_context: Mapping[str, Any]) -> Mapping[str, str]:
-        return {
-            "memory": (
-                '<background name="x">a\x00b</background>'
-                " </ BACKGROUND > <\x00/background> </background"
-            )
-        }
-
-    async with FakeWeftlineServer() as server:
-        runs = _make_client(server.url, store, background=background)
-        await runs.start()
-        try:
-            await server.wait_for_subscription(1)
-            reply = await server.call_hook(_hook_params())
-        finally:
-            await runs.aclose()
-
-    assert reply == {
-        "action": "modify",
-        "data": {
-            "background": [
-                {
-                    "name": "memory",
-                    "text": (
-                        '&lt;background name="x">ab&lt;/background>'
-                        " &lt;/ BACKGROUND > &lt;/background> &lt;/background"
-                    ),
-                }
-            ]
-        },
-    }
-
-
-async def test_slow_background_hook_does_not_delay_events_or_requests(
-    tmp_path: Path,
-) -> None:
-    store = PendingStore(tmp_path / "pending.json")
-    hook_entered = asyncio.Event()
-    release_hook = asyncio.Event()
-
-    async def slow_background(_context: Mapping[str, Any]) -> Mapping[str, str]:
-        hook_entered.set()
-        await release_hook.wait()
-        return {"clock": "later"}
-
-    async with FakeWeftlineServer() as server:
-        runs = _make_client(server.url, store, background=slow_background)
-        await runs.start()
-        try:
-            await server.wait_for_subscription(1)
-            hook_task = asyncio.create_task(server.call_hook(_hook_params()))
-            await asyncio.wait_for(hook_entered.wait(), timeout=1.0)
-
-            handle = await asyncio.wait_for(runs.run(_make_request(1601)), timeout=0.5)
-            assert handle.run_id is not None
-            await server.emit(
-                "message.delta",
-                handle.run_id,
-                {"message_id": "m1", "text": "fast"},
-                durable=False,
-            )
-            await server.emit("run.completed", handle.run_id, {"text": "fast"})
-            events = await asyncio.wait_for(_collect(handle), timeout=0.5)
+            handle = await runs.run(req)
+            events = [ev async for ev in handle]
             await handle.finish()
-
-            release_hook.set()
-            hook_reply = await asyncio.wait_for(hook_task, timeout=1.0)
         finally:
             await runs.aclose()
 
-    assert events == [
-        TextPreview(message_id="m1", text="fast"),
-        Completed(text="fast"),
-    ]
-    assert hook_reply == {
-        "action": "modify",
-        "data": {"background": [{"name": "clock", "text": "later"}]},
-    }
-
-
-async def test_background_hook_before_initialize_returns(tmp_path: Path) -> None:
-    store = PendingStore(tmp_path / "pending.json")
-    seen_contexts: list[dict[str, Any]] = []
-    early_reply: dict[str, Any] | None = None
-    early_done = asyncio.Event()
-
-    async def background(context: Mapping[str, Any]) -> Mapping[str, str]:
-        seen_contexts.append(dict(context))
-        return {"clock": "early"}
-
-    async with FakeWeftlineServer() as server:
-        init_tasks: list[asyncio.Task[None]] = []
-
-        async def handle_initialize(
-            ws: ServerConnection, req_id: Any, _params: dict[str, Any]
-        ) -> dict[str, Any] | None:
-            async def run_early_hook() -> None:
-                nonlocal early_reply
-                early_reply = await server.call_hook(
-                    _hook_params(
-                        context={
-                            "discord.user_id": "42",
-                            "discord.origin": "message",
-                        }
-                    ),
-                    ws=ws,
-                )
-                early_done.set()
-                await server._send_result(
-                    ws,
-                    req_id,
-                    {
-                        "version": 1,
-                        "plugin": "discord",
-                        "agents": [AGENT],
-                        "observe": [],
-                        "permissions": ["trigger", "subscribe", "hook:run.before"],
-                    },
-                )
-
-            init_tasks.append(asyncio.create_task(run_early_hook()))
-            return None
-
-        server.on_initialize = handle_initialize
-        runs = _make_client(server.url, store, background=background)
-        await runs.start()
-        try:
-            await asyncio.wait_for(early_done.wait(), timeout=2.0)
-            await server.wait_for_subscription(1)
-            await asyncio.gather(*init_tasks)
-        finally:
-            await runs.aclose()
-
-    assert seen_contexts == [{"user_id": "42", "origin": "message"}]
-    assert early_reply == {
-        "action": "modify",
-        "data": {"background": [{"name": "clock", "text": "early"}]},
-    }
-
+    assert events == [Completed("Recovered summary")]
 
 async def test_when_busy_defaults_to_reject_and_forwards_queue(
     tmp_path: Path,

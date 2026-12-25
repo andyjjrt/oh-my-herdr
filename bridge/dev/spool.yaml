@@ -2,8 +2,8 @@
 # Tokens come from ../.env; `make .env` generates them.
 #
 # Every project lives under one root (`omh/`, see SPOOL_ROOT), so tokens are granted on the
-# whole root once: adding a project only touches DISCORD_PROJECTS and bridge.yaml, never this
-# file, and spool needs no restart.
+# whole root once: binding a channel to a project with `/settings` only writes project.md under
+# that root, never this file, and spool needs no restart.
 data_dir: /data
 bind: 0.0.0.0:8787
 max_body_bytes: 16777216
@@ -17,7 +17,9 @@ tokens:
     token_env: SPOOL_ADMIN_TOKEN
     read: [""]
     write: [""]
-  # omh-bridge (bridge.yaml token_env: SPOOL_BRIDGE_TOKEN).
+  # omh-bridge (bridge.yaml token_env: SPOOL_BRIDGE_TOKEN). It reads and writes
+  # {root}/*/project.md for project registration and the project's status, drafts and logs; the
+  # whole omh/ grant covers it.
   - name: bridge
     token_env: SPOOL_BRIDGE_TOKEN
     read: ["omh/"]
@@ -27,8 +29,8 @@ tokens:
     token_env: SPOOL_LEAD_TOKEN
     read: ["omh/"]
     write: []
-  # weftline plugins (scribe / trigger): read requests and feedback, write requests, intents
-  # and feedback under any project.
+  # weftline plugins (the merged Discord + scribe front end): read drafts, status.md and
+  # project.md; write requests, intents, feedback and project.md under any project.
   - name: weftline
     token_env: SPOOL_WEFTLINE_TOKEN
     read: ["omh/"]

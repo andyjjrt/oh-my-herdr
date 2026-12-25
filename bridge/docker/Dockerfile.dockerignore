@@ -1,7 +1,6 @@
 # Build context is bridge/; the image needs only these.
 *
 !docker/
-!weftline/scribe.py
-!weftline/trigger.py
+!weftline/discord_bot.py
 !weftline/omh_discord/
 weftline/omh_discord/__pycache__/

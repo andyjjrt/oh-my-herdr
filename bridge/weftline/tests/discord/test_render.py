@@ -12,7 +12,6 @@ import aiohttp
 import anyio
 import discord
 import pytest
-
 from omh_discord.events import (
     Cancelled,
     Completed,
@@ -204,13 +203,13 @@ async def test_steps_collapse_when_the_answer_is_done() -> None:
     preview = FakePreview()
     stream = ControlledStream(
         [
-            ToolStarted("c1", "scribe.batch_status", {"batch": "why"}),
+            ToolStarted("c1", "scribe.project_status", {}),
             0.02,
             ToolFinished("c1", True),
             0.02,
             TextPreview("m1", "Found it"),
             0.02,
-            ToolStarted("c2", "scribe.run_approve"),
+            ToolStarted("c2", "scribe.run_revise", {"run": "run-1"}),
             0.02,
             ToolFinished("c2", False, "not_found"),
             0.02,
@@ -222,14 +221,14 @@ async def test_steps_collapse_when_the_answer_is_done() -> None:
 
     await render(preview, stream, edit_interval=0.001)
 
-    found = "-# 🔎 Checking the batch: `why` ✓"
-    failed = f"{found}\n-# ✅ Approving the plan ✗ not found"
+    found = "-# 🔎 Checking project status ✓"
+    failed = f"{found}\n-# ✏️ Asking for changes: `run-1` ✗ not found"
     shown = [re.sub(r"\d\.\ds", "0.0s", edit.content) for edit in preview.edits]
     assert shown == [
-        "-# 🔎 Checking the batch: `why`…",
+        "-# 🔎 Checking project status…",
         found,
         f"{found}\n\nFound it",
-        f"{found}\n-# ✅ Approving the plan…\n\nFound it",
+        f"{found}\n-# ✏️ Asking for changes: `run-1`…\n\nFound it",
         f"{failed}\n\nFound it",
         f"{failed}\n\nSorry",
         "-# 🔧 2 tool calls (1 failed) · 0.0s\n\nSorry, no.",

@@ -1,11 +1,12 @@
-"""Entrypoint of the omh-weftline image: weftline core, the scribe tool server and the Discord bot.
+"""Entrypoint of the omh-weftline image: weftline core and the merged Discord + scribe plugin.
 
-Checks the Discord settings, then starts scribe (MCP tool server on 127.0.0.1:8790, for the
-projects in DISCORD_PROJECTS under SPOOL_ROOT, default omh), then weftline core, then the Discord
-bot once core answers /healthz. Without DISCORD_BOT_TOKEN only scribe and core run (SCRIBE_PROJECTS
-is required and names the projects), which is of use only to a front end of your own.
-If any of them exits, the others are stopped and the container exits, so the container's restart
-policy restarts them together. SIGTERM / SIGINT stop them in reverse order.
+The two processes in the container are the plugin (omh_discord: Discord bot, weftline client,
+spool watcher, side runs and the loopback scribe MCP server on SCRIBE_PORT, default 8790) and
+weftline core (port 8787). The entrypoint checks the required settings, starts the plugin first
+and waits for its MCP port, then starts weftline core and waits for /healthz; the plugin connects
+and reconnects to weftline on its own, so the order cannot deadlock. If either process exits, the
+other is stopped and the container exits, so use a restart policy. SIGTERM / SIGINT stop them in
+reverse order.
 
 With arguments, runs weftline with those arguments instead (for example `--check`).
 
@@ -26,8 +27,7 @@ import urllib.request
 from collections.abc import Callable
 
 WEFTLINE = "/usr/local/bin/weftline"
-SCRIBE = "/opt/omh/scribe.py"
-DISCORD_MODULE = "omh_discord"
+PLUGIN = "/opt/omh/discord_bot.py"
 SCRIBE_PORT = 8790
 STOP_GRACE = 10.0
 READY_TIMEOUT = 60.0
@@ -118,26 +118,17 @@ def main() -> int:
     env = dict(os.environ)
     for var in internal:
         env.setdefault(var, secrets.token_hex(24))
-    discord_on = bool(env.get("DISCORD_BOT_TOKEN", "").strip())
-    if discord_on:
-        env.setdefault("DISCORD_STATE_DIR", "/data/discord")
-        # Fail before starting anything when the bot's settings are wrong.
-        from omh_discord.config import ConfigError, load_settings
+    env.setdefault("DISCORD_STATE_DIR", "/data/discord")
+    # Fail before starting anything when the plugin's settings are wrong.
+    from omh_discord.config import ConfigError, load_settings
 
-        try:
-            settings = load_settings(env)
-        except ConfigError as exc:
-            log(f"Discord: {exc}")
-            return 2
-        # scribe writes only to the projects that have a channel.
-        env["SCRIBE_PROJECTS"] = ",".join(settings.projects)
-        env["SPOOL_ROOT"] = settings.spool_root
-    else:
-        if not env.get("SCRIBE_PROJECTS", "").strip():
-            log("SCRIBE_PROJECTS is required when DISCORD_BOT_TOKEN is not set")
-            return 2
-        log("DISCORD_BOT_TOKEN is not set: no front end, only weftline core and scribe")
-    projects = env.get("SCRIBE_PROJECTS", "").strip()
+    try:
+        load_settings(env)
+    except ConfigError as exc:
+        log(str(exc))
+        return 2
+
+    # The plugin's loopback MCP server is reached by weftline core in this container only.
     env["SCRIBE_HOST"] = "127.0.0.1"
     env["SCRIBE_PORT"] = str(SCRIBE_PORT)
     port = weftline_port()
@@ -149,27 +140,33 @@ def main() -> int:
     signal.signal(signal.SIGINT, sup.on_signal)
 
     try:
-        scribe = sup.start("scribe", [sys.executable, SCRIBE], env)
-        if not wait_tcp(SCRIBE_PORT, lambda: not sup.stopping and scribe.poll() is None, time.monotonic() + READY_TIMEOUT):
+        plugin = sup.start("plugin", [sys.executable, PLUGIN], env)
+        if not wait_tcp(
+            SCRIBE_PORT,
+            lambda: not sup.stopping and plugin.poll() is None,
+            time.monotonic() + READY_TIMEOUT,
+        ):
             if sup.stopping:
                 return 0
-            log("scribe did not start")
+            log("the plugin did not open its MCP port")
             return 1
         core = sup.start("weftline", [WEFTLINE, "--config", config], env)
-        if not wait_healthz(port, lambda: not sup.stopping and core.poll() is None, time.monotonic() + READY_TIMEOUT):
+        if not wait_healthz(
+            port,
+            lambda: not sup.stopping and core.poll() is None,
+            time.monotonic() + READY_TIMEOUT,
+        ):
             if sup.stopping:
                 return 0
             log(f"weftline did not answer /healthz on port {port}")
             return 1
-        if discord_on:
-            sup.start("discord", [sys.executable, "-m", DISCORD_MODULE], env)
-        log(f"ready (projects: {projects}" + (", with Discord)" if discord_on else ")"))
+        log("ready")
 
         while not sup.stopping:
             ended = sup.exited()
             if ended is not None:
                 name, code = ended
-                log(f"{name} exited with code {code}; stopping the others")
+                log(f"{name} exited with code {code}; stopping the other")
                 return code or 1
             time.sleep(0.5)
         return 0

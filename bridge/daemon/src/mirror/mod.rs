@@ -1,10 +1,10 @@
-//! Mirror loop: tails `.omh/events.jsonl` and mirrors drafts, coverage, status,
-//! and run lifecycle logs into `spool`.
+//! Mirror loop (v2): tails `.omh/events.jsonl` and mirrors drafts, request states,
+//! run status, and lifecycle logs into `{prefix}/` in `spool`.
 
 pub mod status;
 pub mod tail;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -14,16 +14,16 @@ use spool_client::{Client, Precondition};
 use thiserror::Error;
 
 use crate::config::ProjectConfig;
-use crate::coverage::{compute_coverage, parse_covers};
+use crate::coverage::parse_covers;
 use crate::digest::draft_digest;
 use crate::intent::parse::is_valid_id;
-pub use crate::mirror::status::{BatchStatus, DraftFrontmatter, RunStatus};
-use crate::mirror::status::{
-    StatusError, load_status, parse_draft_frontmatter, render_mirrored_draft, update_status_md,
+pub use crate::mirror::status::{
+    DraftFrontmatter, ProjectStatus, RequestStatus, RunStatus, SubmissionStatus,
 };
+use crate::mirror::status::{StatusError, load_status, render_mirrored_draft, update_status_md};
 use crate::mirror::tail::{EventsTailer, OmhEvent, resolve_omh_dir};
 
-const DEFAULT_LOOKUP_TTL: Duration = Duration::from_secs(5);
+const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(5);
 const MAX_MIRROR_BACKOFF: Duration = Duration::from_secs(30);
 
 /// Errors produced during mirroring.
@@ -45,11 +45,16 @@ pub enum MirrorError {
     Spool(#[from] spool_client::Error),
 }
 
-/// Cached mapping from lead session addresses and run IDs to batch IDs.
-#[derive(Debug, Default)]
-struct BatchLookup {
-    session_to_batch: HashMap<String, String>,
-    run_to_batch: HashMap<String, String>,
+/// Cached mappings loaded from `{prefix}/status.md`.
+///
+/// Retained across unparsable `status.md` errors (T17) so active triage sessions
+/// and runs keep their submission associations until `status.md` is fixed.
+#[derive(Debug, Default, Clone)]
+struct MirrorCache {
+    /// Active triage lead session address -> submission ULID.
+    session_to_submission: HashMap<String, String>,
+    /// Run ID -> source triage submission ULID.
+    run_to_submission: HashMap<String, String>,
 }
 
 /// Per-project mirror engine.
@@ -58,10 +63,10 @@ pub struct ProjectMirror {
     client: Client,
     omh_dir: PathBuf,
     tailer: EventsTailer,
-    lookup: BatchLookup,
+    cache: MirrorCache,
     last_refresh: Option<Instant>,
-    lookup_ttl: Duration,
-    lookup_dirty: bool,
+    cache_ttl: Duration,
+    cache_dirty: bool,
 }
 
 impl ProjectMirror {
@@ -81,10 +86,10 @@ impl ProjectMirror {
             client,
             omh_dir,
             tailer,
-            lookup: BatchLookup::default(),
+            cache: MirrorCache::default(),
             last_refresh: None,
-            lookup_ttl: DEFAULT_LOOKUP_TTL,
-            lookup_dirty: false,
+            cache_ttl: DEFAULT_CACHE_TTL,
+            cache_dirty: false,
         })
     }
 
@@ -103,23 +108,23 @@ impl ProjectMirror {
             client,
             omh_dir,
             tailer,
-            lookup: BatchLookup::default(),
+            cache: MirrorCache::default(),
             last_refresh: None,
-            lookup_ttl: DEFAULT_LOOKUP_TTL,
-            lookup_dirty: false,
+            cache_ttl: DEFAULT_CACHE_TTL,
+            cache_dirty: false,
         })
     }
 
-    /// Override how often the batch lookup cache refreshes on a timer.
+    /// Override how often the status cache refreshes on a timer.
     #[must_use]
-    pub fn with_lookup_ttl(mut self, ttl: Duration) -> Self {
-        self.lookup_ttl = ttl;
+    pub fn with_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.cache_ttl = ttl;
         self
     }
 
-    /// Mark the cached batch lookup dirty so the next event refreshes it.
-    pub fn invalidate_lookup(&mut self) {
-        self.lookup_dirty = true;
+    /// Mark the cached status mappings dirty so the next lookup refreshes them.
+    pub fn invalidate_cache(&mut self) {
+        self.cache_dirty = true;
     }
 
     /// Return the current committed byte offset in `events.jsonl`.
@@ -131,11 +136,9 @@ impl ProjectMirror {
     /// Poll `events.jsonl` once and mirror newly arrived events into spool one at a time.
     ///
     /// The tailer offset is persisted **only after** each event is fully applied
-    /// (or explicitly skipped as permanently invalid/unmapped). If handling an event
+    /// (or explicitly skipped as permanently invalid). If handling an event
     /// returns an error, the tick stops immediately with the offset left before
     /// that event so the next tick retries it.
-    ///
-    /// Returns the number of parsed events processed (including skipped invalid/unmapped events).
     pub async fn tick(&mut self) -> Result<usize, MirrorError> {
         let entries = self.tailer.read_pending()?;
         let mut processed = 0usize;
@@ -187,124 +190,106 @@ impl ProjectMirror {
         }
     }
 
-    fn lookup_needs_refresh(&self) -> bool {
-        self.lookup_dirty
+    fn cache_needs_refresh(&self) -> bool {
+        self.cache_dirty
             || self
                 .last_refresh
-                .is_none_or(|ts| ts.elapsed() >= self.lookup_ttl)
+                .is_none_or(|ts| ts.elapsed() >= self.cache_ttl)
     }
 
-    async fn refresh_lookup(&mut self) -> Result<(), MirrorError> {
-        let batches_prefix = self.project.key("batches/");
-        let entries = self.client.list(&batches_prefix).await?;
-        let mut next = BatchLookup::default();
+    /// Refresh `session_to_submission` and `run_to_submission` from `{prefix}/status.md`.
+    ///
+    /// On an unparsable `status.md` (T17), logs an error and preserves the last good cache.
+    async fn refresh_cache(&mut self) -> Result<(), MirrorError> {
+        let status_key = self.project.key("status.md");
+        let Some(doc) = self.client.get(&status_key).await? else {
+            self.cache = MirrorCache::default();
+            self.last_refresh = Some(Instant::now());
+            self.cache_dirty = false;
+            return Ok(());
+        };
 
-        for entry in entries {
-            let Some(batch) = extract_batch_from_status_key(&batches_prefix, &entry.key) else {
-                continue;
-            };
-            let Some(doc) = self.client.get(&entry.key).await? else {
-                continue;
-            };
-            let (status, _) = match load_status(Some(&doc.content)) {
-                Ok(parsed) => parsed,
-                Err(err) => {
-                    tracing::warn!(
-                        key = %entry.key,
-                        error = %err,
-                        "failed to parse batch status.md; retaining prior run mappings for batch"
-                    );
-                    for (run_id, prev_batch) in &self.lookup.run_to_batch {
-                        if prev_batch == batch {
-                            next.run_to_batch.insert(run_id.clone(), prev_batch.clone());
-                        }
-                    }
-                    continue;
-                }
-            };
-
-            if let Some(lead) = status.triage_lead {
-                next.session_to_batch.insert(lead, batch.to_owned());
+        let (status, _) = match load_status(Some(&doc.content)) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                tracing::error!(
+                    project = %self.project.code,
+                    key = %status_key,
+                    error = %err,
+                    "unparsable status.md while refreshing mirror cache; retaining last good cache"
+                );
+                self.last_refresh = Some(Instant::now());
+                self.cache_dirty = false;
+                return Ok(());
             }
-            for (run_id, run_status) in status.runs {
-                if !is_valid_id(&run_id) {
-                    tracing::warn!(
-                        key = %entry.key,
-                        run = %run_id,
-                        "ignoring invalid run id in status.md"
-                    );
-                    continue;
-                }
-                next.run_to_batch.insert(run_id, batch.to_owned());
-                if !is_terminal_run_state(&run_status.state)
-                    && let Some(lead) = run_status.lead
-                {
-                    next.session_to_batch.insert(lead, batch.to_owned());
-                }
+        };
+
+        let mut next = MirrorCache::default();
+        for (sub_id, sub) in status.submissions {
+            if sub.state == "drafting"
+                && let Some(lead) = sub.lead
+            {
+                next.session_to_submission.insert(lead, sub_id);
+            }
+        }
+        for (run_id, run_st) in status.runs {
+            if let Some(sub_id) = run_st.submission {
+                next.run_to_submission.insert(run_id, sub_id);
             }
         }
 
-        self.lookup = next;
+        self.cache = next;
         self.last_refresh = Some(Instant::now());
-        self.lookup_dirty = false;
+        self.cache_dirty = false;
         Ok(())
     }
 
-    async fn resolve_batch(&mut self, ev: &OmhEvent) -> Result<Option<String>, MirrorError> {
+    async fn resolve_submission(
+        &mut self,
+        run: &str,
+        session: Option<&str>,
+    ) -> Result<Option<String>, MirrorError> {
         let mut refreshed = false;
-        if self.lookup_needs_refresh() {
-            self.refresh_lookup().await?;
+        if self.cache_needs_refresh() {
+            self.refresh_cache().await?;
             refreshed = true;
         }
 
-        // Prefer exact run -> batch mapping whenever the event carries a run.
-        if let Some(run) = ev.run.as_deref() {
-            if let Some(batch) = self.lookup.run_to_batch.get(run) {
-                return Ok(Some(batch.clone()));
-            }
-            // Before falling back to session_to_batch (which could be stale if the
-            // run was added to another batch's status.md), refresh once.
-            if !refreshed {
-                self.refresh_lookup().await?;
-                refreshed = true;
-                if let Some(batch) = self.lookup.run_to_batch.get(run) {
-                    return Ok(Some(batch.clone()));
-                }
-            }
+        if let Some(sub) = self.cache.run_to_submission.get(run) {
+            return Ok(Some(sub.clone()));
         }
-
-        if let Some(session) = ev.session.as_deref()
-            && let Some(batch) = self.lookup.session_to_batch.get(session)
+        if let Some(sess) = session
+            && let Some(sub) = self.cache.session_to_submission.get(sess)
         {
-            return Ok(Some(batch.clone()));
+            return Ok(Some(sub.clone()));
         }
 
         if !refreshed {
-            self.refresh_lookup().await?;
-            return Ok(self.lookup_cached(ev));
+            self.refresh_cache().await?;
+            if let Some(sub) = self.cache.run_to_submission.get(run) {
+                return Ok(Some(sub.clone()));
+            }
+            if let Some(sess) = session
+                && let Some(sub) = self.cache.session_to_submission.get(sess)
+            {
+                return Ok(Some(sub.clone()));
+            }
         }
 
         Ok(None)
     }
 
-    fn lookup_cached(&self, ev: &OmhEvent) -> Option<String> {
-        if let Some(run) = ev.run.as_deref()
-            && let Some(batch) = self.lookup.run_to_batch.get(run)
-        {
-            return Some(batch.clone());
-        }
-        if let Some(session) = ev.session.as_deref()
-            && let Some(batch) = self.lookup.session_to_batch.get(session)
-        {
-            return Some(batch.clone());
-        }
-        None
-    }
-
     async fn handle_event(&mut self, ev: &OmhEvent, event_offset: u64) -> Result<(), MirrorError> {
-        if ev.event == "unbound" {
-            self.lookup_dirty = true;
-            return Ok(());
+        match ev.event.as_str() {
+            "unbound" => {
+                self.handle_unbound(ev, event_offset).await?;
+                return Ok(());
+            }
+            "blocked_report" => {
+                self.handle_blocked_report(ev, event_offset).await?;
+                return Ok(());
+            }
+            _ => {}
         }
 
         let Some(run) = ev.run.as_deref() else {
@@ -321,27 +306,11 @@ impl ProjectMirror {
             return Ok(());
         }
 
-        let Some(batch) = self.resolve_batch(ev).await? else {
-            return Ok(());
-        };
-        if !is_valid_id(&batch) {
-            tracing::warn!(
-                project = %self.project.code,
-                batch = %batch,
-                run,
-                event = %ev.event,
-                offset = event_offset,
-                "skipping event with invalid batch id"
-            );
-            return Ok(());
-        }
-
         match ev.event.as_str() {
-            "draft" => self.handle_draft(&batch, run, ev).await?,
-            "wave_settled" | "alert" | "finished" | "closed" | "approved" | "approval_rejected"
-            | "bound" => {
-                self.handle_lifecycle_event(&batch, run, ev, event_offset)
-                    .await?;
+            "draft" => self.handle_draft(run, ev).await?,
+            "approved" | "approval_rejected" | "bound" | "wave_settled" | "alert" | "finished"
+            | "closed" => {
+                self.handle_lifecycle_event(run, ev, event_offset).await?;
             }
             _ => {}
         }
@@ -349,12 +318,76 @@ impl ProjectMirror {
         Ok(())
     }
 
-    async fn handle_draft(
+    async fn handle_unbound(
         &mut self,
-        batch: &str,
-        run: &str,
         ev: &OmhEvent,
+        event_offset: u64,
     ) -> Result<(), MirrorError> {
+        self.cache_dirty = true;
+        let Some(run) = ev.run.as_deref() else {
+            return Ok(());
+        };
+        if !is_valid_id(run) {
+            return Ok(());
+        }
+
+        let status_key = self.project.key("status.md");
+        let run_owned = run.to_owned();
+        let ev_session = ev.session.clone();
+        let at = if ev.at.is_empty() {
+            Utc::now().to_rfc3339()
+        } else {
+            ev.at.clone()
+        };
+
+        if let Err(err) = update_status_md(&self.client, &status_key, |st| {
+            let Some(entry) = st.runs.get_mut(&run_owned) else {
+                return false;
+            };
+            let matches_lead = ev_session.is_none() || entry.lead == ev_session;
+            if entry.lead.is_some() && matches_lead {
+                entry.lead = None;
+                entry.last_event = Some("unbound".to_owned());
+                entry.at = Some(at.clone());
+                true
+            } else {
+                false
+            }
+        })
+        .await
+        {
+            if is_unparsable_status(&err) {
+                tracing::error!(
+                    project = %self.project.code,
+                    key = %status_key,
+                    error = %err,
+                    "unparsable status.md while handling unbound; skipping without overwriting"
+                );
+            } else {
+                return Err(err.into());
+            }
+        }
+
+        self.write_event_log(run, ev, event_offset).await?;
+        Ok(())
+    }
+
+    async fn handle_blocked_report(
+        &self,
+        ev: &OmhEvent,
+        event_offset: u64,
+    ) -> Result<(), MirrorError> {
+        let Some(run) = ev.run.as_deref() else {
+            return Ok(());
+        };
+        if !is_valid_id(run) {
+            return Ok(());
+        }
+        self.write_event_log(run, ev, event_offset).await?;
+        Ok(())
+    }
+
+    async fn handle_draft(&mut self, run: &str, ev: &OmhEvent) -> Result<(), MirrorError> {
         let draft_path = self.omh_dir.join("runs").join(run).join("draft.md");
         let raw_draft = match fs::read_to_string(&draft_path) {
             Ok(content) => content,
@@ -368,6 +401,23 @@ impl ProjectMirror {
             }
             Err(err) => return Err(err.into()),
         };
+
+        // A late `draft` event (a revise lead killed during cancel, a bound session writing
+        // `draft.md` after approval) must not republish `drafts/{run}.md` for a decided run:
+        // the plugin would reopen its card.
+        let status_key = self.project.key("status.md");
+        if let Some(doc) = self.client.get(&status_key).await?
+            && let Ok((st, _)) = load_status(Some(&doc.content))
+            && let Some(entry) = st.runs.get(run)
+            && !draft_mirrorable(&entry.state)
+        {
+            tracing::info!(
+                run,
+                state = %entry.state,
+                "ignoring draft event for a run that is no longer an unapproved draft"
+            );
+            return Ok(());
+        }
 
         let digest = draft_digest(&raw_draft);
         if let Some(ev_digest) = ev.digest.as_deref()
@@ -386,80 +436,182 @@ impl ProjectMirror {
         } else {
             ev.at.clone()
         };
+        let submission = self.resolve_submission(run, ev.session.as_deref()).await?;
 
         let fm = DraftFrontmatter {
             run: run.to_owned(),
-            digest,
-            covers,
+            digest: digest.clone(),
+            covers: covers.clone(),
+            submission: submission.clone(),
             updated_at: updated_at.clone(),
         };
         let mirrored = render_mirrored_draft(&fm, &raw_draft)?;
-        let draft_key = self
-            .project
-            .key(&format!("batches/{batch}/drafts/{run}.md"));
+        let draft_key = self.project.key(&format!("drafts/{run}.md"));
         self.client
             .put(&draft_key, &mirrored, Precondition::None)
             .await?;
 
-        self.lookup
-            .run_to_batch
-            .insert(run.to_owned(), batch.to_owned());
+        if let Some(ref sub) = submission {
+            self.cache
+                .run_to_submission
+                .insert(run.to_owned(), sub.clone());
+        }
 
-        // Record the run in status.md.
-        self.update_run_status(batch, run, "draft", ev).await?;
+        // Update status.md (run entry + request state machine + T15 queued invalidation).
+        let run_owned = run.to_owned();
+        let digest_owned = digest.clone();
+        let covers_owned = covers.clone();
+        let submission_owned = submission.clone();
+        let at_owned = updated_at.clone();
 
-        // Recompute coverage.md for the batch.
-        self.recompute_coverage(batch).await?;
+        let mut queued_invalidated: Option<String> = None;
+        let mut duplicate_cover_warnings: Vec<(String, String)> = Vec::new();
+
+        match update_status_md(&self.client, &status_key, |st| {
+            queued_invalidated = None;
+            duplicate_cover_warnings.clear();
+
+            let entry = st.runs.entry(run_owned.clone()).or_default();
+
+            // T15: if the run was queued with a different digest, return it to `draft`
+            // and clear `approved_digest`.
+            let was_queued_and_invalidated = entry.state == "queued"
+                && entry.approved_digest.as_deref() != Some(digest_owned.as_str());
+
+            if was_queued_and_invalidated {
+                queued_invalidated = entry.approved_digest.take();
+                entry.state = "draft".to_owned();
+            } else if !draft_mirrorable(&entry.state) {
+                // Do not regress a run already in launching/approved/running/alert/terminal.
+                return false;
+            }
+
+            let prev_covers = entry.covers.clone();
+
+            if entry.state.is_empty() || entry.state == "approval_rejected" {
+                entry.state = "draft".to_owned();
+            }
+            if entry.submission.is_none() {
+                entry.submission = submission_owned.clone();
+            }
+            let effective_submission = entry.submission.clone();
+            entry.covers = covers_owned.clone();
+            entry.last_event = Some("draft".to_owned());
+            entry.at = Some(at_owned.clone());
+
+            // Request state machine: newly covered requests -> `in_draft`.
+            let new_set: BTreeSet<&str> = covers_owned.iter().map(String::as_str).collect();
+            for req_id in &covers_owned {
+                if !is_valid_id(req_id) {
+                    continue;
+                }
+                match st.requests.get_mut(req_id) {
+                    Some(req) => match req.state.as_str() {
+                        "deferred" | "rejected" | "approved" | "done" => {
+                            // Never overwrite deferred/rejected/approved/done.
+                        }
+                        "in_draft" => {
+                            if let Some(ref existing_run) = req.run
+                                && existing_run != &run_owned
+                            {
+                                duplicate_cover_warnings
+                                    .push((req_id.clone(), existing_run.clone()));
+                            }
+                        }
+                        _ => {
+                            // `unplanned` or `submitted` -> `in_draft`
+                            req.state = "in_draft".to_owned();
+                            req.run = Some(run_owned.clone());
+                            if req.submission.is_none() {
+                                req.submission = effective_submission.clone();
+                            }
+                            req.reason = None;
+                            req.updated_at = at_owned.clone();
+                        }
+                    },
+                    None => {
+                        st.requests.insert(
+                            req_id.clone(),
+                            RequestStatus {
+                                state: "in_draft".to_owned(),
+                                submission: effective_submission.clone(),
+                                run: Some(run_owned.clone()),
+                                reason: None,
+                                updated_at: at_owned.clone(),
+                            },
+                        );
+                    }
+                }
+            }
+
+            // Request state machine: requests dropped from revised draft -> `unplanned`.
+            for prev_req in &prev_covers {
+                if new_set.contains(prev_req.as_str()) {
+                    continue;
+                }
+                if let Some(req) = st.requests.get_mut(prev_req)
+                    && req.state == "in_draft"
+                    && req.run.as_deref() == Some(run_owned.as_str())
+                {
+                    req.state = "unplanned".to_owned();
+                    req.run = None;
+                    req.submission = None;
+                    req.reason = Some("dropped from revised draft".to_owned());
+                    req.updated_at = at_owned.clone();
+                }
+            }
+
+            true
+        })
+        .await
+        {
+            Ok(_) => {}
+            Err(err) if is_unparsable_status(&err) => {
+                tracing::error!(
+                    project = %self.project.code,
+                    key = %status_key,
+                    error = %err,
+                    "unparsable status.md while handling draft; skipping without overwriting"
+                );
+                return Ok(());
+            }
+            Err(err) => return Err(err.into()),
+        }
+
+        if let Some(old_digest) = queued_invalidated {
+            let msg = format!(
+                "approval_rejected: run {run} revised while queued (queued_digest={old_digest}, new_digest={digest})"
+            );
+            self.append_log_warn(&msg).await;
+        }
+
+        for (req_id, existing_run) in duplicate_cover_warnings {
+            let msg = format!(
+                "warning: draft {run} also covers request {req_id}, already covered by {existing_run}; keeping {existing_run}"
+            );
+            tracing::warn!(
+                project = %self.project.code,
+                run,
+                request = %req_id,
+                existing_run = %existing_run,
+                "duplicate request coverage across drafts"
+            );
+            self.append_log_warn(&msg).await;
+        }
+
         Ok(())
     }
 
     async fn handle_lifecycle_event(
         &mut self,
-        batch: &str,
         run: &str,
         ev: &OmhEvent,
         event_offset: u64,
     ) -> Result<(), MirrorError> {
         let state = event_to_run_state(&ev.event);
-        self.update_run_status(batch, run, state, ev).await?;
-
-        self.lookup
-            .run_to_batch
-            .insert(run.to_owned(), batch.to_owned());
-        if is_terminal_run_state(state) || matches!(ev.event.as_str(), "bound" | "approved") {
-            self.lookup_dirty = true;
-        }
-
-        let log_filename = event_log_filename(event_offset, run, ev);
-        let log_key = self
-            .project
-            .key(&format!("batches/{batch}/log/{log_filename}"));
-        let log_line = format_log_entry(run, ev);
-        match self.client.create(&log_key, &log_line).await {
-            Ok(_) => {}
-            Err(spool_client::Error::Conflict { .. }) => {
-                // Already written on a previous attempt; replay is a no-op.
-                tracing::debug!(
-                    key = %log_key,
-                    offset = event_offset,
-                    "deduplicated replayed mirror log entry"
-                );
-            }
-            Err(err) => return Err(err.into()),
-        }
-        Ok(())
-    }
-
-    async fn update_run_status(
-        &self,
-        batch: &str,
-        run: &str,
-        new_state: &str,
-        ev: &OmhEvent,
-    ) -> Result<(), MirrorError> {
-        let status_key = self.project.key(&format!("batches/{batch}/status.md"));
-        let run_id = run.to_owned();
-        let state_str = new_state.to_owned();
+        let status_key = self.project.key("status.md");
+        let run_owned = run.to_owned();
+        let state_str = state.to_owned();
         let event_name = ev.event.clone();
         let wave = ev.wave;
         let lead = ev.session.clone();
@@ -468,9 +620,15 @@ impl ProjectMirror {
         } else {
             ev.at.clone()
         };
+        let finished_json_exists = self
+            .omh_dir
+            .join("runs")
+            .join(run)
+            .join("finished.json")
+            .exists();
 
-        update_status_md(&self.client, &status_key, |status| {
-            let entry = status.runs.entry(run_id.clone()).or_default();
+        match update_status_md(&self.client, &status_key, |st| {
+            let entry = st.runs.entry(run_owned.clone()).or_default();
 
             // Ignore replayed events older than the run's recorded timestamp.
             if !ev.at.is_empty()
@@ -484,18 +642,6 @@ impl ProjectMirror {
                 return false;
             }
 
-            // A `draft` event must never overwrite an execution lead or move a run
-            // already past `draft` back to `draft`.
-            if event_name == "draft"
-                && !entry.state.is_empty()
-                && !matches!(entry.state.as_str(), "draft" | "approval_rejected")
-            {
-                return false;
-            }
-
-            // `approval_rejected` (e.g. from a stale or duplicate drop) must not
-            // regress a run already in approved/running/alert/terminal state; the
-            // event is still recorded in the batch log.
             if event_name == "approval_rejected"
                 && matches!(
                     entry.state.as_str(),
@@ -505,75 +651,135 @@ impl ProjectMirror {
                 return false;
             }
 
-            // Do not regress a terminal state back to a non-terminal state on replay.
             if is_terminal_run_state(&entry.state) && !is_terminal_run_state(&state_str) {
                 return false;
             }
 
+            let prev_state = entry.state.clone();
             entry.state = state_str.clone();
             if let Some(w) = wave {
                 entry.wave = Some(w);
             }
             entry.last_event = Some(event_name.clone());
-            // `lead` is the run's execution lead. `draft` and `approval_rejected` come from the
-            // triage session, so they must not set it: an approve would then find that live lead
-            // and ignore itself as a duplicate, and cancelling the run would close the triage lead.
             if let Some(ref l) = lead
-                && !matches!(event_name.as_str(), "draft" | "approval_rejected")
+                && event_name != "approval_rejected"
             {
                 entry.lead = Some(l.clone());
             }
             entry.at = Some(at.clone());
+
+            // Request state machine transitions driven by lifecycle events.
+            match event_name.as_str() {
+                "approved" => {
+                    for req in st.requests.values_mut() {
+                        if req.state == "in_draft" && req.run.as_deref() == Some(run_owned.as_str())
+                        {
+                            req.state = "approved".to_owned();
+                            req.updated_at = at.clone();
+                        }
+                    }
+                }
+                "finished" => {
+                    for req in st.requests.values_mut() {
+                        if req.state == "approved" && req.run.as_deref() == Some(run_owned.as_str())
+                        {
+                            req.state = "done".to_owned();
+                            req.updated_at = at.clone();
+                        }
+                    }
+                }
+                "closed" => {
+                    let is_finished = prev_state == "finished" || finished_json_exists;
+                    for req in st.requests.values_mut() {
+                        if req.state == "approved" && req.run.as_deref() == Some(run_owned.as_str())
+                        {
+                            if is_finished {
+                                req.state = "done".to_owned();
+                                req.updated_at = at.clone();
+                            } else {
+                                req.state = "unplanned".to_owned();
+                                req.run = None;
+                                req.submission = None;
+                                req.reason = Some("run closed without finishing".to_owned());
+                                req.updated_at = at.clone();
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+
             true
         })
-        .await?;
+        .await
+        {
+            Ok(_) => {}
+            Err(err) if is_unparsable_status(&err) => {
+                tracing::error!(
+                    project = %self.project.code,
+                    key = %status_key,
+                    error = %err,
+                    "unparsable status.md while handling lifecycle event; skipping without overwriting"
+                );
+            }
+            Err(err) => return Err(err.into()),
+        }
 
+        if is_terminal_run_state(state) || matches!(ev.event.as_str(), "bound" | "approved") {
+            self.cache_dirty = true;
+        }
+
+        self.write_event_log(run, ev, event_offset).await?;
         Ok(())
     }
 
-    async fn recompute_coverage(&self, batch: &str) -> Result<(), MirrorError> {
-        let status_key = self.project.key(&format!("batches/{batch}/status.md"));
-        let doc = self.client.get(&status_key).await?;
-        let (status, _) = load_status(doc.as_ref().map(|d| d.content.as_str()))?;
-
-        let drafts_prefix = self.project.key(&format!("batches/{batch}/drafts/"));
-        let draft_entries = self.client.list(&drafts_prefix).await?;
-        let mut drafts_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
-
-        for entry in draft_entries {
-            let Some(doc) = self.client.get(&entry.key).await? else {
-                continue;
-            };
-            if let Some(fm) = parse_draft_frontmatter(&doc.content)? {
-                drafts_map.insert(fm.run, fm.covers);
-            } else {
-                let run_name = entry
-                    .key
-                    .strip_prefix(&drafts_prefix)
-                    .unwrap_or(&entry.key)
-                    .trim_end_matches(".md")
-                    .to_owned();
-                drafts_map.insert(run_name, parse_covers(&doc.content));
+    async fn write_event_log(
+        &self,
+        run: &str,
+        ev: &OmhEvent,
+        event_offset: u64,
+    ) -> Result<(), MirrorError> {
+        let log_filename = event_log_filename(event_offset, run, ev);
+        let log_key = self.project.key(&format!("log/{log_filename}"));
+        let log_line = format_log_entry(run, ev);
+        match self.client.create(&log_key, &log_line).await {
+            Ok(_) => Ok(()),
+            Err(spool_client::Error::Conflict { .. }) => {
+                tracing::debug!(
+                    key = %log_key,
+                    offset = event_offset,
+                    "deduplicated replayed mirror log entry"
+                );
+                Ok(())
             }
+            Err(err) => Err(err.into()),
         }
+    }
 
-        let report = compute_coverage(&status.requests, &drafts_map, &status.decisions);
-        let coverage_key = self.project.key(&format!("batches/{batch}/coverage.md"));
-        self.client
-            .put(&coverage_key, &report.markdown, Precondition::None)
-            .await?;
-        Ok(())
+    async fn append_log_warn(&self, msg: &str) {
+        let log_prefix = self.project.key("log");
+        let line = format!("[{}] {msg}\n", Utc::now().to_rfc3339());
+        if let Err(err) = self.client.append_log(&log_prefix, &line).await {
+            tracing::warn!(
+                project = %self.project.code,
+                error = %err,
+                msg,
+                "failed to append mirror log"
+            );
+        }
     }
 }
 
-fn extract_batch_from_status_key<'a>(batches_prefix: &str, key: &'a str) -> Option<&'a str> {
-    let rest = key.strip_prefix(batches_prefix)?;
-    let batch = rest.strip_suffix("/status.md")?;
-    if !batch.contains('/') && is_valid_id(batch) {
-        Some(batch)
-    } else {
-        None
-    }
+/// Run states (empty = unknown run) whose draft the bridge still mirrors.
+fn draft_mirrorable(state: &str) -> bool {
+    matches!(
+        state,
+        "" | "draft" | "approval_rejected" | "revising" | "queued"
+    )
+}
+
+fn is_unparsable_status(err: &StatusError) -> bool {
+    matches!(err, StatusError::MissingFrontmatter | StatusError::Yaml(_))
 }
 
 fn is_terminal_run_state(state: &str) -> bool {
@@ -620,6 +826,12 @@ fn format_log_detail(ev: &OmhEvent) -> String {
             let verdict = ev.verdict.as_deref().unwrap_or("?");
             format!("alert worker={worker} task={task} phase={phase} verdict={verdict}")
         }
+        "blocked_report" => {
+            let worker = ev.worker.as_deref().unwrap_or("?");
+            let task = ev.task.as_deref().unwrap_or("?");
+            format!("blocked_report worker={worker} task={task}")
+        }
+        "unbound" => "unbound".to_owned(),
         "approval_rejected" => {
             let d = ev.digest.as_deref().unwrap_or("?");
             format!("approval rejected (digest={d})")
