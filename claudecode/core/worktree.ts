@@ -324,6 +324,95 @@ export async function ensureWorktree(
   return { path: await realPath($, target.path), branch: target.branch, created: true }
 }
 
+export type EnsureCommitWorktreeResult = { path: string; commit: string; created: boolean } | { error: string }
+
+const COMMIT_SHA = /^[0-9a-fA-F]{40}$/
+
+/**
+ * Create or reuse a detached-HEAD git worktree at `<directory>/<repo>/<name>` pinned to `commit`.
+ * Never creates a branch, never runs hooks/filters/submodules/fsmonitor, and never deletes or resets.
+ */
+export async function ensureCommitWorktree(
+  $: Engine,
+  opts: { root: string; directory: string; name: string; commit: string },
+): Promise<EnsureCommitWorktreeResult> {
+  if (!isSafeRunId(opts.name)) {
+    return { error: `invalid review worktree name '${opts.name}': must be a single safe path segment` }
+  }
+  const commit = opts.commit.trim().toLowerCase()
+  if (!COMMIT_SHA.test(commit)) {
+    return { error: `invalid commit SHA '${opts.commit}'` }
+  }
+  const name = await repoName($, opts.root)
+  if (name === null) return { error: `'${opts.root}' is not a git repository` }
+
+  const expanded = await expandDirectory($, opts.directory.trim())
+  if ('error' in expanded) return expanded
+  const target = worktreeTarget({ directory: expanded.path, repoName: name, run: opts.name })
+  if ('error' in target) return target
+
+  const listRes = await $.process.run(['git', '-C', opts.root, 'worktree', 'list', '--porcelain'], { timeoutMs: 15_000 })
+  if (listRes.exitCode !== 0) {
+    return { error: `git worktree list failed: ${listRes.stderr.trim() || `exit ${listRes.exitCode}`}` }
+  }
+  const entries = parseWorktreeList(listRes.stdout)
+  const targetReal = await realPath($, target.path)
+  const resolved = await Promise.all(entries.map(async e => ({ entry: e, real: await realPath($, e.path) })))
+
+  const byPath = resolved.find(e => e.real === targetReal)
+  if (byPath) {
+    if (byPath.entry.prunable || byPath.entry.bare) {
+      return { error: `worktree at ${target.path} is ${byPath.entry.bare ? 'bare' : 'prunable/missing'} and cannot be reused` }
+    }
+    if (byPath.entry.detached && byPath.entry.head?.toLowerCase() === commit) {
+      return { path: byPath.real, commit, created: false }
+    }
+    const actual = byPath.entry.branch ? `branch '${byPath.entry.branch}'` : `detached HEAD ${byPath.entry.head ?? 'unknown'}`
+    return { error: `worktree at ${target.path} is on ${actual}, expected detached ${commit}` }
+  }
+
+  if ((await $.fs.exists(target.path)) || (targetReal !== target.path && (await $.fs.exists(targetReal)))) {
+    return { error: `path already exists and is not a worktree for ${commit}: ${target.path}` }
+  }
+
+  // Checking out untrusted files must not run anything: no hooks, fsmonitor or submodules, and no filter the user has
+  // configured (the PR's own .gitattributes picks which files go through one). Links become plain files, so none leads out.
+  const filterRes = await $.process.run(['git', '-C', opts.root, 'config', '--null', '--name-only', '--get-regexp', '^filter\\..*\\.(smudge|process|required)$'], { timeoutMs: 15_000 })
+  if (filterRes.exitCode > 1) {
+    return { error: `could not read the configured git filters: ${filterRes.stderr.trim() || `exit ${filterRes.exitCode}`}` }
+  }
+  const filters = new Set(['filter.lfs', ...filterRes.stdout.split('\0').filter(Boolean).map(k => k.slice(0, k.lastIndexOf('.')))])
+  const odd = [...filters].find(f => f.includes('=')) // `-c key=value` cannot name it
+  if (odd !== undefined) return { error: `cannot turn off the git filter '${odd}' for an untrusted checkout` }
+  const addRes = await $.process.run(
+    [
+      'git',
+      '-C',
+      opts.root,
+      '-c',
+      'core.hooksPath=/dev/null',
+      '-c',
+      'core.fsmonitor=false',
+      '-c',
+      'submodule.recurse=false',
+      '-c',
+      'core.symlinks=false',
+      ...[...filters].flatMap(f => ['-c', `${f}.smudge=`, '-c', `${f}.process=`, '-c', `${f}.required=false`]),
+      'worktree',
+      'add',
+      '--detach',
+      '--',
+      target.path,
+      commit,
+    ],
+    { timeoutMs: WORKTREE_ADD_TIMEOUT_MS },
+  )
+  if (addRes.exitCode !== 0) {
+    return { error: `git worktree add --detach failed: ${addRes.stderr.trim() || addRes.stdout.trim() || `exit ${addRes.exitCode}`}` }
+  }
+  return { path: await realPath($, target.path), commit, created: true }
+}
+
 // ------------------------------------------------------------------ runSetup
 
 export type SetupResult = { ok: true } | { ok: false; error: string }

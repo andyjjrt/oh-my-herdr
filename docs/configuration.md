@@ -361,15 +361,18 @@ The worker starts in the worktree, so the central `.omh/` is outside its workspa
 
 ### Placeholders in `args`
 
-Agent `args` (`agents.<name>.args`) and profile `args` accept these placeholders:
+Agent `args` (`agents.<name>.args`), `review_args` and profile `args` accept these placeholders:
 
 | Placeholder | Expands to |
 | --- | --- |
 | `{cwd}` | The worker's start directory (for example, the worktree). |
 | `{root}` | The lead's checkout. |
 | `{omh_dir}` | The absolute central `.omh` directory. |
+| `{pr_worktree}` | *Reviews only.* The detached PR worktree the reviewer reads. |
+| `{review_in}` | *Reviews only.* The `in-<id>` folder beside the worktree (prompts and diff, read access). |
+| `{review_out}` | *Reviews only.* The `out-<id>` folder beside the worktree; the only folder a reviewer may write to. |
 
-When an argument holds a JSON value (`{...}`, `[...]` or `--flag={...}`), placeholder values are JSON-escaped, so a path containing `"` or `\` cannot break it. A bare `{omh_dir}` or a plain path gets the value as is. Agent-level `args` are prepended before the profile's `args`.
+When an argument holds a JSON value (`{...}`, `[...]` or `--flag={...}`), placeholder values are JSON-escaped, so a path containing `"` or `\` cannot break it. A bare `{omh_dir}` or a plain path gets the value as is. Agent-level `args` are prepended before the profile's `args`; for `/omh review` (see [review.md](review.md)) the agent's `review_args` replace its `args` and come after the profile's `args`. The review placeholders are set only for `/omh review`.
 
 The built-in `agy` entry uses this to cover every worktree without a per-repo edit:
 
@@ -516,6 +519,7 @@ You can define custom CLI agents or override built-in ones under `"agents"`:
 
 - **`host`:** For `"launch": "subagent"` agents — either `"claudecode"` (default) or `"opencode"` (used by `oc-subagent` in [agents.json](../skills/oh-my-herdr/assets/agents.json)). Profiles for the other host are automatically filtered out so one config works on both.
 - **`args`:** Extra launch arguments for every profile of this agent, prepended before the profile's `args`. `{cwd}`, `{root}` and `{omh_dir}` expand at spawn ([details](#placeholders-in-args)).
+- **`review_args`:** The read-only launch for `/omh review` ([review.md](review.md)). They **replace** the agent's `args` for a review (those may open `.omh/` for workers) and come after the profile's own `args`, so they win; flags in the profile's `args` that would widen a reviewer's access (`--dangerously-skip-permissions`, `--allow-dangerously-skip-permissions`, `--settings`, `--add-dir`, `--mcp-config`, `--plugin-dir`, `--plugin-url`, `--agents`, `--allowedTools`, `--permission-prompt-tool`, `--permission`, `--extension`) are dropped with their values first, so a model setup must not depend on them. Deny reads and writes in `{root}`: reviewers start there. They accept the `args` placeholders plus `{pr_worktree}`, `{review_in}` and `{review_out}` ([details](#placeholders-in-args)). An agent without `review_args` is never used for a review: routing skips its profiles and says why. The built-in entries that ship with `review_args` are `claude`, `senpi` and `agy`; `pi`, `opencode` and the subagent agents have none (add `review_args` under `agents.<name>` in `config.json` to make another agent usable). The reviewer's model and profile come from the `reviewer` category, and subagent profiles are never used for reviews.
 - **`trust`:** A preflight before a pane worker starts. `"claude-json"` reads `~/.claude.json` (read-only) for a trusted cwd, parent or main checkout and fails fast with how to trust one; the built-in `claude` entry uses it.
 - **`reports`, `min_version`, `version_cmd`:** Declare which backends an agent can report status to, and the minimum required version:
   ```jsonc

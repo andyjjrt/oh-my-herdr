@@ -48,6 +48,7 @@ export type EnvName =
   | 'SENPI_CODING_AGENT_DIR'
   | 'PI_CODING_AGENT_DIR'
   | 'TYPESAFE_API_KEY'
+  | 'AZURE_DEVOPS_EXT_PAT'
 
 /** A value kept by the host across hook dispatches (and, for atoms, hot reloads). */
 export type Cell<T> = { get: () => Promise<T>; set: (fn: (old: T) => T) => Promise<T> }

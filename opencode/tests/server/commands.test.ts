@@ -118,4 +118,26 @@ describe('commands', () => {
       await fake.close()
     }
   })
+
+  test('/omh review lists reviews and rejects bad URLs via synthetic message with resume: false (no model turn)', async () => {
+    const { fake } = await setup({ tools: false })
+    try {
+      const omh = fake.commands.find(command => command.name === 'omh')!
+      expect(omh.description).toContain('review')
+
+      await omh.execute({ sessionID: 'ses_rev', prompt: { text: 'review' }, delivery: 'queue' })
+      const listed = fake.synthetic.at(-1)!
+      expect(listed.sessionID).toBe('ses_rev')
+      expect(listed.text).toContain('no PR reviews yet')
+      expect(listed.resume).toBe(false)
+
+      await omh.execute({ sessionID: 'ses_rev', prompt: { text: 'review not-a-url' }, delivery: 'queue' })
+      const bad = fake.synthetic.at(-1)!
+      expect(bad.text).toContain('invalid PR URL')
+      expect(bad.resume).toBe(false)
+      expect(fake.prompts).toEqual([])
+    } finally {
+      await fake.close()
+    }
+  })
 })

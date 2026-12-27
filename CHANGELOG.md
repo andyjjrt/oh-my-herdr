@@ -1,9 +1,28 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 — unreleased
 
 ### Added
 
+- **`/omh review <PR link> [again]`.** Reviews a GitHub or Azure DevOps pull request of the current
+  repository in the background and saves a one-page Traditional Chinese decision brief: decision
+  card (type, risk, recommended action, evidence completeness, reviewed and not-reviewed scope),
+  data flow and behaviour mismatches, red/yellow findings with `file:line`, minimal reading map and
+  reply questions. Bare `/omh review` lists saved reviews; the same PR and head commit shows its
+  saved brief unless `again` is passed. Links are matched against `origin`, then `upstream`; PR
+  commits are fetched into omh-owned refs, and a detached worktree with git hooks, fsmonitor,
+  submodules, symbolic links and git filters disabled is kept for reading. Reviewers run from the main checkout with
+  read-only `review_args`, first on code only, then against the PR description, and red findings
+  are rechecked by a second reviewer (another model family when available). Every `file:line` is
+  verified against git objects; reviewers never touch run state. Optional `.omh/review.md` project
+  rules set path risk and named checks (read from the main checkout only). `review_args` on an
+  agent replaces its `args` and follows the profile's `args`; models come from the `reviewer`
+  category and subagent profiles are not used. GitHub metadata uses `gh`; Azure DevOps metadata uses
+  `curl` with `AZURE_DEVOPS_EXT_PAT` (a read-only Code token is enough and is never passed to
+  reviewers). Files live in `.omh/reviews/<id>/`; the worktree stays until the user removes it with
+  `git worktree remove`. Reviewers may not read the main checkout, so `worktree.directory` must be
+  outside the repository. Azure DevOps has not been tested against a real server yet. See
+  [docs/review.md](docs/review.md).
 - **Task graph.** A live, read-only view that draws the run's tasks and their dependencies like
   `git log --graph`, with states, workers and gates. It comes as a mod for the Herdr app
   (`graph/app/`) and as a herdr plugin (`herdr plugin install andyjjrt/oh-my-herdr`), which also runs

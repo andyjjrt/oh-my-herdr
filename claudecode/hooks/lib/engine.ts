@@ -42,6 +42,7 @@ export async function readEnv($: EngineInterface): Promise<Partial<Record<EnvNam
     ['SENPI_CODING_AGENT_DIR', await $.env.get('SENPI_CODING_AGENT_DIR')],
     ['PI_CODING_AGENT_DIR', await $.env.get('PI_CODING_AGENT_DIR')],
     ['TYPESAFE_API_KEY', await $.env.get('TYPESAFE_API_KEY')],
+    ['AZURE_DEVOPS_EXT_PAT', await $.env.get('AZURE_DEVOPS_EXT_PAT')],
   ]
   const out: Partial<Record<EnvName, string>> = {}
   for (const [k, v] of pairs) if (v !== undefined && v !== '') out[k] = v

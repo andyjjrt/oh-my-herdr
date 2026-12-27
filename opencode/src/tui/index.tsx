@@ -188,7 +188,7 @@ export default Plugin.define({
       commands: [
         {
           id: 'oh-my-herdr.omh',
-          title: 'oh-my-herdr: status | plan | approve | runs | close | quota | check | board | teardown',
+          title: 'oh-my-herdr: status | plan | approve | review | runs | close | quota | check | board | teardown',
           group: 'oh-my-herdr',
           slash: { name: 'omh', arguments: true },
           palette: true,

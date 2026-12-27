@@ -4,6 +4,7 @@
 import type { EngineInterface, Register } from 'claude-code'
 
 import { approveRun, check, closeRun, closeTask, collect, dispatch, draftPlan, extendTask, finishRun, listRuns, parseApproveArgs, passGate, planFile, pollApprovals, quotaReport, recheckTask, spawn, status, teardown, writePlan, type Answer } from '../core/actions'
+import { reviewCommand } from '../core/review-run'
 import { parseDraftEdits } from '../core/plan'
 import { BOARD_ID, boardView } from './lib/board'
 import { bind, leadTurn, readEnv } from './lib/engine'
@@ -242,7 +243,7 @@ export const register: Register = (on, options) => {
     await Promise.all([
       ...TOOLS.map(t => $.tool.register({ name: t.name, description: t.description, inputSchema: t.inputSchema as unknown as Record<string, unknown>, isDeferred: false }).catch(() => undefined)),
       $.command.register({ name: 'ulw', description: 'oh-my-herdr: ultrawork — plan, fan out to worker agents, verify', argumentHint: '<goal>' }).catch(() => undefined),
-      $.command.register({ name: 'omh', description: 'oh-my-herdr: status | plan | approve | runs | close | quota | check | board | teardown', argumentHint: 'status [full]|plan|approve [run] [here] [force]|runs|close [run] [force]|quota|check|board|teardown', immediate: true }).catch(() => undefined),
+      $.command.register({ name: 'omh', description: 'oh-my-herdr: status | plan | approve | review | runs | close | quota | check | board | teardown', argumentHint: 'status [full]|plan|approve [run] [here] [force]|review [<url> [again]]|runs|close [run] [force]|quota|check|board|teardown', immediate: true }).catch(() => undefined),
     ])
     // Reattaching watchers reads herdr and the disk: keep it out of the session's start.
     engine.clock.after(0, () => {
@@ -341,6 +342,25 @@ export const register: Register = (on, options) => {
         }
         return { text: answer.text }
       }
+      case 'review': {
+        const answer = await reviewCommand(e.args.trim().split(/\s+/).slice(1))
+        if (answer.background) {
+          const notify = (msg: string) => {
+            $.ui.toast(msg.split('\n')[0] ?? msg)
+            $.ui.log(`oh-my-herdr: ${msg}`)
+          }
+          void answer
+            .background(notify)
+            .catch((err): Answer => ({ ok: false, text: `review failed: ${(err as Error).message}` }))
+            .then(async res => {
+              notify(res.ok ? 'PR review ready' : res.text)
+              // Deliver the brief or failure into the session without starting a model turn or touching the wake queue.
+              await host().session.append({ message: { type: 'user', content: [{ type: 'text', text: `[oh-my-herdr] ${res.text}` }] } })
+            })
+            .catch(() => undefined)
+        }
+        return { text: answer.text }
+      }
       case 'runs':
         return { text: (await listRuns()).text }
       case 'close': {
@@ -368,7 +388,7 @@ export const register: Register = (on, options) => {
         return { text: r.isPlaced ? 'board opened' : `board will show when there is room${'reason' in r && r.reason ? ` (${r.reason})` : ''}` }
       }
       default:
-        return { text: 'usage: /omh status [full] | plan | approve [run] [here] [force] | runs | close [run] [force] | quota | check | board | teardown' }
+        return { text: 'usage: /omh status [full] | plan | approve [run] [here] [force] | review [<url> [again]] | runs | close [run] [force] | quota | check | board | teardown' }
     }
   }).catch(() => ({ text: 'oh-my-herdr: the command failed; see the debug log' }))
 

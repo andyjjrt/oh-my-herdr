@@ -51,6 +51,8 @@ export type AgentSpec = {
   bin: string
   /** Extra launch arguments for every profile of this agent, before the profile's own (placeholders are expanded at spawn). */
   args?: string[]
+  /** Read-only launch arguments for `/omh review`: they replace `args` and follow the profile's. Absent: the agent is never used for a review. */
+  review_args?: string[]
   /** A preflight before a pane worker starts: `claude-json` checks ~/.claude.json for a trusted cwd, parent or main checkout. */
   trust?: 'claude-json'
   stall_seconds?: number
@@ -150,21 +152,24 @@ export function maxTaskMs(cfg: Config | null, category: string | null): number {
   return minutes > 0 ? Math.round(minutes * 60_000) : 0
 }
 
-export type ArgVars = { cwd: string; root: string; omh_dir: string }
+export type ArgVars = { cwd: string; root: string; omh_dir: string; pr_worktree?: string; review_in?: string; review_out?: string }
 
-const PLACEHOLDER = /\{(cwd|root|omh_dir)\}/g
+const PLACEHOLDER = /\{(cwd|root|omh_dir|pr_worktree|review_in|review_out)\}/g
 
 /**
- * Expand `{cwd}`, `{root}` and `{omh_dir}` in launch args. When the arg holds a JSON value (`{...}`,
- * `[...]`, or `--flag={...}`) that still parses with JSON-escaped values, those are used, so a path
- * with a quote or backslash cannot break it; anything else (a bare `{omh_dir}`, a plain path) gets
- * the raw value. Unknown placeholders are left alone. Pure.
+ * Expand `{cwd}`, `{root}`, `{omh_dir}`, `{pr_worktree}`, `{review_in}` and `{review_out}` in launch args. When the
+ * arg holds a JSON value (`{...}`, `[...]`, or `--flag={...}`) that still parses with JSON-escaped
+ * values, those are used, so a path with a quote or backslash cannot break it; anything else (a bare
+ * `{omh_dir}`, a plain path) gets the raw value. Unknown or unset placeholders are left alone. Pure.
  */
 export function expandArgs(args: readonly string[], vars: ArgVars): string[] {
   return args.map(arg => {
-    const raw = arg.replace(PLACEHOLDER, (_, name: keyof ArgVars) => vars[name])
+    const raw = arg.replace(PLACEHOLDER, (match, name: keyof ArgVars) => vars[name] ?? match)
     if (raw === arg) return arg
-    const escaped = arg.replace(PLACEHOLDER, (_, name: keyof ArgVars) => JSON.stringify(vars[name]).slice(1, -1))
+    const escaped = arg.replace(PLACEHOLDER, (match, name: keyof ArgVars) => {
+      const val = vars[name]
+      return val === undefined ? match : JSON.stringify(val).slice(1, -1)
+    })
     const start = escaped.search(/[{[]/)
     if (start < 0 || escaped === raw) return raw
     try {
@@ -241,6 +246,7 @@ export function normalizeAgent(name: string, raw: unknown): AgentSpec {
     ...(r.env !== undefined && { env: asRecord(r.env) as Record<string, string> }),
     bin: typeof r.bin === 'string' ? r.bin : (command[0] ?? kind ?? name),
     ...(asStrings(r.args).length > 0 && { args: asStrings(r.args) }),
+    ...(asStrings(r.review_args).length > 0 && { review_args: asStrings(r.review_args) }),
     ...(r.trust === 'claude-json' && { trust: 'claude-json' as const }), // null in config.json turns it off
     ...(typeof r.stall_seconds === 'number' && { stall_seconds: r.stall_seconds }),
     ...(Array.isArray(r.background) && { background: r.background.filter((x): x is string => typeof x === 'string') }),

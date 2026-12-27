@@ -5,6 +5,7 @@
 import { randomUUID } from 'node:crypto'
 
 import { type Answer, approveRun, check, closeRun, listRuns, parseApproveArgs, planFile, quotaReport, status, teardown } from '../../../core/actions'
+import { reviewCommand } from '../../../core/review-run'
 import { kindText, routedSubagents } from '../../../core/config'
 import { config } from '../../../core/runtime'
 import { ulwPrompt } from '../../../core/text'
@@ -70,6 +71,8 @@ export async function omhText(args: string): Promise<string> {
       return (await teardown(undefined)).text
     case 'approve':
       return '/omh approve needs an open session' // deliverOmh handles it: it may open a worktree in the background
+    case 'review':
+      return words.length <= 1 ? (await reviewCommand([])).text : '/omh review <link> needs an open session'
     case 'runs':
       return (await listRuns()).text
     case 'close': {
@@ -84,7 +87,7 @@ export async function omhText(args: string): Promise<string> {
     case 'board':
       return 'the board is drawn by the opencode TUI part; this server command has no pane to open'
     default:
-      return 'usage: /omh status [full] | plan | approve [run] [here] [force] | runs | close [run] [force] | quota | check | board | teardown'
+      return 'usage: /omh status [full] | plan | approve [run] [here] [force] | review [<url> [again]] | runs | close [run] [force] | quota | check | board | teardown'
   }
 }
 
@@ -133,6 +136,21 @@ export async function deliverOmh(ctx: CommandHost, sessionID: string, args: stri
     return text
   }
 
+  if (sub === 'review') {
+    const answer = await reviewCommand(words.slice(1))
+    const text = short(answer.text)
+    if (answer.background) {
+      const done = answer
+        .background(msg => void sendNote(msg, 'oh-my-herdr /omh review'))
+        .catch((err): Answer => ({ ok: false, text: `review failed: ${(err as Error).message}` }))
+      await sendNote(text, 'oh-my-herdr /omh review')
+      void done.then(res => sendNote(res.text, 'oh-my-herdr /omh review'))
+      return text
+    }
+    await sendNote(text, 'oh-my-herdr /omh review')
+    return text
+  }
+
   const text = short(await omhText(args))
   if (leadSession() === sessionID) await claimLead(sessionID)
   await ctx.session.synthetic({
@@ -167,7 +185,7 @@ export async function installCommands(ctx: CommandHost): Promise<void> {
     })
     editor.add({
       name: 'omh',
-      description: 'oh-my-herdr: status | plan | approve | runs | close | quota | check | board | teardown',
+      description: 'oh-my-herdr: status | plan | approve | review | runs | close | quota | check | board | teardown',
       execute: async input => {
         const args = commandText(input.prompt.text, 'omh')
         try {

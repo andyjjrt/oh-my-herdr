@@ -143,6 +143,7 @@ Shape:
 - `command` → runs `env HERDR_AGENT=<detect_as> OMH_ROLE=worker [env…] <command> <args>` in the pane, waits until herdr detects the agent, then names it. For forks and wrappers herdr doesn't know. The built-in `opencode` agent uses this to start an opencode **worker** with `OMH_ROLE=worker`; it reports on herdr only, not hc.
 - `subagent` → no pane: the lead starts a host subagent. `subagent` is a Claude Code subagent; `oc-subagent` is an opencode child session. It starts at once and costs no pane, but runs only that host's models on the lead's own quota and permissions, can't be looked at or typed into like a pane, isn't reused for a second task, and ends with the lead's session. `omh_spawn` can't start one ahead of time; it starts with its dispatch. Good for `explore`, `quick` and read-only reviews; keep long implementation and other providers in panes.
 - `args` (agent level): extra flags for every profile of this agent, before the profile's `args`. Placeholders `{cwd}` (worker start dir), `{root}` (lead's checkout), `{omh_dir}` (central `.omh`); inside a JSON value (`{...}`, `[...]`, `--flag={...}`), values are JSON-escaped; a bare placeholder gets the raw path.
+- `review_args` (agent level): the read-only launch for `/omh review`. They replace the agent's `args` for a review and come after the profile's `args` (flags there that would widen a reviewer's access, such as `--settings` or `--add-dir`, are dropped). They also accept `{pr_worktree}` (the detached PR worktree), `{review_in}` (prompts and diff, read) and `{review_out}` (the only folder a reviewer may write). An agent without `review_args` is never used for a review; the built-in `claude`, `senpi` and `agy` entries ship with them. Reviewer profiles come from the `reviewer` category; subagent profiles are not used for reviews. See docs/review.md.
 - `trust: "claude-json"`: before a claude pane worker starts, read `~/.claude.json` (read-only) for a trusted cwd, parent or main checkout and fail fast with how to trust one. The built-in `claude` entry uses it; the built-in `agy` entry uses `args` with `--settings` to skip its trust dialog and allow `.omh` writes.
 - `stall_seconds` (default 30): how long after a dispatch the worker may take to start working before it counts as stalled.
 - `background` / `background_seconds` (default 600): regexes on the last 3 screen lines meaning "at its prompt, but its own background commands still run"; the worker is not called `idle-no-result` until that long has passed. Built in for `agy` (its `N task(s)` footer).
@@ -191,7 +192,8 @@ to `url`. Set `TYPESAFE_API_KEY` first; see docs/configuration.md, "Blocked chec
 
 ## 5. Start working
 Run Claude Code or opencode in a herdr pane inside the project, then `/ulw <goal>`. Add `.omh/` to
-`.gitignore`.
+`.gitignore`. To review a pull request of this repository without starting a run, run
+`/omh review <PR link>` (bare `/omh review` lists saved reviews); see docs/review.md.
 Every finished task is logged to `~/.local/state/oh-my-herdr/history.jsonl` (intent, category,
 profile, outcome, duration and the lead's one-line quality note).
 

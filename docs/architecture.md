@@ -45,7 +45,10 @@ The codebase is organized into three parts:
 | `core/route.ts` · `core/quota.ts` | Category → profile routing with quota checks and reviewer family diversity ([quota.md](quota.md)). |
 | `core/subagent.ts` | Subagent status mapping and report contract. |
 | `core/backend.ts` | Picks `herdr` vs `hc` for new pane workers and routes calls by pane ID. |
-| `core/worktree.ts` | Creates or reuses a run's linked git worktree, checks uncommitted tracked changes, runs the optional setup command, and starts/waits for a new lead on `herdr` or `hc`. |
+| `core/worktree.ts` | Creates or reuses a run's linked git worktree (and a `/omh review` PR's detached commit worktree), checks uncommitted tracked changes, runs the optional setup command, and starts/waits for a new lead on `herdr` or `hc`. |
+| `core/pr.ts` | PR link parsing (GitHub / GitHub Enterprise, Azure DevOps cloud and Server), git remote matching against `origin` and `upstream`, git-based PR fetch into omh-owned refs, and optional metadata (`gh`, or `curl` with `AZURE_DEVOPS_EXT_PAT`). |
+| `core/review.ts` | Deterministic half of `/omh review`: `.omh/review.md` parsing and path risk classification, reviewer JSON validation (stage 1, stage 2, red recheck), `file:line` citation verification, and one-page brief rendering. |
+| `core/review-run.ts` | `/omh review` orchestration: fetch PR, detached commit worktree, classify diff, isolated read-only reviewer terminals (stage 1 -> stage 2 -> red recheck), citation verification, and saved briefs under `.omh/reviews/`. |
 | `core/herdr.ts` · `core/hc.ts` | Wrappers for the `herdr` and `hc` CLIs (`hc:<address>` identifies `hc` workers). |
 | `core/layout.ts` | Places new `herdr` pane workers into tabs and grid splits. |
 | `core/diagnose.ts` | Figures out *why* a worker stopped (from screen text or subagent output). |
@@ -193,6 +196,7 @@ Overtime is not a phase. It is an attention alert layered on `dispatched` and `r
 ├── events.jsonl                 append-only lifecycle log (one JSON object per line)
 ├── approvals/<run>              drop file containing a draft digest to approve externally
 ├── agents/<worker>.json         worker state: pane or agent:<id>, profile, current task
+├── reviews/<id>/                /omh review output: brief.md, findings.md, findings.json, state.json, stage*.json (kept; independent of runs)
 └── runs/
     ├── <date>-<name>/
     │   ├── tab.json · status.json   this run's worker tabs and progress (removed on finish)
@@ -209,3 +213,4 @@ Overtime is not a phase. It is an attention alert layered on `dispatched` and `r
 
 - **`events.jsonl`:** Each line has `{ at, run, event, session, … }` with events `draft`, `approved`, `bound`, `unbound`, `wave_settled`, `alert`, `blocked_report`, `blocked_check`, `finished`, `closed`, and `approval_rejected`. An overtime reminder is an `alert` event with the `overtime` verdict. A `blocked_check` event holds `worker`, `task`, `check` (0 = first judgement), `result` (`held`, `raised`, `recovered`, or `error`), and the `probability`, or the `reason` when there is none (a failed request, `recheck-limit`, `check-disabled`; `recovered` has neither); it never holds screen text.
 - **Quality history:** Every verified or abandoned task also appends one line (intent, profile, duration, outcome, and the lead's quality note) to `~/.local/state/oh-my-herdr/history.jsonl`.
+- **PR reviews:** `.omh/reviews/<id>/` holds what `/omh review <PR link>` produced (`brief.md`, `findings.md`, `findings.json`, `state.json`, `stage1.json`, `stage2.json`, `recheck.json` and raw outputs). It is keyed by platform, repository, PR number and head commit, separate from `runs/`, and listed by `/omh review`. The detached PR worktree lives under `worktree.directory` (`<directory>/<repo>/<id>`), beside the `in-<id>` (prompts, diff) and `out-<id>` (reviewer output) folders, and is kept until the user removes it with `git worktree remove`. The optional `.omh/review.md` project rules are read from the main checkout only. See [review.md](review.md).

@@ -46,6 +46,7 @@ export const ENV_NAMES: readonly EnvName[] = [
   'SENPI_CODING_AGENT_DIR',
   'PI_CODING_AGENT_DIR',
   'TYPESAFE_API_KEY',
+  'AZURE_DEVOPS_EXT_PAT',
 ]
 
 /** Snapshot every variable core may read. opencode's server may outlive the pane it was started from. */
