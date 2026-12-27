@@ -441,6 +441,11 @@ describe('plan', () => {
       line: `░░░░░░ 0/${total} ⚠  1`,
       updated_at: '2026-11-14T00:00:00.000Z',
       stage: 'running',
+      tasks: [
+        { id: 'T1', status: 'reported', note: null },
+        { id: 'T2', status: 'blocked', note: null },
+        { id: 'T3', status: 'pending', note: null },
+      ],
     })
     // Every task closed but the last gate open: the run is not done yet.
     const lastOpen = new Set(view.waves.slice(0, -1).map(w => w.id))

@@ -5,6 +5,8 @@
 //
 //   bun scripts/sync.ts
 //   bun scripts/sync.ts --check
+// It also bundles graph/core into the Herdr app mod (graph/app/mods/omh-graph/core.js), which must be
+// plain JavaScript in the mod's own folder.
 //
 // --check exits 1 and names every missing, stale or different file.
 
@@ -149,6 +151,21 @@ function typeChanges(): Change[] {
     : [{ kind: existsSync(TYPES_TARGET) ? "update" : "write", path: "types/index.d.ts", target: TYPES_TARGET, content: expected }]
 }
 
+// The bundle's text depends on the bun version, so a digest of its sources in the first line says
+// whether it is up to date.
+async function modChanges(): Promise<Change[]> {
+  const target = join(ROOT, "graph", "app", "mods", "omh-graph", "core.js")
+  const inputs = ["graph/core", "core"].flatMap(dir => walk(join(ROOT, dir)).filter(f => f.endsWith(".ts")).map(f => `${dir}/${f}`))
+  const built = await Bun.build({ entrypoints: [join(ROOT, "graph", "core", "index.ts")], target: "browser", format: "esm", metafile: true })
+  if (!built.success) throw new Error(built.logs.join("\n"))
+  const used = Object.keys(built.metafile!.inputs).map(f => f.replace(/\\/g, "/"))
+  const hash = new Bun.CryptoHasher("sha256")
+  for (const f of inputs.sort()) if (used.some(u => u === f || u.endsWith(`/${f}`))) hash.update(`${f}\0${readFileSync(join(ROOT, f), "utf8")}\0`)
+  const first = `// GENERATED FILE - do not edit; bundled from /graph/core by bun scripts/sync.ts (sources ${hash.digest("hex").slice(0, 16)})`
+  if (existsSync(target) && readFileSync(target, "utf8").startsWith(`${first}\n`)) return []
+  return [{ kind: existsSync(target) ? "update" : "write", path: "graph/app/mods/omh-graph/core.js", target, content: `${first}\n${await built.outputs[0]!.text()}` }]
+}
+
 function apply(changes: Change[]): void {
   for (const change of changes) {
     if (change.kind === "delete") {
@@ -167,7 +184,7 @@ function apply(changes: Change[]): void {
 }
 
 const check = process.argv.includes("--check")
-const changes = [...SOURCES.flatMap(sourceChanges), ...typeChanges()]
+const changes = [...SOURCES.flatMap(sourceChanges), ...typeChanges(), ...(await modChanges())]
 
 if (check) {
   if (changes.length === 0) {

@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Task graph.** A live, read-only view that draws the run's tasks and their dependencies like
+  `git log --graph`, with states, workers and gates. It comes as a mod for the Herdr app
+  (`graph/app/`) and as a herdr plugin (`herdr plugin install andyjjrt/oh-my-herdr`), which also runs
+  in any terminal with `bun graph/tui/main.ts`. Both are optional, share one core, and have no build
+  step or binary. See [docs/graph.md](docs/graph.md).
+- `.omh/runs/<run>/status.json` and `.omh/status.json` gain `tasks`: each task's `id`, `status` and
+  `note` as the lead sees them.
+
 ## 0.6.0 — 2026-12-27
 
 ### Added

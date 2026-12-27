@@ -98,6 +98,7 @@ If you want to build your own status integration, here's the exact contract:
 | `wave_done`, `wave_total` | Current wave counts (`done` = reported or closed). |
 | `line` | Ready-to-display progress string. In an unbound summary with an overview it is the overview text (e.g. `omh 2 running · 1 done · ⚠  1 · ✎ draft`); when the session is itself working a local `plan.json`, it is that run's progress. |
 | `updated_at` | Timestamp of the last update. |
+| `tasks` | Every task of the run: `[{ id, status, note }]`, where `status` is `pending`, `working`, `blocked`, `alert`, `reported`, `verified` or `abandoned`. Absent until `stage` is `running`. |
 | `overview` | Summary only: `{ running, done, alerts, draft }` behind the overview line (`draft` is a boolean). |
 | `runs` | Summary only: one row per active run: `id`, `goal`, `done`, `total`, `state` (`draft`, `approved`, or `running`), `alerts` (tasks needing attention), and `lead_live` (`true` or `false`, or `null` when unknown or there is no lead pane). |
 

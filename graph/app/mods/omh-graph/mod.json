@@ -1,0 +1,7 @@
+{
+  "place": "none",
+  "title": "omh graph",
+  "palette": [
+    { "title": "omh: task graph", "command": "pane.split", "args": { "direction": "right", "mod": "omh-graph" }, "words": "oh-my-herdr dag dependencies run" }
+  ]
+}

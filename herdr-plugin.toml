@@ -1,0 +1,31 @@
+# The herdr plugin of oh-my-herdr: a pane that draws the run's tasks and their dependencies.
+# There is no build step and no binary: herdr runs the TypeScript in graph/ with bun.
+# It sits at the repository root because graph/ imports core/.
+
+id = "oh-my-herdr"
+name = "oh-my-herdr"
+version = "0.6.0"
+description = "The oh-my-herdr run as a live task graph: waves, dependencies, workers and gates."
+min_herdr_version = "0.8.0"
+platforms = ["linux", "macos"]
+
+# The pane runs in the user's project (the action passes --cwd), so the script is named by the plugin root.
+[[panes]]
+id = "graph"
+title = "omh graph"
+placement = "split"
+command = ["sh", "-c", "exec bun \"$HERDR_PLUGIN_ROOT/graph/tui/main.ts\""]
+
+[[actions]]
+id = "graph"
+title = "omh: task graph"
+description = "Open the run's task graph beside the current pane."
+contexts = ["workspace"]
+command = ["bun", "graph/tui/main.ts", "open", "right"]
+
+[[actions]]
+id = "graph-down"
+title = "omh: task graph (below)"
+description = "Open the run's task graph below the current pane."
+contexts = ["workspace"]
+command = ["bun", "graph/tui/main.ts", "open", "down"]

@@ -55,6 +55,10 @@ in sibling repos under `../` and stay independent:
   never edit them; edit `core/`, `skills/` or `core/types.ts` and run `bun scripts/sync.ts`.
 - `opencode/` — the opencode V2 plugin (`src/server/`, `src/tui/`); imports `core/` and `skills/`
   directly.
+- `graph/` — the optional, read-only task graph (`docs/graph.md`): `graph/core/` reads `.omh/` and lays
+  the graph out; `graph/tui/` draws it in a terminal (the herdr plugin, `herdr-plugin.toml`) and
+  `graph/app/` as a Herdr app mod. It may import `core/`; nothing imports it. The mod's
+  `core.js` is generated from `graph/core/` by `bun scripts/sync.ts`: never edit it.
 - `docs/` — user docs; `CHANGELOG.md` — release notes.
 - `bridge/` — optional weftline ↔ omh integration over spool (Rust daemon `daemon/`, weftline
   plugins `weftline/`, `PROTOCOL.md`). Not part of the plugin; see `bridge/README.md`.
@@ -65,7 +69,7 @@ Run before calling a change done:
 
 ```sh
 bun scripts/sync.ts && bun scripts/sync.ts --check   # mirrors up to date
-bun test core/ opencode/                             # core + opencode tests
+bun test core/ opencode/ graph/                      # core, opencode and task graph tests
 claude plugin test claudecode                        # Claude Code plugin tests
 bun run --cwd opencode typecheck                     # tsc --noEmit
 ```
@@ -94,6 +98,6 @@ network services from tests.
 - Keep docs in step with behaviour (`docs/*.md`, the skill's `SKILL.md`), in plain English.
 - User-visible changes go under the next version in `CHANGELOG.md`.
 - Commit subjects: short and lowercase, optionally with an area prefix (`agy: …`, `docs: …`).
-  Releases are `oh-my-herdr X.Y.Z`; bump `claudecode/.claude-plugin/plugin.json` and
-  `opencode/package.json` together. Work happens on `release/beta`; `main` is the default branch.
+  Releases are `oh-my-herdr X.Y.Z`; bump `claudecode/.claude-plugin/plugin.json`,
+  `opencode/package.json` and `herdr-plugin.toml` together. Work happens on `release/beta`; `main` is the default branch.
 - Commit or push only when asked.

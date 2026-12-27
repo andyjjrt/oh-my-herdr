@@ -116,6 +116,7 @@ All commands work in both Claude Code and opencode. In opencode's TUI, read-only
 - **Smart, quota-aware routing:** Every task is categorized (`explore`, `quick`, `deep`, `reviewer`, etc.). `oh-my-herdr` picks the first configured profile whose provider still has quota left — and automatically picks a *different* model family to review another model's code.
 - **Zero idle polling:** After dispatching a wave, the lead ends its turn instead of burning tokens waiting. When a wave finishes — or if a worker hits a snag (`quota-exhausted`, `permission-prompt`, `config-error`, `crashed`, `interrupted`) or runs past its time limit (`overtime`) — `oh-my-herdr` wakes the lead with a clear diagnosis.
 - **Live progress at a glance:** See a compact progress bar right in your status line (or a panel above the prompt), or open `/omh board` for the full picture.
+- **Task graph:** An optional view, in the Herdr app or a terminal, draws the run's tasks and their dependencies live — see [docs/graph.md](docs/graph.md).
 - **Built-in quality history:** Every verified task logs a one-line quality note, profile, and duration to `~/.local/state/oh-my-herdr/history.jsonl` so you can see which models perform best for which jobs.
 
 ---

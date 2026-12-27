@@ -214,6 +214,8 @@ export type OmhStatusFile = {
   /** Ready to print: ██░░░░ 2/5, then ⚠  1 while a task needs the user (or the unbound overview). */
   line: string
   updated_at: string
+  /** Every task's state as the lead sees it (absent while the run has no waves yet). */
+  tasks?: { id: string; status: OmhTaskStatus; note: string | null }[]
   /** Where the run is: its plan being drafted, approved but not yet split into waves, or running. */
   stage?: 'draft' | 'approved' | 'running'
   /** Worktree-run overview counts (present in the top-level .omh/status.json summary). */
@@ -263,6 +265,7 @@ export function statusFile(run: OmhRunView, now: Date): OmhStatusFile | null {
     line: `${bar} ${all.done}/${all.total}${all.alerts > 0 ? ` ⚠  ${all.alerts}` : ''}`,
     updated_at: now.toISOString(),
     stage: 'running',
+    tasks: run.waves.flatMap(w => w.tasks.map(t => ({ id: t.id, status: t.status, note: t.note }))),
   }
 }
 
