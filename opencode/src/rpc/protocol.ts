@@ -69,7 +69,7 @@ export type Immediate = (typeof IMMEDIATE)[number]
 /** Subcommands that change state; they keep going through the server command (T5). */
 export const MUTATING = ['approve', 'close', 'teardown'] as const
 
-export const USAGE = 'usage: /omh status [full] | plan | approve [run] [force] | runs | close [run] [force] | quota | check | board | teardown'
+export const USAGE = 'usage: /omh status [full] | plan | approve [run] [here] [force] | runs | close [run] [force] | quota | check | board | teardown'
 
 export type CommandInput = { args?: string; sessionID?: string }
 /** `open` names the panel the TUI should toggle (board, plan). */

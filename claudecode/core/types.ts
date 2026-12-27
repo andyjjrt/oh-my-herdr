@@ -78,6 +78,14 @@ export type OmhWake = { sections: string[]; settleKey: string }
 /** The run a session is bound to, and the checkout it works in (the main checkout, or a worktree the user made). */
 export type OmhBoundRun = { run: string; root: string }
 
+/** Worktree-run overview shown by an unbound session in the status line / panel and .omh/status.json. */
+export type OmhOverview = {
+  running: number
+  done: number
+  alerts: number
+  draft: boolean
+}
+
 /** One active run in .omh/status.json's summary. */
 export type OmhRunSummary = {
   id: string
@@ -85,6 +93,10 @@ export type OmhRunSummary = {
   done: number
   total: number
   state: 'draft' | 'approved' | 'running' | 'finished'
+  /** Tasks/alerts needing attention in this run (0 when none). */
+  alerts?: number
+  /** Whether the run's recorded lead pane is alive (null when unknown or no lead pane). */
+  lead_live?: boolean | null
 }
 
 export type OmhQuotaWindow = { name: string; usedPercent: number; resetsAt: string | null; scope: string | null }

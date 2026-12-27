@@ -18,7 +18,7 @@
     "\"background\": regexes on the last 3 screen lines that mean \"at its prompt, but its own background commands still run\":",
     "such a worker is not called idle-no-result until \"background_seconds\" (default 600) have passed.",
     "\"trust\": \"claude-json\" on claude: before a claude pane worker starts, omh checks ~/.claude.json (read-only) for a trusted",
-    "cwd or parent and fails fast with how to trust one, instead of waiting out the startup timeout on its trust dialog."
+    "cwd, parent or main checkout and fails fast with how to trust one, instead of waiting out the startup timeout on its trust dialog."
   ],
   "claude":   { "launch": "herdr-kind", "kind": "claude",   "bin": "claude", "reports": ["herdr", "hc"], "trust": "claude-json" },
   "pi":       { "launch": "herdr-kind", "kind": "pi",       "bin": "pi", "reports": ["herdr", "hc"] },

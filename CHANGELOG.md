@@ -4,13 +4,47 @@
 
 ### Added
 
+- **`/omh approve` opens a worktree with its own lead.** By default `/omh approve [run]` creates or
+  reuses a linked git worktree at `<worktree.directory>/<repo>/<run>` (default
+  `~/.herdr/worktrees/<repo>/<run>`) on branch `omh/<run>` from the current `HEAD`, starts a new lead
+  there with `OMH_RUN`, and has it approve and work the run; the approving session stays free to
+  plan the next one. Uncommitted changes in tracked files stop the handoff (untracked files only add
+  a note); a per-run launch lock prevents double launches; a trust or login prompt is kept open
+  while `/omh approve` reports and waits; failures keep the worktree for a retry. New `worktree`
+  config section (`on_approve`, `directory`, `setup`, `lead_command`). See
+  [docs/configuration.md](docs/configuration.md#working-with-git-worktrees).
+- **Worktree overview for unbound sessions.** A session not bound to a run (for example the one
+  that approved a run into a worktree) shows `omh 2 running · 1 done · ⚠  1 · ✎ draft` instead of
+  one run's progress: `running` worktree runs, `done` finished runs whose worktree still exists,
+  `alerts` runs needing attention (a task alert or a dead lead), and `draft` for this session's own
+  open draft. `.omh/status.json` gains `overview: { running, done, alerts, draft }` and each `runs`
+  row gains `alerts` and `lead_live`; in the unbound summary `line` carries the overview. `omh-wave`
+  from the main checkout shows the overview when no run is led there. See
+  [docs/status-line.md](docs/status-line.md).
 - **Edit a draft instead of resending it.** `omh_status` action `draft` takes `edits`
   (`[{ old_text, new_text }]`) in place of `markdown`: replacements applied in order to the current
   run's `draft.md` (or its `plan.md` once approved). Each `old_text` must occur exactly once, and
   nothing is written unless every edit applies. The `draft` event is logged as before.
 
+### Changed
+
+- **`/omh approve` hands off by default.** Binding this session now takes `/omh approve [run] here`
+  or `force` (which implies `here`), or `worktree.on_approve: false`. A session bound to a run can
+  approve another run without losing its own binding, and `/omh approve` on a run led by another
+  live session leaves a pending revised draft to that lead (drops the approval file for it) and
+  refuses otherwise unless `force`. Outside a git repo or herdr/hc, approve falls back to this
+  session and says why. `/omh close` prints the linked worktree's path and branch (not merged or
+  removed). `⚠` counts in status lines and panels now have two spaces (`⚠  1`) everywhere so the
+  symbol does not collide with the number.
+
 ### Fixed
 
+- **Claude trust check in worktrees.** A worktree counts as trusted when its repo's main checkout is,
+  as in Claude Code itself; it used to be refused unless a parent folder of the worktree was trusted.
+- **Workers invisible for a lead opened from Herdr mobile.** A mobile-opened session carries a
+  `where` label but no `herdr.space` label, so workers were placed in a hidden space. They now join
+  the `herdr.space` of a live terminal with the same `where` space name whose checkout is this repo,
+  falling back to a space derived from the checkout path.
 - **Atomic writes.** JSON state files, `draft.md`, `plan.md`, `current-run` and approval drop files
   are written to a dotfile beside the target and renamed into place, so a reader never sees half a
   file.

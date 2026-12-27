@@ -91,6 +91,60 @@ export async function createTab($: Engine, label: string, cwd: string, workspace
   return { tab, pane }
 }
 
+/** A new tab without forcing `OMH_ROLE=worker` (used when opening a lead pane in an existing workspace). */
+export async function openTab(
+  $: Engine,
+  opts: { cwd: string; workspace?: string | null; label?: string; env?: Record<string, string> },
+): Promise<{ tab: string; pane: string }> {
+  const args = [
+    'tab',
+    'create',
+    ...(opts.workspace ? ['--workspace', opts.workspace] : []),
+    ...(opts.label ? ['--label', opts.label] : []),
+    '--cwd',
+    opts.cwd,
+    ...Object.entries(opts.env ?? {}).flatMap(([k, v]) => ['--env', `${k}=${v}`]),
+    '--no-focus',
+  ]
+  const r = await herdr($, args)
+  const res = rec(r.result)
+  const tab = rec(res.tab).tab_id ?? rec(res.tab).id
+  const pane = rec(res.root_pane).pane_id
+  if (typeof tab !== 'string' || typeof pane !== 'string') throw new HerdrError('tab create returned no ids', null, JSON.stringify(r))
+  return { tab, pane }
+}
+
+/** Open an existing git worktree as a workspace grouped under its repo, without stealing focus. */
+export async function openWorktree(
+  $: Engine,
+  opts: { cwd: string; path: string; label?: string },
+): Promise<{ workspace: string; tab: string; pane: string; alreadyOpen: boolean }> {
+  const args = [
+    'worktree',
+    'open',
+    '--cwd',
+    opts.cwd,
+    '--path',
+    opts.path,
+    ...(opts.label ? ['--label', opts.label] : []),
+    '--no-focus',
+  ]
+  const r = await herdr($, args)
+  const res = rec(r.result)
+  const workspace = rec(res.workspace).workspace_id ?? rec(res.workspace).id
+  const tab = rec(res.tab).tab_id ?? rec(res.tab).id
+  const pane = rec(res.root_pane).pane_id ?? rec(res.root_pane).id
+  if (typeof workspace !== 'string' || typeof tab !== 'string' || typeof pane !== 'string') {
+    throw new HerdrError('worktree open returned no ids', null, JSON.stringify(r))
+  }
+  return { workspace, tab, pane, alreadyOpen: res.already_open === true }
+}
+
+/** Run a shell command line in an existing pane. */
+export async function runInPane($: Engine, pane: string, command: string): Promise<void> {
+  await herdr($, ['pane', 'run', pane, command])
+}
+
 /** A pane's workspace and tab, or null when it is gone. */
 export async function paneHome($: Engine, pane: string): Promise<{ workspace: string; tab: string } | null> {
   try {

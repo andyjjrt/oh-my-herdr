@@ -14,13 +14,18 @@ describe('status line', () => {
   })
 
   test('a sample run: run, progress, wave x/y, task states', () => {
-    expect(statusLine(snap())).toBe('omh demo ██░░░░ 2/5 · W2/3 · ●1 ◆1 ⚠1')
+    expect(statusLine(snap())).toBe('omh demo ██░░░░ 2/5 · W2/3 · ●1 ◆1 ⚠  1')
   })
 
   test('quota hint only when a provider is near or at its limit', () => {
-    expect(statusLine(snap({ quota: { a: quota('anthropic', 40) } }))).toBe('omh demo ██░░░░ 2/5 · W2/3 · ●1 ◆1 ⚠1')
-    expect(statusLine(snap({ quota: { a: quota('anthropic', 91.6), o: quota('opencode-go', 10, true) } }))).toBe('omh demo ██░░░░ 2/5 · W2/3 · ●1 ◆1 ⚠1 · quota anthropic 92% opencode-go limit')
+    expect(statusLine(snap({ quota: { a: quota('anthropic', 40) } }))).toBe('omh demo ██░░░░ 2/5 · W2/3 · ●1 ◆1 ⚠  1')
+    expect(statusLine(snap({ quota: { a: quota('anthropic', 91.6), o: quota('opencode-go', 10, true) } }))).toBe('omh demo ██░░░░ 2/5 · W2/3 · ●1 ◆1 ⚠  1 · quota anthropic 92% opencode-go limit')
     expect(quotaHint({})).toBeNull()
+  })
+
+  test('unbound overview shown when there is no local run', () => {
+    expect(statusLine({ ...snap({ run: null }), overview: { running: 2, done: 1, alerts: 1, draft: true } })).toBe('omh 2 running · 1 done · ⚠  1 · ✎ draft')
+    expect(statusLine({ ...snap({ run: null }), overview: { running: 0, done: 0, alerts: 0, draft: false } })).toBeNull()
   })
 })
 

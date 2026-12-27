@@ -103,6 +103,12 @@ export function pathKey(path: string): string {
   return h.toString(16).padStart(8, '0')
 }
 
+/** The Herdr app space id for a worktree checkout. Pure. */
+export const spaceId = (root: string): string => `spomh${pathKey(root)}`
+
+/** The Herdr app tab id for a worktree's lead terminal. Pure. */
+export const leadTabId = (root: string): string => `tbomh${pathKey(root)}l`
+
 /** The Herdr app tab id for the n-th omh workers tab of a project (n from 1). Pure. */
 export const tabId = (root: string, n: number): string => `tbomh${pathKey(root)}w${n}`
 
@@ -120,6 +126,8 @@ export type HcLaunch = {
   argv: string[]
   /** Set in the worker on top of the core's environment. */
   env: Record<string, string>
+  /** Environment variables to clear from the core's inherited environment (`env -u`). */
+  unset?: readonly string[]
   labels: Record<string, string>
   notify: boolean
 }
@@ -137,6 +145,7 @@ export function runArgs(l: HcLaunch, withName: boolean): string[] {
     ...Object.entries(l.labels).flatMap(([k, v]) => ['--label', `${k}=${v}`]),
     '--',
     'env',
+    ...(l.unset ?? []).flatMap(k => ['-u', k]),
     ...Object.entries(l.env).map(([k, v]) => `${k}=${v}`),
     ...l.argv,
   ]
@@ -183,11 +192,55 @@ print("finished" if d.get("state")=="finished" else (st.get("state") or ""))' 2>
   return { ok: false, status: 'blocked', reason: `hc never heard the agent report ready (${status || 'no status'}); it must report status with OSC 7501` }
 }
 
+/** The space name portion of a Herdr mobile `where` label (`"<space> / <tab>"`). Pure. */
+export function whereSpaceName(where: string): string {
+  const idx = where.indexOf(' / ')
+  return (idx === -1 ? where : where.slice(0, idx)).trim()
+}
+
+function inCheckout(dir: unknown, root: string): boolean {
+  if (typeof dir !== 'string' || dir === '') return false
+  const normRoot = root.replace(/\/+$/, '') || '/'
+  const normDir = dir.replace(/\/+$/, '') || '/'
+  return normDir === normRoot || normDir.startsWith(normRoot === '/' ? '/' : `${normRoot}/`)
+}
+
+/**
+ * Find the `herdr.space` of a live terminal whose `where` label names the same space as `where`
+ * and whose cwd (or foreground cwd) is inside `root`. Used when the lead was opened from Herdr
+ * mobile and carries `where` without `herdr.space`.
+ */
+async function spaceFromWhere($: Engine, where: string, root: string): Promise<string | null> {
+  const spaceName = whereSpaceName(where)
+  if (!spaceName) return null
+  let list: Json
+  try {
+    list = await hc($, ['ls'])
+  } catch {
+    return null
+  }
+  // `hc ls` gives each terminal's `where` but not its labels or live folder: `hc get` has those.
+  for (const item of Array.isArray(list.terminals) ? list.terminals : []) {
+    const t = rec(item)
+    if (typeof t.address !== 'string' || typeof t.where !== 'string' || whereSpaceName(t.where) !== spaceName) continue
+    const full = await hc($, ['get', t.address]).catch((): Json => ({}))
+    const space = rec(full.labels)['herdr.space']
+    if (typeof space !== 'string' || space === '') continue
+    if (inCheckout(rec(full.foreground).cwd, root) || inCheckout(full.cwd, root)) return space
+  }
+  return null
+}
+
 /** Where a new worker goes in the Herdr app: labels for an omh tab with room, or none. */
 export async function placement($: Engine, opts: { cfg: HcConfig; root: string; lead: string | null; maxPanes: number }): Promise<Record<string, string>> {
   if (opts.cfg.panes === 'none') return {}
-  const space = (await hcLabels($, opts.lead))['herdr.space']
-  if (!space) return {} // not in the Herdr app: a plain hc terminal
+  const labels = await hcLabels($, opts.lead)
+  let space = labels['herdr.space']
+  if (!space) {
+    const where = labels.where
+    if (!where) return {} // not in the Herdr app: a plain hc terminal
+    space = (await spaceFromWhere($, where, opts.root)) ?? spaceId(opts.root.replace(/\/+$/, '') || '/')
+  }
   for (let n = 1; n < 100; n++) {
     const tab = tabId(opts.root, n)
     if ((await hcCount($, { 'herdr.tab': tab }).catch(() => 0)) < Math.max(1, opts.maxPanes)) return { 'herdr.space': space, 'herdr.tab': tab }

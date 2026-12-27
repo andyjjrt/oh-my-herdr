@@ -7,7 +7,7 @@ import { resolveBackend, watchArgv } from '../backend'
 import { backendSettingOf } from '../actions'
 import { normalizeConfig } from '../config'
 import { optionsOf, rt } from '../runtime'
-import { hcAddress, hcPane, isHcPane, pathKey, runArgs, statusOfTerminal, tabId } from '../hc'
+import { hcAddress, hcPane, isHcPane, leadTabId, pathKey, runArgs, spaceId, statusOfTerminal, tabId } from '../hc'
 
 describe('hc: pure parts', () => {
   test('a terminal reads as the state machine expects', () => {
@@ -43,12 +43,18 @@ describe('hc: pure parts', () => {
     expect(b).not.toContain('--no-notify')
     expect(b[b.indexOf('--name') + 1]!.length).toBe(32)
     expect(runArgs({ name: 'fix', cwd: '/w', argv: ['pi'], env: {}, labels: {}, notify: true }, false)).not.toContain('--name')
+    const c = runArgs({ name: 'lead-r1', cwd: '/wt', argv: ['claude'], env: { OMH_RUN: 'r1' }, unset: ['OMH_ROLE'], labels: { 'omh.lead': 'r1' }, notify: false }, true)
+    expect(c).toEqual(['--bg', '--outlive-parent', '--no-notify', '--cwd', '/wt', '--name', 'omh-lead-r1', '--label', 'omh.lead=r1', '--', 'env', '-u', 'OMH_ROLE', 'OMH_RUN=r1', 'claude'])
   })
 
-  test('omh tabs are per project and numbered', () => {
+  test('omh tabs and spaces are deterministic per project path', () => {
     expect(pathKey('/a')).toBe(pathKey('/a'))
     expect(pathKey('/a')).not.toBe(pathKey('/b'))
     expect(tabId('/a', 2)).toBe(`tbomh${pathKey('/a')}w2`)
+    expect(spaceId('/a')).toBe(`spomh${pathKey('/a')}`)
+    expect(leadTabId('/a')).toBe(`tbomh${pathKey('/a')}l`)
+    expect(spaceId('/a')).not.toBe(spaceId('/b'))
+    expect(leadTabId('/a')).not.toBe(tabId('/a', 1))
   })
 
   test('config: backend defaults to auto, hc to quiet tabs', () => {

@@ -38,7 +38,7 @@ Both hosts share the exact same `core/` engine, `skills/oh-my-herdr/` workflow, 
 **Good to know:**
 - Any opencode pane started as a worker (`OMH_ROLE=worker`) stays dormant and loads no `oh-my-herdr` tools.
 - The built-in config includes an `opencode` pane worker profile, though no category uses it by default — add `"opencode"` to a category if you want opencode pane workers. (It reports status on `herdr` only, so it's skipped on the `hc` backend.)
-- Unlike Claude Code, opencode doesn't require `herdr` just to boot — you can draft and approve a run headlessly, though dispatching pane workers still requires a pane backend.
+- Unlike Claude Code, opencode doesn't require `herdr` just to boot — you can draft a run and use the read-only `/omh` commands headlessly. `/omh approve` opens a worktree lead on the resolved backend; when no backend can be used (or this is not a git repo) it approves in this session and says why, and dispatching pane workers still requires a pane backend.
 
 ---
 
@@ -77,10 +77,10 @@ Configure plugin options in the `options` object of your `opencode.json` plugin 
 ### The TUI
 
 In opencode's TUI, `oh-my-herdr` integrates right alongside your conversation:
-- **Progress bar:** Shown in the status line (or above the composer with `display: "panel"`), staying quiet when no run is active.
+- **Progress bar:** Shown in the status line (or above the composer with `display: "panel"`), showing the run's progress when bound or the worktree-run overview when unbound, staying quiet when there is nothing to show.
 - **Panels & toasts:** Opens the full board and `plan.md` in a side panel, and pops up toasts when a worker blocks or a wave settles.
 - **Instant read-only commands:** `/omh status`, `quota`, `check`, `runs`, `plan`, and `board` answer immediately over plugin RPC without triggering a model turn.
-- **State-changing commands:** `approve`, `close`, and `teardown` run through the server command. Non-`approve` server replies use `resume: false` so they don't trigger an unnecessary model turn; `approve` wakes the lead so it can split the plan into waves.
+- **State-changing commands:** `approve`, `close`, and `teardown` run through the server command. A worktree handoff from `approve` answers immediately and reports its progress and result as queued synthetic messages with `resume: false`, so the outer session is not resumed; an in-place approval (`here`, or when approve falls back to this session) wakes this session so it can split the plan into waves. `close` and `teardown` also use `resume: false`.
 
 ---
 
@@ -113,7 +113,7 @@ Because both hosts read and write the exact same `.omh/` files, you can hand off
 
 1. Start a run in **Claude Code** and dispatch a wave of pane workers.
 2. Quit `claude`, then start `opencode` in the **same pane** (keeping the same `HERDR_PANE_ID`).
-3. Run `/omh approve <id>` — because `lead.json` already names this pane, it binds without `force`, adopts the live workers, and routes the next wave settlement straight to opencode.
+3. Run `/omh approve <id> here` — because `lead.json` already names this pane, it takes over as this session's run without `force`, adopts the live workers, and routes the next wave settlement straight to opencode. (Plain `/omh approve <id>` would open a new worktree lead instead.)
 4. You can switch back to Claude Code the exact same way — no host-specific state is required.
 
 You can also run a Claude Code lead in one worktree and an opencode lead in another against the same `.omh/` directory; each keeps its own run, workers, wakes, and scouts.
@@ -123,7 +123,7 @@ You can also run a Claude Code lead in one worktree and an opencode lead in anot
 ## Under the hood
 
 ### Lead claiming and wake-ups
-Every `/ulw` or `omh_*` tool call claims that session as the lead (and `/omh` claims it if no session has claimed it yet). Active runs record the opencode `session` alongside `pane` and `root` in `runs/<run>/lead.json`.
+Every `/ulw` or `omh_*` tool call claims that session as the lead (and `/omh` claims it if no session has claimed it yet). Claiming is separate from being bound to a run: `/omh approve` hands the run to a new worktree lead by default, and `/omh approve here` binds this session. Active runs record the opencode `session` alongside `pane` and `root` in `runs/<run>/lead.json`.
 
 Wake-ups are delivered as queued synthetic user messages (`session.synthetic`, `delivery: "queue"`), each with a fresh `msg_` ID so repeated identical alerts aren't deduplicated away. Failed submits are re-queued for the next flush, and the lead session is restored from `lead.json` on restart so waiting waves aren't stranded.
 
@@ -145,8 +145,8 @@ Because opencode's `ctx.storage` is shared across projects, `oh-my-herdr` keys e
 
 ## Known limits
 
-- **One lead per opencode server process:** Runtime state is process-wide, so run one `opencode` process per lead pane/worktree rather than a shared service. Within a server, the latest session to call an `omh_*` tool (or `/omh approve`) becomes the lead.
-- **Restarts keep the previous lead until you act:** On boot, the lead session is restored from `lead.json` so queued wakes aren't lost. If you open a brand-new session in the TUI, run `/ulw`, `/omh approve`, or an `omh_*` tool (or continue the previous session) to claim lead.
+- **One lead per opencode server process:** Runtime state is process-wide, so run one `opencode` process per lead pane/worktree rather than a shared service. Within a server, the latest session to call an `omh_*` tool (or bind a run with `/omh approve here`) becomes the lead.
+- **Restarts keep the previous lead until you act:** On boot, the lead session is restored from `lead.json` so queued wakes aren't lost. If you open a brand-new session in the TUI, run `/ulw`, `/omh approve here`, or an `omh_*` tool (or continue the previous session) to claim lead.
 - **No pane detection outside herdr:** Without `HERDR_PANE_ID`, `lead.json` stores `pane: null`. Wake-ups still work via the session ID, but pane-based conflict checks can't detect another live opencode lead.
 - **File guard activates once claimed and bound:** Edits aren't guarded until the session claims the lead and binds to a run (the `subagent` guard activates as soon as the lead is claimed).
 - **Plugin options live in `opencode.json` only:** Aside from `backend`, options aren't read from `.omh/config.json`.

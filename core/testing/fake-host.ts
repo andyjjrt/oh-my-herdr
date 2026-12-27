@@ -59,6 +59,7 @@ export type FakeHostOptions = {
 
 export type FakeHost = Engine & {
   files: Map<string, string>
+  dirs: Map<string, number>
   calls: string[][]
   spawns: ProcessSpawnRequest[]
   prompts: Array<{ text: string; asUser?: true; session?: string }>
@@ -98,6 +99,7 @@ function entriesUnder(files: Map<string, string>, path: string): FsEntry[] {
 export function fakeHost(options: FakeHostOptions = {}): FakeHost {
   const root = options.root ?? '/plug'
   const files = options.files instanceof Map ? options.files : new Map(options.files ?? [])
+  const dirs = new Map<string, number>()
   const env = options.env ?? {}
   const calls: string[][] = []
   const spawns: ProcessSpawnRequest[] = []
@@ -106,6 +108,8 @@ export function fakeHost(options: FakeHostOptions = {}): FakeHost {
   const appends: SessionAppendArgs[] = []
   const timers: FakeHost['timers'] = { after: [], every: [] }
   const now = options.now ?? Date.UTC(2026, 10, 21)
+  const currentNow = () => (typeof now === 'function' ? now() : now)
+  const norm = (p: string) => p.replace(/\/+$/, '') || '/'
 
   const asset = (path: string): string | undefined => {
     const name = ASSET.exec(path)?.[1]
@@ -114,7 +118,7 @@ export function fakeHost(options: FakeHostOptions = {}): FakeHost {
     return value === undefined ? undefined : JSON.stringify(value)
   }
   const dirOf = (path: string) => [...files.keys()].some(k => k.startsWith(`${path.replace(/\/$/, '')}/`))
-  const exists = (path: string) => asset(path) !== undefined || files.has(path) || dirOf(path)
+  const exists = (path: string) => asset(path) !== undefined || files.has(path) || dirs.has(norm(path)) || dirOf(path)
 
   const read = async (path: string): Promise<string> => {
     const text = asset(path) ?? files.get(path)
@@ -125,6 +129,8 @@ export function fakeHost(options: FakeHostOptions = {}): FakeHost {
   const statOf = (path: string): FsStat => {
     const text = asset(path) ?? files.get(path)
     if (text !== undefined) return { kind: 'file', size: text.length, mtimeMs: 0, isLink: false }
+    const d = norm(path)
+    if (dirs.has(d)) return { kind: 'dir', size: 0, mtimeMs: dirs.get(d)!, isLink: false }
     if (dirOf(path)) return { kind: 'dir', size: 0, mtimeMs: 0, isLink: false }
     throw new Error(`ENOENT ${path}`)
   }
@@ -136,9 +142,25 @@ export function fakeHost(options: FakeHostOptions = {}): FakeHost {
     const ok = (stdout = ''): ProcessRunResult => ({ exitCode: 0, stdout, stderr: '' })
     const no: ProcessRunResult = { exitCode: 1, stdout: '', stderr: '' }
     if (argv[0] === 'rm') {
-      files.delete(argv[argv.length - 1]!)
+      const target = argv[argv.length - 1]!
+      files.delete(target)
+      dirs.delete(norm(target))
       return ok()
     }
+    if (argv[0] === 'mkdir') {
+      const target = norm(argv[argv.length - 1]!)
+      const pFlag = argv.includes('-p')
+      if (!pFlag && exists(target)) return no
+      if (!dirs.has(target)) dirs.set(target, currentNow())
+      return ok()
+    }
+    if (argv[0] === 'rmdir') {
+      const target = norm(argv[argv.length - 1]!)
+      if (!dirs.has(target)) return no
+      dirs.delete(target)
+      return ok()
+    }
+    if (argv[0] === 'sleep') return ok()
     if (argv[0] === 'mv') {
       const from = argv[1]!
       if (!files.has(from)) return no
@@ -225,5 +247,5 @@ export function fakeHost(options: FakeHostOptions = {}): FakeHost {
   const withSubagent: Pick<Engine, 'subagent'> =
     options.subagent === undefined || options.subagent === false ? {} : { subagent: options.subagent }
 
-  return { ...base, ...withSubagent, files, calls, spawns, prompts, logs, appends, timers }
+  return { ...base, ...withSubagent, files, dirs, calls, spawns, prompts, logs, appends, timers }
 }

@@ -105,7 +105,8 @@ describe('planning a run', () => {
     const r = await status($, { action: 'draft', name: 'model-groups', markdown: '# Model groups\n\nT1 backend' })
     expect(r).toContain(`${NEW}/draft.md`)
     expect(mem.get('/work/.omh/current-run')).toBe('20261117-model-groups\n')
-    expect(JSON.parse(mem.get('/work/.omh/status.json')!)).toMatchObject({ run: '20261117-model-groups', stage: 'draft', line: '✎ plan draft' })
+    expect(JSON.parse(mem.get('/work/.omh/status.json')!)).toMatchObject({ run: '20261117-model-groups', stage: 'draft', line: 'omh ✎ draft', overview: { running: 0, done: 0, alerts: 0, draft: true } })
+    expect(JSON.parse(mem.get(`${NEW}/status.json`)!)).toMatchObject({ run: '20261117-model-groups', stage: 'draft', line: '✎ plan draft' })
 
     expect(await status($, { action: 'plan', plan: PLAN('deep') })).toContain('waiting for approval')
 

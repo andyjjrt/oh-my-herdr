@@ -28,8 +28,9 @@ While developing the plugin itself: `claude --plugin-dir <repo>/claudecode`, or 
 `bun scripts/sync.ts --check` first so `claudecode/core` and `claudecode/skills` match their
 sources.
 
-Claude Code workers ask "Is this a project you created or one you trust?" the first time they open
-a folder. Accept it once for each project you orchestrate in, or the worker stays blocked.
+Claude Code workers and new worktree leads ask "Is this a project you created or one you trust?"
+the first time they open a repo. Accept it once in the main checkout of each project you orchestrate
+in; that covers all its worktrees (otherwise the worker or new lead stays blocked).
 
 ### opencode
 Requires **opencode ≥ 2.4.2** (the V2 plugin API). Install the plugin in the project's
@@ -98,6 +99,8 @@ Shape:
   "max_concurrent": 5,
   "max_panes_per_tab": 4,             // worker panes per omh-workers tab; then omh-workers-2, …
   "max_task_minutes": 0,              // wake the lead when a task runs longer; 0 = off; a category can override
+  "worktree": { "on_approve": true, "directory": "~/.herdr/worktrees",
+                "setup": null, "lead_command": null },   // /omh approve opens a worktree + new lead
   "quota": { "threshold": 95, "cache_seconds": 120, "on_unknown": "allow" },
   "agents": {},                       // optional overrides/additions to assets/agents.json
   "profiles": {
@@ -116,6 +119,7 @@ Shape:
   }
 }
 ```
+- `worktree`: `/omh approve` opens a linked worktree at `<directory>/<repo>/<run>` on branch `omh/<run>` and starts a new lead there. `on_approve: false` approves in the current session (same as `/omh approve here`); `directory` must be absolute, `~`, or `~/...`; `setup` is an optional shell command run in the worktree before each lead launch; `lead_command` is an optional array replacing the default lead program (`claude` on Claude Code, `opencode` on opencode).
 - `opencode` is a pane worker profile, not a category member by default: add `"opencode"` to a category only when the user wants opencode workers. `oc-subagent` is the opt-in child-session profile, also not routed by default.
 - Pane workers open in `omh-workers` tabs of the lead's own workspace, so a new tab lands after the lead's tabs (herdr appends; it has no call to place a tab elsewhere). A tab takes `max_panes_per_tab` panes (default 4, laid out as an even grid: 2x2); the next worker opens `omh-workers-2`, and so on. A pane closed by `omh_teardown` is opened again in its place. Subagent workers take no pane.
 - `agent`: a launch definition name. Built in (`assets/agents.json`): `claude`, `pi`, `senpi`, `opencode`, `agy`, `subagent` (Claude Code subagent) and `oc-subagent` (opencode child session).
@@ -139,7 +143,7 @@ Shape:
 - `command` → runs `env HERDR_AGENT=<detect_as> OMH_ROLE=worker [env…] <command> <args>` in the pane, waits until herdr detects the agent, then names it. For forks and wrappers herdr doesn't know. The built-in `opencode` agent uses this to start an opencode **worker** with `OMH_ROLE=worker`; it reports on herdr only, not hc.
 - `subagent` → no pane: the lead starts a host subagent. `subagent` is a Claude Code subagent; `oc-subagent` is an opencode child session. It starts at once and costs no pane, but runs only that host's models on the lead's own quota and permissions, can't be looked at or typed into like a pane, isn't reused for a second task, and ends with the lead's session. `omh_spawn` can't start one ahead of time; it starts with its dispatch. Good for `explore`, `quick` and read-only reviews; keep long implementation and other providers in panes.
 - `args` (agent level): extra flags for every profile of this agent, before the profile's `args`. Placeholders `{cwd}` (worker start dir), `{root}` (lead's checkout), `{omh_dir}` (central `.omh`); inside a JSON value (`{...}`, `[...]`, `--flag={...}`), values are JSON-escaped; a bare placeholder gets the raw path.
-- `trust: "claude-json"`: before a claude pane worker starts, read `~/.claude.json` (read-only) for a trusted cwd or parent and fail fast with how to trust one. The built-in `claude` entry uses it; the built-in `agy` entry uses `args` with `--settings` to skip its trust dialog and allow `.omh` writes.
+- `trust: "claude-json"`: before a claude pane worker starts, read `~/.claude.json` (read-only) for a trusted cwd, parent or main checkout and fail fast with how to trust one. The built-in `claude` entry uses it; the built-in `agy` entry uses `args` with `--settings` to skip its trust dialog and allow `.omh` writes.
 - `stall_seconds` (default 30): how long after a dispatch the worker may take to start working before it counts as stalled.
 - `background` / `background_seconds` (default 600): regexes on the last 3 screen lines meaning "at its prompt, but its own background commands still run"; the worker is not called `idle-no-result` until that long has passed. Built in for `agy` (its `N task(s)` footer).
 - `diagnose`: extra screen patterns (regular expressions) per verdict — `quota-exhausted`, `permission-prompt`, `config-error`, `crashed`, `interrupted` — added to the built-in ones. When the lead is told a worker stopped with `unknown`, the screen excerpt is what to turn into a new pattern here.
@@ -191,17 +195,26 @@ Run Claude Code or opencode in a herdr pane inside the project, then `/ulw <goal
 Every finished task is logged to `~/.local/state/oh-my-herdr/history.jsonl` (intent, category,
 profile, outcome, duration and the lead's one-line quality note).
 
-## Worktrees (optional)
+## Worktrees (default for approval)
 
-oh-my-herdr does not manage worktrees. To work a run in its own checkout, make one yourself, start
-Claude there and approve: `git worktree add ../repo.worktrees/x -b feat/x`, then
-`cd ../repo.worktrees/x && claude`, then `/omh approve <id>`. `/omh approve [<id>]` binds that session
-to the run wherever it runs. See docs/configuration.md.
+By default `/omh approve [run]` opens a linked git worktree at `<worktree.directory>/<repo>/<run>`
+(default `~/.herdr/worktrees/<repo>/<run>`) on branch `omh/<run>` and starts a new lead there, so
+the approving session stays free. It reuses an existing worktree for that run, refuses uncommitted
+changes in tracked files (commit, or approve with `/omh approve <run> here`), and never merges or
+removes worktrees. `/omh close` prints the path and branch; remove it yourself with Herdr's Remove
+worktree or `git worktree remove <path>`. See docs/configuration.md.
+
+- Ignored files (`node_modules`, `.env`) are not carried over: set `worktree.setup` to a shell command
+  to run in the worktree before each lead launch.
+- The new lead does not inherit permission modes or CLI flags: set `worktree.lead_command` to the
+  program and arguments it should start with.
+- `/omh approve here` (or `"worktree": { "on_approve": false }` in config) keeps approving in the
+  current session. To work a run in a checkout you made yourself, run `/omh approve <id> here` in it.
 
 agy workers in herdr worktrees need no setup: the built-in `agy` agent entry trusts the exact cwd
-and allows writes to the central `.omh` for that session. Claude Code inherits folder trust from any
-ancestor, so run `cd ~/.herdr/worktrees && claude` once and accept; otherwise the worker fails fast
-with that hint. opencode, pi and senpi show no dialog. agy `--mode auto` needs its terminal sandbox;
+and allows writes to the central `.omh` for that session. Claude Code's
+trust in a repo's main checkout covers its worktrees, so run `claude` there once and accept;
+otherwise a claude worker or worktree lead fails fast with that hint. opencode, pi and senpi show no dialog. agy `--mode auto` needs its terminal sandbox;
 some WSL/container setups fall back to asking for every write (check the status bar). Details,
 overrides and manual templates: docs/configuration.md, "Worker trust and `.omh` access in worktrees".
 

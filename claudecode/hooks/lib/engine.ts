@@ -5,6 +5,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
 
+import { setConfigHost } from '../../core/config'
 import type { Engine, EnvName, Options } from '../../core/host'
 
 // The state atoms. A read or write must name a const of its own file, so register.tsx reads the
@@ -12,6 +13,7 @@ import type { Engine, EnvName, Options } from '../../core/host'
 const RUN = atom({ plugin: 'oh-my-herdr', key: 'run' } as const, null, { shape: 'run-1' })
 const WORKERS = atom({ plugin: 'oh-my-herdr', key: 'workers' } as const, {}, { shape: 'workers-1' })
 const QUOTA = atom({ plugin: 'oh-my-herdr', key: 'quota' } as const, {}, { shape: 'quota-1' })
+const OVERVIEW = atom({ plugin: 'oh-my-herdr', key: 'overview' } as const, null, { shape: 'overview-1' })
 const CONTINUE = atom({ plugin: 'oh-my-herdr', key: 'continueCount' } as const, 0)
 const WAKE = atom({ plugin: 'oh-my-herdr', key: 'wake' } as const, { sections: [], settleKey: '' }, { shape: 'wake-1' })
 const BOUND = atom({ plugin: 'oh-my-herdr', key: 'bound' } as const, null, { shape: 'bound-1' })
@@ -59,6 +61,7 @@ function leadOf(env: Partial<Record<EnvName, string>>): string | null {
 export const leadTurn = { open: false }
 
 export function bind($: EngineInterface, env: Partial<Record<EnvName, string>>, options: Options): Engine {
+  setConfigHost('claudecode')
   return {
     plugin: { root: $.plugin.root },
     env: { get: async name => env[name] },
@@ -109,6 +112,7 @@ export function bind($: EngineInterface, env: Partial<Record<EnvName, string>>, 
       run: { get: () => read($, RUN), set: fn => update($, RUN, fn) },
       workers: { get: () => read($, WORKERS), set: fn => update($, WORKERS, fn) },
       quota: { get: () => read($, QUOTA), set: fn => update($, QUOTA, fn) },
+      overview: { get: () => read($, OVERVIEW), set: fn => update($, OVERVIEW, fn) },
       continueCount: { get: () => read($, CONTINUE), set: fn => update($, CONTINUE, fn) },
       wake: { get: () => read($, WAKE), set: fn => update($, WAKE, fn) },
       bound: { get: () => read($, BOUND), set: fn => update($, BOUND, fn) },

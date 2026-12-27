@@ -2,7 +2,7 @@
 // in its status line or panel — and each maps the tones to its own colours. Pure.
 
 import { runProgress } from './plan'
-import type { OmhQuota, OmhRunView, OmhTaskStatus } from './types'
+import type { OmhOverview, OmhQuota, OmhRunView, OmhTaskStatus } from './types'
 
 export type Tone = 'base' | 'muted' | 'accent' | 'warning' | 'error' | 'success' | 'info'
 export type Segment = { text: string; tone: Tone; bold?: boolean }
@@ -30,7 +30,7 @@ export function quotaHint(quota: Record<string, OmhQuota>, threshold = 80): stri
 }
 
 /**
- * omh <run> ██░░░░ 2/5 · W2/3 · ●2 ◆1 ⚠1 · quota claude 92%
+ * omh <run> ██░░░░ 2/5 · W2/3 · ●2 ◆1 ⚠  1 · quota claude 92%
  * null when there is nothing to show (no run, no plan.json yet, or every gate passed).
  */
 export function progressSegments(run: OmhRunView | null, quota: Record<string, OmhQuota> = {}): Segment[] | null {
@@ -53,7 +53,7 @@ export function progressSegments(run: OmhRunView | null, quota: Record<string, O
   const states: Segment[] = []
   if (working > 0) states.push({ text: ` ●${working}`, tone: 'info' })
   if (reported > 0) states.push({ text: ` ◆${reported}`, tone: 'base' })
-  if (prog.alerts > 0) states.push({ text: ` ⚠${prog.alerts}`, tone: 'warning' })
+  if (prog.alerts > 0) states.push({ text: ` ⚠  ${prog.alerts}`, tone: 'warning' })
   if (states.length > 0) out.push({ text: ' ·', tone: 'muted' }, ...states)
   const hint = quotaHint(quota)
   if (hint !== null) out.push({ text: ` · ${hint}`, tone: 'warning' })
@@ -62,5 +62,30 @@ export function progressSegments(run: OmhRunView | null, quota: Record<string, O
 
 export function progressLine(run: OmhRunView | null, quota: Record<string, OmhQuota> = {}): string | null {
   const segs = progressSegments(run, quota)
+  return segs === null ? null : segs.map(s => s.text).join('')
+}
+
+/**
+ * Worktree-run overview for an unbound session: `omh 2 running · 1 done · ⚠  1 · ✎ draft`.
+ * Zero parts are left out; returns null when all counts are 0 and draft is false.
+ */
+export function overviewSegments(overview: OmhOverview | null): Segment[] | null {
+  if (overview === null) return null
+  const parts: Segment[] = []
+  if (overview.running > 0) parts.push({ text: `${overview.running} running`, tone: 'info' })
+  if (overview.done > 0) parts.push({ text: `${overview.done} done`, tone: 'success' })
+  if (overview.alerts > 0) parts.push({ text: `⚠  ${overview.alerts}`, tone: 'warning' })
+  if (overview.draft) parts.push({ text: '✎ draft', tone: 'muted' })
+  if (parts.length === 0) return null
+  const out: Segment[] = [{ text: 'omh ', tone: 'accent', bold: true }]
+  for (let i = 0; i < parts.length; i++) {
+    if (i > 0) out.push({ text: ' · ', tone: 'muted' })
+    out.push(parts[i]!)
+  }
+  return out
+}
+
+export function overviewLine(overview: OmhOverview | null): string | null {
+  const segs = overviewSegments(overview)
   return segs === null ? null : segs.map(s => s.text).join('')
 }

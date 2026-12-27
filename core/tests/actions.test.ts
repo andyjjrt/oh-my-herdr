@@ -88,10 +88,10 @@ describe('agent launch args and claude trust preflight', () => {
       const r = await spawn({ name: 'c1', profile: 'claude-sonnet', cwd: '/work/packages/api' })
       expect('text' in r).toBe(true)
       const text = 'text' in r ? r.text : ''
-      expect(text).toContain('claude has not trusted /work/packages/api or any parent folder')
-      expect(text).toContain('`cd /work/packages && claude`')
+      expect(text).toContain('claude has not trusted /work/packages/api (per')
+      expect(text).toContain('`cd /work/packages/api && claude`')
       expect(text).toContain('Yes, I trust this folder')
-      expect(text).toContain('~/.herdr/worktrees')
+      expect(text).toContain('main checkout covers all its worktrees')
       expect(host.calls.some(c => c[0] === 'herdr' && c[1] === 'tab')).toBe(false)
     } finally {
       restore()

@@ -24,10 +24,10 @@ const RUN = {
   ],
 }
 
-/** state.get answers: the run for `run`, an empty quota for every other atom. */
-function state(run: unknown = null) {
+/** state.get answers: the run for `run`, the overview for `overview`, an empty quota for every other atom. */
+function state(run: unknown = null, overview: unknown = null) {
   return ((_: unknown, e: { key: string }) => ({
-    value: { value: { shape: e.key === 'run' ? 'run-1' : 'quota-1', value: e.key === 'run' ? run : {} }, version: 1 },
+    value: { value: { shape: `${e.key}-1`, value: e.key === 'run' ? run : e.key === 'overview' ? overview : {} }, version: 1 },
   })) as never
 }
 
@@ -62,7 +62,7 @@ describe('pieces', () => {
     expect(progressBar(2, 5)).toBe('██░░░░')
     expect(progressBar(5, 5)).toBe('██████')
     expect(progressBar(0, 0)).toBe('░░░░░░')
-    expect(progressText(RUN as never)).toBe('omh r1 ░░░░░░ 0/3 · W1/2 · ●1 ⚠1')
+    expect(progressText(RUN as never)).toBe('omh r1 ░░░░░░ 0/3 · W1/2 · ●1 ⚠  1')
     expect(progressText(null)).toBe(null)
     expect(progressText({ ...RUN, current: null } as never)).toBe(null)
   })
@@ -73,11 +73,19 @@ describe('display: statusline (the default)', () => {
     on('state.get', state(RUN))
     engine(on as never)
     const ui = await $.ui.mount({ ...HINT, surface: 'terminal' } as never)
-    expect(textOf(await ui.drawn())).toBe('(shift+tab to cycle) · esc to interrupt | omh r1 ░░░░░░ 0/3 · W1/2 · ●1 ⚠1')
+    expect(textOf(await ui.drawn())).toBe('(shift+tab to cycle) · esc to interrupt | omh r1 ░░░░░░ 0/3 · W1/2 · ●1 ⚠  1')
     await ui.unmount()
     const above = await $.ui.mount({ ...ABOVE, surface: 'terminal' } as never)
     expect(textOf(await above.drawn())).toBe('engine')
     await above.unmount()
+  })
+
+  test('no run of its own: the worktree overview', async ($, on) => {
+    on('state.get', state(null, { running: 1, done: 2, alerts: 0, draft: false }))
+    engine(on as never)
+    const ui = await $.ui.mount({ ...HINT, surface: 'terminal' } as never)
+    expect(textOf(await ui.drawn())).toBe('(shift+tab to cycle) · esc to interrupt | omh 1 running · 2 done')
+    await ui.unmount()
   })
 
   test('no run, no change', async ($, on) => {
@@ -98,7 +106,7 @@ describe('display: panel', () => {
     await hint.unmount()
     const ui = await $.ui.mount({ ...ABOVE, surface: 'terminal' } as never)
     const drawn = (await ui.drawn()) as Drawn
-    expect(textOf(nodes(drawn)[0])).toBe('omh r1 ░░░░░░ 0/3 · W1/2 · ●1 ⚠1')
+    expect(textOf(nodes(drawn)[0])).toBe('omh r1 ░░░░░░ 0/3 · W1/2 · ●1 ⚠  1')
     // What else is drawn above the prompt stays, under the row.
     expect(textOf(drawn).endsWith('engine')).toBe(true)
     await ui.unmount()

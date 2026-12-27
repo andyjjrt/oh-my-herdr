@@ -8,7 +8,7 @@
 //         "owns": ["src/api/schema.ts"], "deps": [] } ] } ]
 // }
 
-import type { OmhPhase, OmhRunView, OmhTaskStatus, OmhTaskView, OmhWaveView } from './types'
+import type { OmhOverview, OmhPhase, OmhRunSummary, OmhRunView, OmhTaskStatus, OmhTaskView, OmhWaveView } from './types'
 import { INTENTS, type Intent } from './route'
 
 export type PlanTask = {
@@ -211,11 +211,15 @@ export type OmhStatusFile = {
   /** The current wave: its tasks reported or closed, of all. */
   wave_done: number
   wave_total: number
-  /** Ready to print: ██░░░░ 2/5, then ⚠1 while a task needs the user. */
+  /** Ready to print: ██░░░░ 2/5, then ⚠  1 while a task needs the user (or the unbound overview). */
   line: string
   updated_at: string
   /** Where the run is: its plan being drafted, approved but not yet split into waves, or running. */
   stage?: 'draft' | 'approved' | 'running'
+  /** Worktree-run overview counts (present in the top-level .omh/status.json summary). */
+  overview?: OmhOverview
+  /** Every active run under .omh/runs (present in the top-level .omh/status.json summary). */
+  runs?: OmhRunSummary[]
 }
 
 /** The status file while a run has no waves yet: its plan is a draft, or approved and waiting for plan.json. */
@@ -256,7 +260,7 @@ export function statusFile(run: OmhRunView, now: Date): OmhStatusFile | null {
     alerts: all.alerts,
     wave_done: wave.done,
     wave_total: wave.total,
-    line: `${bar} ${all.done}/${all.total}${all.alerts > 0 ? ` ⚠${all.alerts}` : ''}`,
+    line: `${bar} ${all.done}/${all.total}${all.alerts > 0 ? ` ⚠  ${all.alerts}` : ''}`,
     updated_at: now.toISOString(),
     stage: 'running',
   }

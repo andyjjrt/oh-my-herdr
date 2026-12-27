@@ -6,7 +6,7 @@ import type { Engine, Options } from './host'
 
 export type { Options } from './host'
 
-import type { OmhDiagnosis, OmhQuota, OmhRunSummary, OmhRunView, OmhWorker } from './types'
+import type { OmhDiagnosis, OmhOverview, OmhQuota, OmhRunSummary, OmhRunView, OmhWorker } from './types'
 import { askBlocked, BLOCKED_RECHECK_MS, BLOCKED_RECHECKS, isFalseAlarm } from './blocked-check'
 import { type BlockedCheckConfig, displayOf, maxTaskMs, type Config, loadConfig } from './config'
 import { backgroundLine, blockedReport, diagnose, excerpt, HINTS } from './diagnose'
@@ -14,7 +14,9 @@ import { appendLine, currentRunId, hasText, openRunId, listWorkers, ownsWorker, 
 import { agentStatus, paneExists, readScreen, watchArgv } from './backend'
 import { isHcPane } from './hc'
 import { notify, tabPanes } from './herdr'
-import { type OmhStatusFile, type Plan, parsePlan, planningStatusFile, runView, SCOUT_RUN, statusFile, type TaskFacts } from './plan'
+import { type OmhStatusFile, type Plan, parsePlan, planningStatusFile, runProgress, runView, SCOUT_RUN, statusFile, type TaskFacts } from './plan'
+import { overviewLine } from './progress'
+import { parseWorktreeList } from './worktree'
 import { mergeProbe, probe, providerOf, providersOf, quotaAllows, quotaFresh, type Provider } from './quota'
 import { ACTIVE, newWorker, type SettleEffect, type SettleEvent, step } from './settle'
 import { endStatusOf, isSubagentPane, isSubagentWorker, settleStatusOf, subagentIdOf, subagentScreen } from './subagent'
@@ -71,6 +73,12 @@ export const rt = {
   wakeGuards: new Map<string, () => Promise<string | null>>(),
   /** Pane -> whether it existed when last asked (liveWorkersAll), so dispatch does not ask the backend every time. */
   paneSeen: new Map<string, { at: number; exists: boolean }>(),
+  /** Runs this session is opening a worktree lead for: it must not claim the approval it drops for that lead. */
+  handingOff: new Set<string>(),
+  /** Latest worktree-run overview for an unbound session's status line / panel; null when nothing to show. */
+  overview: null as OmhOverview | null,
+  /** Cached `git worktree list --porcelain` linked worktree paths for `paths().root` (30 s TTL). */
+  worktreeCache: null as { at: number; root: string; linked: Set<string> } | null,
   /** Each agent's version (null: unknown), read once per session by `agentVersions`. */
   versions: null as Record<string, string | null> | null,
 }
@@ -802,21 +810,23 @@ function currentSummary(view: OmhRunView | null, file: OmhStatusFile | null): Om
   if (view !== null) {
     const total = view.waves.reduce((n, w) => n + w.tasks.length, 0)
     const done = view.waves.filter(w => w.gatePassed).reduce((n, w) => n + w.tasks.length, 0)
-    return { id: view.id, goal: view.goal, done, total, state: view.current === null ? 'finished' : 'running' }
+    const alerts = runProgress(view)?.alerts ?? 0
+    return { id: view.id, goal: view.goal, done, total, state: view.current === null ? 'finished' : 'running', alerts }
   }
   if (file !== null) {
     const state = file.stage === 'draft' ? 'draft' : file.stage === 'approved' ? 'approved' : 'running'
-    return { id: file.run, goal: file.goal, done: file.done, total: file.total, state }
+    return { id: file.run, goal: file.goal, done: file.done, total: file.total, state, alerts: file.alerts }
   }
   return null
 }
 
 /** A run's row in .omh/status.json, from its own files: draft, approved, running or finished. */
 async function runSummary($: Engine, p: Paths, id: string): Promise<OmhRunSummary | null> {
+  const finished = await $.fs.exists(`${p.run(id)}/finished.json`)
   const file = await readJson<OmhStatusFile>($, p.runStatus(id))
-  if (file !== null && typeof file.run === 'string') {
+  if (!finished && file !== null && typeof file.run === 'string') {
     const state = file.stage === 'draft' ? 'draft' : file.stage === 'approved' ? 'approved' : 'running'
-    return { id, goal: file.goal, done: file.done, total: file.total, state }
+    return { id, goal: file.goal, done: file.done, total: file.total, state, alerts: typeof file.alerts === 'number' ? file.alerts : 0 }
   }
   const plan = await readJson<Plan>($, p.plan(id))
   if (plan !== null && Array.isArray(plan.waves)) {
@@ -824,79 +834,230 @@ async function runSummary($: Engine, p: Paths, id: string): Promise<OmhRunSummar
     const waves = plan.waves.filter(w => Array.isArray(w.tasks))
     const total = waves.reduce((n, w) => n + w.tasks.length, 0)
     const done = waves.filter(w => gates.has(w.id)).reduce((n, w) => n + w.tasks.length, 0)
-    return { id, goal: typeof plan.goal === 'string' && plan.goal.trim() !== '' ? plan.goal : id, done, total, state: total > 0 && done >= total ? 'finished' : 'running' }
+    const state = finished || (total > 0 && done >= total) ? 'finished' : 'running'
+    return { id, goal: typeof plan.goal === 'string' && plan.goal.trim() !== '' ? plan.goal : id, done, total, state, alerts: typeof file?.alerts === 'number' ? file.alerts : 0 }
   }
   if (await hasText($, p.planMd(id))) {
-    return { id, goal: goalOf(await $.fs.read(p.planMd(id)).catch(() => ''), id), done: 0, total: 0, state: 'approved' }
+    return { id, goal: goalOf(await $.fs.read(p.planMd(id)).catch(() => ''), id), done: 0, total: 0, state: finished ? 'finished' : 'approved', alerts: 0 }
   }
   if (await hasText($, p.draft(id))) {
-    return { id, goal: goalOf(await $.fs.read(p.draft(id)).catch(() => ''), id), done: 0, total: 0, state: 'draft' }
+    return { id, goal: goalOf(await $.fs.read(p.draft(id)).catch(() => ''), id), done: 0, total: 0, state: finished ? 'finished' : 'draft', alerts: 0 }
   }
   return null
 }
 
-/** Every active run (draft, approved, running) under .omh/runs, the current one included as refreshed. */
-async function activeRunRows($: Engine, p: Paths, current: OmhRunSummary | null): Promise<OmhRunSummary[]> {
+const trimPath = (s: string) => s.replace(/\/+$/, '') || '/'
+
+/** Linked git worktree paths for `root` (excluding the main checkout), cached for PANE_TTL_MS. */
+async function linkedWorktrees($: Engine, root: string, now: number): Promise<Set<string>> {
+  const normRoot = trimPath(root)
+  const cached = rt.worktreeCache
+  if (cached !== null && cached.root === normRoot && now - cached.at < PANE_TTL_MS) return cached.linked
+  const res = await $.process.run(['git', '-C', root, 'worktree', 'list', '--porcelain'], { timeoutMs: 10_000 }).catch(() => null)
+  const linked = new Set<string>()
+  if (res !== null && res.exitCode === 0) {
+    const entries = parseWorktreeList(res.stdout)
+    // Entry 0 is the main working tree; 1..n are linked worktrees.
+    for (const e of entries.slice(1)) {
+      if (e.bare || e.prunable) continue
+      linked.add(trimPath(e.path))
+    }
+  }
+  rt.worktreeCache = { at: now, root: normRoot, linked }
+  return linked
+}
+
+async function cachedLeadLive($: Engine, pane: string, now: number): Promise<boolean> {
+  if (pane === leadId()) return true
+  const seen = rt.paneSeen.get(pane)
+  if (seen !== undefined && now - seen.at < PANE_TTL_MS) return seen.exists
+  const exists = await paneExists($, pane).catch(() => true) // unknown is not dead: no false alarm
+  rt.paneSeen.set(pane, { at: now, exists })
+  return exists
+}
+
+function overviewEqual(a: OmhOverview | null, b: OmhOverview | null): boolean {
+  if (a === b) return true
+  if (a === null || b === null) return false
+  return a.running === b.running && a.done === b.done && a.alerts === b.alerts && a.draft === b.draft
+}
+
+/** Keep the overview this session shows, and publish it when it changed so the host redraws, whoever refreshed it. */
+async function showOverview(next: OmhOverview | null): Promise<void> {
+  rt.overview = next
+  const cell = rt.$?.state.overview
+  if (cell !== undefined && !overviewEqual(await cell.get(), next)) await cell.set(() => next)
+}
+
+function stripUpdatedAt(v: OmhStatusFile | null): string | null {
+  if (v === null) return null
+  const { updated_at: _, ...rest } = v
+  return JSON.stringify(rest)
+}
+
+async function writeStatusIfChanged($: Engine, path: string, next: OmhStatusFile, existing?: OmhStatusFile | null): Promise<void> {
+  const prev = existing !== undefined ? existing : await readJson<OmhStatusFile>($, path)
+  if (stripUpdatedAt(prev) === stripUpdatedAt(next)) return
+  await writeJson($, path, next)
+}
+
+/**
+ * Scan every non-closed run under .omh/runs to build both the `runs` summary list and the
+ * worktree-run `overview` counts.
+ */
+async function scanRuns(
+  $: Engine,
+  p: Paths,
+  current: OmhRunSummary | null,
+  now: number,
+  preservedDraft: boolean,
+): Promise<{ rows: OmhRunSummary[]; overview: OmhOverview }> {
   let entries: { name: string; kind: string }[] = []
   try {
     entries = await $.fs.list(p.runs)
   } catch {
     // no runs yet
   }
-  const rows: OmhRunSummary[] = []
+  const openIds: string[] = []
+  const leads = new Map<string, LeadFile | null>()
+  let needWorktrees = false
+  const mainFromOmh = p.omh.endsWith('/.omh') ? trimPath(p.omh.slice(0, -'/.omh'.length)) : null
   for (const entry of entries) {
     if (entry.kind !== 'dir' || entry.name === SCOUT_RUN) continue
     if (await $.fs.exists(`${p.run(entry.name)}/closed.json`)) continue
-    if (current !== null && current.id === entry.name) {
-      if (current.state !== 'finished') rows.push(current)
-      continue
-    }
-    const row = await runSummary($, p, entry.name)
-    if (row !== null && row.state !== 'finished') rows.push(row)
+    openIds.push(entry.name)
+    const lead = await readJson<LeadFile>($, `${p.run(entry.name)}/lead.json`)
+    leads.set(entry.name, lead)
+    if (lead?.root && (mainFromOmh === null || trimPath(lead.root) !== mainFromOmh)) needWorktrees = true
   }
-  if (current !== null && current.state !== 'finished' && !rows.some(r => r.id === current.id) && !(await $.fs.exists(`${p.run(current.id)}/closed.json`))) rows.push(current)
-  return rows.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+  const linked = needWorktrees ? await linkedWorktrees($, p.root, now) : new Set<string>()
+
+  const rows: OmhRunSummary[] = []
+  let running = 0
+  let done = 0
+  let alerts = 0
+
+  for (const id of openIds) {
+    const base = current !== null && current.id === id ? current : await runSummary($, p, id)
+    if (base === null) continue
+    const lead = leads.get(id) ?? null
+    const runAlerts = base.alerts ?? 0
+    const leadLive: boolean | null =
+      base.state !== 'finished' && lead?.pane ? await cachedLeadLive($, lead.pane, now) : null
+    const row: OmhRunSummary = { ...base, alerts: runAlerts, lead_live: leadLive }
+
+    const isLinked = typeof lead?.root === 'string' && lead.root !== '' && linked.has(trimPath(lead.root))
+    if (isLinked) {
+      if (row.state === 'finished') {
+        if (await $.fs.exists(lead!.root!)) done++
+      } else if (row.state === 'running' || row.state === 'approved') {
+        running++
+        if (runAlerts > 0 || leadLive === false) alerts++
+      }
+    }
+    if (row.state !== 'finished') rows.push(row)
+  }
+
+  if (
+    current !== null &&
+    current.state !== 'finished' &&
+    !rows.some(r => r.id === current.id) &&
+    !(await $.fs.exists(`${p.run(current.id)}/closed.json`))
+  ) {
+    rows.push({ ...current, alerts: current.alerts ?? 0, lead_live: leadId() !== null ? true : null })
+  }
+  rows.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+
+  let draft = preservedDraft
+  if (p.boundRun === null) {
+    const open = await openRun()
+    draft = open !== null && (await hasText($, p.draft(open)))
+  }
+
+  return { rows, overview: { running, done, alerts, draft } }
 }
 
 /**
  * Write the run's own status under runs/<run>/ and .omh/status.json: the current/bound run's fields
- * (so claudecode/statusline/omh-wave keeps working) plus every active run. Removed when there is nothing to show.
+ * (so claudecode/statusline/omh-wave keeps working) plus every active run and the worktree overview.
+ * Skips writing when nothing other than `updated_at` changed; removes the file when there is nothing to show.
  */
 async function publishStatus(view: OmhRunView | null, planning: OmhStatusFile | null = null): Promise<void> {
   const $ = host()
   const p = paths()
-  const file = view === null ? planning : statusFile(view, new Date())
+  const now = await $.clock.now()
+  const file = view === null ? planning : statusFile(view, new Date(now))
   const run = file?.run ?? view?.id ?? null
   try {
     if (run !== null) {
-      if (file === null) await remove($, p.runStatus(run))
-      else await writeJson($, p.runStatus(run), file)
-    }
-    const rows = await activeRunRows($, p, currentSummary(view, file))
-    if (p.boundRun !== null) {
-      // The top-level fields of the summary belong to an unbound session (the main checkout's run);
-      // a bound one only keeps the `runs` array current, so it cannot overwrite what main shows.
-      const existing = await readJson<OmhStatusFile>($, p.status)
-      if (existing === null) {
-        if (rows.length > 0) await writeJson($, p.status, { ...emptyStatus(await $.clock.now()), runs: rows })
-      } else if (existing.run === '' && rows.length === 0) {
-        await remove($, p.status)
-      } else if (existing.run === p.boundRun) {
-        // A snapshot this session wrote itself before it bound (e.g. "X draft 0/0"): it is stale now.
-        await writeJson($, p.status, { ...emptyStatus(await $.clock.now()), runs: rows })
+      if (file === null) {
+        if (await $.fs.exists(p.runStatus(run))) await remove($, p.runStatus(run))
       } else {
-        await writeJson($, p.status, { ...existing, runs: rows })
+        await writeStatusIfChanged($, p.runStatus(run), file)
+      }
+    }
+    const { rows, overview } = await scanRuns($, p, currentSummary(view, file), now, false)
+    // Read after the scan: another session may have written meanwhile, and a bound one keeps what the unbound one put there.
+    const existing = await readJson<OmhStatusFile>($, p.status)
+    if (p.boundRun !== null) overview.draft = existing?.overview?.draft === true
+    const hasOverview = overview.running > 0 || overview.done > 0 || overview.alerts > 0 || overview.draft
+    const ovLine = overviewLine(overview)
+
+    if (p.boundRun !== null) {
+      await showOverview(null)
+      // The top-level fields of the summary belong to an unbound session (the main checkout's run);
+      // a bound one keeps `runs` and `overview` current without clobbering the unbound session's draft.
+      if (existing === null) {
+        if (rows.length > 0 || hasOverview) {
+          await writeJson($, p.status, { ...emptyStatus(now), ...(ovLine !== null && { line: ovLine }), overview, runs: rows })
+        }
+      } else if ((existing.run === '' || existing.run === p.boundRun) && rows.length === 0 && !hasOverview) {
+        await remove($, p.status)
+      } else if (existing.run === '' || existing.run === p.boundRun) {
+        await writeStatusIfChanged($, p.status, { ...emptyStatus(now), line: ovLine ?? '', overview, runs: rows }, existing)
+      } else {
+        await writeStatusIfChanged($, p.status, { ...existing, overview, runs: rows }, existing)
       }
       return
     }
-    if (file === null && rows.length === 0) {
-      await remove($, p.status)
+
+    // Unbound session: if it is actively working a local plan.json (legacy single-run flow), keep
+    // single-run progress; otherwise show the worktree-run overview.
+    if (view !== null) {
+      await showOverview(null)
+      if (file === null && rows.length === 0 && !hasOverview) {
+        if (existing !== null) await remove($, p.status)
+        return
+      }
+      await writeStatusIfChanged($, p.status, { ...(file ?? emptyStatus(now)), overview, runs: rows }, existing)
       return
     }
-    await writeJson($, p.status, { ...(file ?? emptyStatus(await $.clock.now())), runs: rows })
+
+    await showOverview(hasOverview ? overview : null)
+    if (!hasOverview && rows.length === 0) {
+      if (existing !== null) await remove($, p.status)
+      return
+    }
+    const base = file ?? emptyStatus(now)
+    const next: OmhStatusFile = { ...base, line: ovLine ?? base.line, overview, runs: rows }
+    await writeStatusIfChanged($, p.status, next, existing)
   } catch {
     // The status line is a nicety; a failed write must not stop the run.
   }
+}
+
+/**
+ * Refresh the unbound worktree-run overview on the 7 s poll. Cheap when idle; writes .omh/status.json
+ * and returns true only when the overview changed.
+ */
+export async function refreshOverview(): Promise<boolean> {
+  const $ = rt.$
+  const p = rt.paths
+  if ($ === null || p === null || p.boundRun !== null) return false
+  if ((await currentRun()) !== null) return false
+  const before = rt.overview
+  await publishStatus(null, await planningStatus())
+  return !overviewEqual(before, rt.overview)
 }
 
 /** A summary with no run of its own at the top: only `runs` carries anything. */

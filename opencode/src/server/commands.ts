@@ -4,7 +4,7 @@
 
 import { randomUUID } from 'node:crypto'
 
-import { approveRun, check, closeRun, listRuns, planFile, quotaReport, status, teardown } from '../../../core/actions'
+import { type Answer, approveRun, check, closeRun, listRuns, parseApproveArgs, planFile, quotaReport, status, teardown } from '../../../core/actions'
 import { kindText, routedSubagents } from '../../../core/config'
 import { config } from '../../../core/runtime'
 import { ulwPrompt } from '../../../core/text'
@@ -68,14 +68,8 @@ export async function omhText(args: string): Promise<string> {
       return (await check()).text
     case 'teardown':
       return (await teardown(undefined)).text
-    case 'approve': {
-      const rest = words.slice(1)
-      const force = rest.includes('force') || rest.includes('--force')
-      const answer = await approveRun(rest.find(w => w !== 'force' && w !== '--force'), force)
-      // The approval message already woke the lead in Claude Code. Here the synthetic answer is the
-      // only channel, so append the wake instruction instead of sending a second message.
-      return answer.ok && answer.wake !== undefined ? `${answer.text}\n\n${answer.wake}` : answer.text
-    }
+    case 'approve':
+      return '/omh approve needs an open session' // deliverOmh handles it: it may open a worktree in the background
     case 'runs':
       return (await listRuns()).text
     case 'close': {
@@ -90,18 +84,57 @@ export async function omhText(args: string): Promise<string> {
     case 'board':
       return 'the board is drawn by the opencode TUI part; this server command has no pane to open'
     default:
-      return 'usage: /omh status [full] | plan | approve [run] [force] | runs | close [run] [force] | quota | check | board | teardown'
+      return 'usage: /omh status [full] | plan | approve [run] [here] [force] | runs | close [run] [force] | quota | check | board | teardown'
   }
 }
 
 /** Deliver an /omh answer into the invoking session; server commands have no text return channel. */
 export async function deliverOmh(ctx: CommandHost, sessionID: string, args: string): Promise<string> {
   await ensureLead(sessionID)
+  const words = args.trim().split(/\s+/).filter(Boolean)
+  const sub = words[0] ?? 'status'
+  const sendNote = (msg: string, description = 'oh-my-herdr /omh approve') =>
+    ctx.session
+      .synthetic({
+        sessionID,
+        text: short(msg),
+        delivery: 'queue',
+        id: `msg_omh_omh_${randomUUID()}`,
+        description,
+        metadata: { source: 'oh-my-herdr', command: 'omh' },
+        resume: false,
+      })
+      .catch(err => console.error(`[oh-my-herdr] /omh approve notify failed: ${(err as Error).message}`))
+
+  if (sub === 'approve') {
+    const { run, here, force } = parseApproveArgs(words.slice(1))
+    const answer = await approveRun(run, { here, force })
+    if (answer.background) {
+      const text = short(answer.text)
+      // Started before anything that can fail: the launch holds a lock only it releases.
+      const opened = answer.background(msg => void sendNote(msg)).catch((err): Answer => ({ ok: false, text: `approve failed: ${(err as Error).message}` }))
+      if (leadSession() === sessionID) await claimLead(sessionID)
+      await sendNote(text, 'oh-my-herdr /omh')
+      void opened.then(res => sendNote(res.text))
+      return text
+    }
+    const wake = answer.ok && answer.wake !== undefined
+    const text = short(wake ? `${answer.text}\n\n${answer.wake}` : answer.text)
+    if (wake || leadSession() === sessionID) await claimLead(sessionID)
+    await ctx.session.synthetic({
+      sessionID,
+      text,
+      delivery: 'queue',
+      id: `msg_omh_omh_${randomUUID()}`,
+      description: 'oh-my-herdr /omh',
+      metadata: { source: 'oh-my-herdr', command: 'omh' },
+      ...(wake ? {} : { resume: false }),
+    })
+    return text
+  }
+
   const text = short(await omhText(args))
-  const sub = args.trim().split(/\s+/)[0] ?? 'status'
-  // /omh approve binds this session after ensureLead ran: write the session into the new lead.json.
-  // A successful approve from another otherwise-idle session also makes it the lead.
-  if (sub === 'approve' || leadSession() === sessionID) await claimLead(sessionID)
+  if (leadSession() === sessionID) await claimLead(sessionID)
   await ctx.session.synthetic({
     sessionID,
     text,
@@ -109,9 +142,8 @@ export async function deliverOmh(ctx: CommandHost, sessionID: string, args: stri
     id: `msg_omh_omh_${randomUUID()}`,
     description: 'oh-my-herdr /omh',
     metadata: { source: 'oh-my-herdr', command: 'omh' },
-    // Server-command output must not start an unrequested model turn. Approval is the one
-    // subcommand whose whole point is to wake the lead and continue the loop.
-    ...(sub === 'approve' ? {} : { resume: false }),
+    // Server-command output must not start an unrequested model turn.
+    resume: false,
   })
   return text
 }

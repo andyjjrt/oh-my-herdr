@@ -45,6 +45,7 @@ The codebase is organized into three parts:
 | `core/route.ts` · `core/quota.ts` | Category → profile routing with quota checks and reviewer family diversity ([quota.md](quota.md)). |
 | `core/subagent.ts` | Subagent status mapping and report contract. |
 | `core/backend.ts` | Picks `herdr` vs `hc` for new pane workers and routes calls by pane ID. |
+| `core/worktree.ts` | Creates or reuses a run's linked git worktree, checks uncommitted tracked changes, runs the optional setup command, and starts/waits for a new lead on `herdr` or `hc`. |
 | `core/herdr.ts` · `core/hc.ts` | Wrappers for the `herdr` and `hc` CLIs (`hc:<address>` identifies `hc` workers). |
 | `core/layout.ts` | Places new `herdr` pane workers into tabs and grid splits. |
 | `core/diagnose.ts` | Figures out *why* a worker stopped (from screen text or subagent output). |
@@ -68,19 +69,38 @@ You can have multiple runs in flight at once without them colliding:
 
 - Each `omh_status draft` with a new `name` creates its own directory under `.omh/runs/`.
 - `/omh runs` lists every run (`draft`, `approved`, `running`, `finished`, `closed`) along with its lead and directory.
-- `/omh approve [<id>]` approves a run (by full ID or suffix) and **binds this session to that run in its current checkout**.
+- `/omh approve [run] [here] [force]` approves a run (by full ID or suffix). By default it hands the run to a **new lead in a linked git worktree**, leaving this session unbound and free to plan the next run. `here` binds this session in its current checkout; `force` takes the run over in this session and implies `here`; `worktree.on_approve: false` makes `here` the default.
 
 ### How binding works
 A session follows **one** run at a time:
 - **Unbound session:** Follows `.omh/current-run` (set when a new draft is created), unless that run's `lead.json` belongs to another live pane — in which case the unbound session ignores it so live runs are never accidentally shared.
-- **Bound session:** Stores `{ run, root }` in `$.state.bound` (persisted across reloads), where `root` is the session's git toplevel. Binding happens via `/omh approve` (`bindRun`) or `OMH_RUN` on a fresh boot (ignored if already bound or if `closed.json` exists).
+- **Bound session:** Stores `{ run, root }` in `$.state.bound` (persisted across reloads), where `root` is the session's git toplevel. Binding happens via `/omh approve ... here` (`bindRun`) or `OMH_RUN` on a fresh boot (ignored if already bound or if `closed.json` exists).
 
 Key rules:
-- A bound session can re-approve its own run, but `/omh approve <other>` is refused until its current run is finished or closed.
+- A bound session re-approves its own run in place. Approving another run by default hands it to a new worktree lead and keeps this session's binding. Binding this session to another run (`here` / `force`) is refused until its current run is finished or closed.
 - Drafting a new `name` from a bound session writes the draft without disturbing your current binding or `current-run`.
-- **Takeover:** Approving a run held by another live pane is refused unless you pass `force` (`/omh approve <run> force`), which rewrites `lead.json` and wakes the old lead on its next refresh to drop its binding.
-- **Remote close:** Closing a run from another session (`/omh close <run> force`) unbinds the owning session on its next refresh/poll, wakes it once, and removes its `status.json`.
-- **Git stays yours:** `oh-my-herdr` never creates, modifies, or deletes git worktrees. `finish` and `close` only write `finished.json` / `closed.json` (and `close` tears down that run's workers). `.omh/` itself resolves centrally to the main checkout via `git rev-parse --git-common-dir` (overridable with `OMH_DIR`), so linked worktrees share run state automatically.
+- **Another live lead:** Default `/omh approve <run>` on a run held by another live pane leaves the work to that lead when it has a pending draft (drops the approval file for it) and refuses otherwise. `force` (`/omh approve <run> force`, which implies `here`) takes the run over in this session: it rewrites `lead.json` and wakes the old lead on its next refresh to drop its binding.
+- **Remote close:** Closing a run from another session (`/omh close <run> force`) unbinds the owning session on its next refresh/poll, wakes it once, and removes its `status.json`. When the run's lead was in a linked worktree, `close` prints the worktree's path and branch and leaves it in place.
+- **Git stays yours:** `oh-my-herdr` creates a linked worktree only when `/omh approve` hands a run off; it never merges, resets, prunes, or removes worktrees. `finish` and `close` only write `finished.json` / `closed.json` (and `close` tears down that run's workers). `.omh/` itself resolves centrally to the main checkout via `git rev-parse --git-common-dir` (overridable with `OMH_DIR`), so linked worktrees share run state automatically.
+
+### The approve handoff
+
+`approveRun` in `core/actions.ts` routes `/omh approve`:
+
+1. Session bound to this run: approve in place, unchanged.
+2. `here`, `force`, or `worktree.on_approve: false`: bind this session and approve (`approveHere`, the original flow).
+3. Not a git repo or no usable backend: approve in this session with a one-line note saying why.
+4. Another live lead owns the run: with a non-empty `draft.md`, write `.omh/approvals/<run>` for that lead and start nothing; without a draft, refuse and name the lead.
+5. Otherwise: worktree handoff.
+
+The handoff does its fast checks synchronously, then answers `opening worktree for <run>...` plus a background function the host runs (Claude Code reports through `$.ui.toast` and log; opencode queues synthetic messages with `resume: false`):
+
+- **Fast checks:** run exists, not closed or finished; has `draft.md` or `plan.md` (an edited, unapproved `plan.md` with no draft is re-approved through the existing `approvePlan` path); no uncommitted changes in tracked files (lists up to 10, suggests committing or `/omh approve <run> here`); untracked files only add a note; an existing worktree for the run skips the dirty check.
+- **Launch lock:** an atomic `mkdir` at `runs/<run>/.launch.lock` (stale after 45 minutes, released in `finally`) stops two sessions or a double command from launching the same run twice; the second is told a worktree lead is already opening.
+- **Background launch:** `ensureWorktree` creates or reuses `<worktree.directory>/<repo>/<run>` on branch `omh/<run>` from the current `HEAD` (or attaches an existing branch); Claude trust preflight when the lead command is `claude`; `worktree.setup` on every launch; `startLead` starts the lead on the resolved backend with `OMH_RUN=<run>`, an absolute `OMH_DIR`, and no `OMH_ROLE=worker`; `waitForLead` waits for `lead.json` to name it. A trust or login prompt is reported once and left open (waiting up to 10 minutes); on `gone` or timeout the launched terminal is closed and the worktree kept for a retry.
+- **Approval through the existing contract:** write `.omh/approvals/<run>` with the draft digest captured before launch (if `draft.md` changed meanwhile, nothing is approved), then wait up to 30 s for `plan.approved` or `<run>.rejected`; the new lead's own `pollApprovals` claims the file and approves itself. When the run already has an approved `plan.md` and no draft, the new lead gets a direct wake prompt instead. Success clears `.omh/current-run` if this session is unbound and it still names this run.
+
+The new lead sees only the plan, not the conversation that drafted it, so the skill requires self-contained drafts.
 
 ### The worker handoff prompt
 When dispatching, the prompt itself tells the worker how to report back — so it doesn't rely solely on `brief.md`:
@@ -109,10 +129,12 @@ When multiple leads run against the same project, they share `.omh/` (including 
 
 External integrations (such as a future inbox or Discord plugin) can approve a draft by dropping a file at `.omh/approvals/<run>` containing the draft's digest. Each session's poller handles it as follows:
 
-- **Bound or drafting session:** Claims the file (renames to `<run>.claimed-<session>`), approves and binds via `approveRun`, and wakes itself.
-- **Unowned run:** Any poller can approve it without binding (writes `plan.md` and logs the event). Whoever later runs `/omh approve <id>` binds to it.
+- **Bound or drafting session:** Claims the file (renames to `<run>.claimed-<session>`), calls `approveRun` for its run, and wakes itself when bound.
+- **Unowned run:** Any poller can approve it without binding (writes `plan.md` and logs the event). Whoever later runs `/omh approve <id>` hands it off or binds it.
 - **Held by another live lead:** Left untouched.
 - **Invalid digest or closed run:** Renamed to `<run>.rejected`.
+
+The `/omh approve` worktree handoff reuses this contract unchanged: it starts a session with `OMH_RUN=<run>`, waits for `lead.json` to name it, then drops `.omh/approvals/<run>` holding the draft digest; the new lead's poller claims the file and approves the run for itself.
 
 ---
 
@@ -166,7 +188,7 @@ Overtime is not a phase. It is an attention alert layered on `dispatched` and `r
 .omh/
 ├── config.json                  optional project-level config
 ├── current-run                  run ID followed by an unbound session
-├── status.json                  summary for custom status lines (current run + `runs`)
+├── status.json                  summary for custom status lines (current run + `runs` + `overview`)
 ├── tab.json                     omh-workers tabs for an unbound session
 ├── events.jsonl                 append-only lifecycle log (one JSON object per line)
 ├── approvals/<run>              drop file containing a draft digest to approve externally
@@ -174,6 +196,7 @@ Overtime is not a phase. It is an attention alert layered on `dispatched` and `r
 └── runs/
     ├── <date>-<name>/
     │   ├── tab.json · status.json   this run's worker tabs and progress (removed on finish)
+    │   ├── .launch.lock             held while /omh approve opens the run's worktree lead
     │   ├── lead.json                { pane, root } (plus opencode `session`) of the bound lead
     │   ├── finished.json · closed.json
     │   ├── draft.md                 plan draft before /omh approve

@@ -7,8 +7,9 @@ import { Plugin } from '@opencode/plugin'
 
 import type { Engine, EnvName, Options, Timer } from '../../../core/host'
 import { Paths } from '../../../core/files'
-import { config, dropLostBinding, flushWake, otherLiveLead, readLead, reconcile, refreshQuota, refreshRun, rt, stopWatcher, writeLeadFile } from '../../../core/runtime'
+import { config, dropLostBinding, flushWake, otherLiveLead, readLead, reconcile, refreshOverview, refreshQuota, refreshRun, rt, stopWatcher, writeLeadFile } from '../../../core/runtime'
 import { pollApprovals } from '../../../core/actions'
+import { promptOwnTerminal } from '../../../core/worktree'
 import { optionsOf } from '../../../core/runtime'
 import { installCommands, type CommandHost } from './commands'
 import { installRpc, type RpcHost } from '../rpc/server'
@@ -54,6 +55,9 @@ export function resetRuntime(): void {
   rt.wakeGuards.clear()
   rt.subagentEnds.clear()
   rt.paneSeen.clear()
+  rt.overview = null
+  rt.handingOff.clear()
+  rt.worktreeCache = null
   rt.stallRechecked.clear()
   rt.versions = null
   rt.$ = null
@@ -153,8 +157,12 @@ async function startTimers(context: ServerContext, engine: Engine): Promise<Time
         for (const drop of await pollApprovals()) {
           engine.ui.log(`oh-my-herdr: ${drop.text}`)
           const session = rt.$?.lead.session ?? null
-          if (drop.wake !== undefined && session !== null) await wakeLead(context, session, drop.wake)
+          if (drop.wake === undefined) continue
+          // A lead just opened in a worktree has no session yet: type the wake into its own terminal, which starts one.
+          if (session !== null) await wakeLead(context, session, drop.wake)
+          else await promptOwnTerminal(engine, drop.wake).catch(err => logFailure(engine, 'could not wake the new lead', err))
         }
+        await refreshOverview()
       })().catch(() => undefined)
     }),
   )
@@ -182,7 +190,18 @@ export default Plugin.define({
     await installTools(context as unknown as ToolHost)
     await installCommands(context as unknown as CommandHost)
     // The TUI part's channel (src/tui): immediate /omh answers and the board/status snapshot.
-    const rpc = await installRpc(context as unknown as RpcHost).catch(err => {
+    // Attach the unbound worktree-run overview to snapshot responses without modifying rpc/server.ts.
+    const rpcHost: RpcHost = {
+      ...(context as unknown as RpcHost),
+      rpc: {
+        register: (definition, handlers) =>
+          (context as unknown as RpcHost).rpc.register(definition, {
+            ...handlers,
+            snapshot: async (input: any) => ({ ...(await handlers.snapshot!(input)), overview: rt.overview }),
+          }),
+      },
+    }
+    const rpc = await installRpc(rpcHost).catch(err => {
       logFailure(engine, 'TUI RPC not registered', err)
       return undefined
     })

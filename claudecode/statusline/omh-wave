@@ -1,10 +1,10 @@
 #!/bin/sh
 # omh-wave: the oh-my-herdr run's progress, for a custom status line (see the README's Status line).
 #
-#   omh-wave [dir]            the ready line, e.g. "██░░░░ 2/5" or "██░░░░ 2/5 ⚠1"; nothing when no run is open
+#   omh-wave [dir]            the ready line, e.g. "██░░░░ 2/5" or "██░░░░ 2/5 ⚠  1" (or worktree overview); nothing when no run is open
 #   omh-wave --json [dir]     the whole .omh/status.json
 #   omh-wave --runs [dir]     one line per active run: <id> <state> <done>/<total> <goal>
-#   omh-wave --field F [dir]  one field: run goal wave waves done total alerts wave_done wave_total line updated_at stage runs
+#   omh-wave --field F [dir]  one field: run goal wave waves done total alerts wave_done wave_total line updated_at stage overview runs
 #
 # dir defaults to the current directory; OMH_DIR (as the mod reads it) names the .omh directory when set; the nearest .omh/status.json at or above it is used, and
 # in a linked worktree the main checkout's .omh when there is none above. The run bound to this

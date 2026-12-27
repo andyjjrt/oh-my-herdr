@@ -29,6 +29,7 @@ import {
   leadId,
   openRun,
   liveWorkersAll,
+  leadLive,
   loadPlan,
   logEvent,
   bindRun,
@@ -49,6 +50,7 @@ import {
   workers,
 } from './runtime'
 import { handoffPrompt, statusBrief, statusText } from './text'
+import { ensureWorktree, existingWorktree, linkedWorktreeOf, mainCheckout, repoName, runSetup, sendLeadPrompt, startLead, trackedChanges, waitForLead } from './worktree'
 
 export type Answer = { ok: boolean; text: string }
 
@@ -736,7 +738,7 @@ export async function draftPlan(markdown: string, name?: string, edits?: DraftEd
   await logEvent('draft', run, { lines, digest: draftDigest(markdown) })
   if (another) {
     return ok(
-      `draft written for run ${run}: ${p.draft(run)} (${lines} lines). It is not approved yet. This session stays bound to ${p.boundRun}: it does not approve or work ${run}. Tell the user: \`/omh approve ${run}\` approves it from another session (one in the same checkout is fine), or from this one once ${p.boundRun} is finished or closed. Then END YOUR TURN.`,
+      `draft written for run ${run}: ${p.draft(run)} (${lines} lines). It is not approved yet. This session stays bound to ${p.boundRun}. Tell the user: \`/omh approve ${run}\` opens a worktree and a new lead for it (keeping this session on ${p.boundRun}). Then END YOUR TURN.`,
     )
   }
   return ok(
@@ -835,7 +837,7 @@ export async function listRuns(): Promise<Answer> {
     rows.push([code(id), state, lead?.pane ?? '–', lead?.root !== undefined ? code(lead.root) : '–', goal, waves.length > 0 ? `${passed}/${waves.length}` : '–', whose])
   }
   if (rows.length === 0) return ok('no runs yet; ask the lead to draft a plan (omh_status action "draft" with a "name")')
-  return ok(`${table(['run', 'state', 'lead', 'root', 'goal', 'gates', 'mine'], rows)}\n\n\`/omh approve <run>\` approves a run and binds this session to it, in the checkout it runs in.`)
+  return ok(`${table(['run', 'state', 'lead', 'root', 'goal', 'gates', 'mine'], rows)}\n\n\`/omh approve <run>\` opens a worktree and a new lead for the run; add \`here\` to bind this session instead.`)
 }
 
 /** The plan to show: the current run's draft, else its plan.md; null when none has text. */
@@ -1237,27 +1239,81 @@ export async function unusableProfiles(cfg: Config): Promise<Set<string>> {
 
 const iso = async () => new Date(await host().clock.now()).toISOString()
 
-export type Approved = Answer & { wake?: string }
+export type Approved = Answer & {
+  wake?: string
+  /** Background handoff for worktree approval; host runs it with a report callback and handles the final Answer. */
+  background?: (report: (text: string) => void) => Promise<Answer>
+}
+
+export type ApproveOptions = {
+  here?: boolean
+  force?: boolean
+  /** Overrides for tests. */
+  waitTimeoutMs?: number
+  blockedTimeoutMs?: number
+  approvalWaitMs?: number
+  pollMs?: number
+  lockStaleMs?: number
+  sleep?: (ms: number) => Promise<void>
+}
+
+/** Parse `/omh approve [run] [here] [force]` arguments (flags in any order; `force` implies `here`). Pure. */
+export function parseApproveArgs(words: readonly string[]): { run?: string; here: boolean; force: boolean } {
+  let force = false
+  let here = false
+  let run: string | undefined
+  for (const w of words) {
+    if (w === 'force' || w === '--force') force = true
+    else if (w === 'here' || w === '--here') here = true
+    else if (run === undefined && w !== '') run = w
+  }
+  return { ...(run !== undefined && { run }), here: here || force, force }
+}
+
+// Longer than a launch can take: worktree add, setup and a prompt left open are 10 minutes each at most.
+const LAUNCH_LOCK_STALE_MS = 45 * 60_000
+const APPROVAL_WAIT_MS = 30_000
+
+const launchLock = (run: string): string => `${paths().run(run)}/.launch.lock`
+const alreadyOpening = (run: string): Answer =>
+  fail(`run ${run} is already opening a worktree lead; wait for it to finish. If the session that started it is gone, remove ${launchLock(run)} and try again.`)
 
 /** Finished: finished.json exists (omh_status finish). */
 async function isFinished(run: string): Promise<boolean> {
   return host().fs.exists(`${paths().run(run)}/finished.json`)
 }
 
-/**
- * /omh approve [run] [force]: approve a draft and bind this session to the run, wherever it works (the main checkout or a
- * worktree the user made): its dispatch, status and plan follow that run from then on, not the shared current-run.
- *   - unbound: no id approves this session's open run, an id approves that run; either way this session is now its lead.
- *   - bound: no id (or its own id) approves its run again. Another run is refused until its own run is finished
- *     or closed; then it rebinds.
- *   - a run another live session leads is refused unless `force`, which takes it over (that lead's close then no longer touches it).
- * `wake` is what to send the lead, if anything. Nothing stops two leads in one checkout.
- */
-export async function approveRun(runId?: string, force = false): Promise<Approved> {
+/** Whether a launch lock is there and not stale. */
+async function launchLocked($: ReturnType<typeof host>, lockDir: string, staleMs: number): Promise<boolean> {
+  const st = await $.fs.stat(lockDir).catch(() => null)
+  return st !== null && !(st.mtimeMs > 0 && (await $.clock.now()) - st.mtimeMs > staleMs)
+}
+
+/** Take the launch lock (a directory naming its owner), a stale one included; the owner's token, or null when it is held. */
+async function acquireLaunchLock($: ReturnType<typeof host>, lockDir: string, staleMs: number): Promise<string | null> {
+  const mkdir = async () => (await $.process.run(['mkdir', lockDir], { timeoutMs: 5_000 }).catch(() => null))?.exitCode === 0
+  if (!(await mkdir())) {
+    if (await launchLocked($, lockDir, staleMs)) return null
+    await remove($, `${lockDir}/owner`)
+    await $.process.run(['rmdir', lockDir], { timeoutMs: 5_000 }).catch(() => undefined)
+    if (!(await mkdir())) return null
+  }
+  const token = `${await $.clock.now()}-${Math.random().toString(36).slice(2)}`
+  await $.fs.write(`${lockDir}/owner`, token)
+  return token
+}
+
+/** Release the lock only while it is still ours: a launch that outlived it must not free the next one's. */
+async function releaseLaunchLock($: ReturnType<typeof host>, lockDir: string, token: string): Promise<void> {
+  if ((await readText($, `${lockDir}/owner`)) !== token) return
+  await remove($, `${lockDir}/owner`)
+  await $.process.run(['rmdir', lockDir], { timeoutMs: 5_000 }).catch(() => undefined)
+}
+
+/** Approve and bind in the current session (the original in-place flow). */
+async function approveHere(target: string | null, rawRunId: string | undefined, force: boolean): Promise<Approved> {
   const $ = host()
   const p = paths()
-  const explicit = runId !== undefined && runId.trim() !== ''
-  const target = explicit ? await findRun($, p, runId.trim()) : await openRun()
   if (target !== null) {
     if (await isClosed(target)) return fail(`run ${target} is closed. Draft new work with a "name" (omh_status action "draft") and approve that.`)
     const other = await otherLiveLead(target)
@@ -1270,7 +1326,7 @@ export async function approveRun(runId?: string, force = false): Promise<Approve
       )
     }
   }
-  const a = await approvePlan(target ?? runId)
+  const a = await approvePlan(target ?? rawRunId)
   if (!a.ok || a.run === undefined) return a
   const run = a.run
   await logEvent('approved', run, { file: a.file, ...(force && { force: true }) })
@@ -1288,6 +1344,257 @@ export async function approveRun(runId?: string, force = false): Promise<Approve
     text: `${a.text}\nthis session now leads ${run}, in ${p.root}.`,
     wake: `plan.md approved (/omh approve). You now lead run ${run}, working in ${p.root}. ${next}`,
   }
+}
+
+/**
+ * /omh approve [run] [here] [force]:
+ *   1. Session bound to this run: approves in place.
+ *   2. `here`, `force`, or `worktree.on_approve: false`: approves and binds this session.
+ *   3. Not a git repo or no usable backend: approves in this session with a note saying why.
+ *   4. Another live lead with a pending draft: drops `.omh/approvals/<run>` for it; no draft: refuses.
+ *   5. Otherwise: fast checks + per-run lock, returns immediately with a background worktree handoff.
+ */
+export async function approveRun(runId?: string, optsOrForce: boolean | ApproveOptions = false): Promise<Approved> {
+  const $ = host()
+  const p = paths()
+  const opts: ApproveOptions = typeof optsOrForce === 'boolean' ? { force: optsOrForce } : optsOrForce
+  const force = opts.force === true
+  const here = opts.here === true || force
+  const explicit = runId !== undefined && runId.trim() !== ''
+  const target = explicit ? await findRun($, p, runId.trim()) : await openRun()
+
+  if (target === null) {
+    return approveHere(null, runId, force)
+  }
+
+  // Case 1: session is already bound to this run -> unchanged, approve in place.
+  if (p.boundRun === target) {
+    return approveHere(target, runId, force)
+  }
+
+  const cfg = await config().catch(() => null)
+
+  // Case 2: explicit `here`/`force` or worktree.on_approve disabled -> bind this session.
+  if (here || cfg?.worktree.onApprove === false) {
+    if (!force && (await launchLocked($, launchLock(target), opts.lockStaleMs ?? LAUNCH_LOCK_STALE_MS))) return alreadyOpening(target)
+    return approveHere(target, runId, force)
+  }
+
+  if (await isClosed(target)) {
+    return fail(`run ${target} is closed. Draft new work with a "name" (omh_status action "draft") and approve that.`)
+  }
+
+  // Case 4: another live lead already owns this run.
+  const other = await otherLiveLead(target)
+  if (other !== null) {
+    const draft = await readText($, p.draft(target))
+    if (draft !== null && draft.trim() !== '') {
+      await writeAtomic($, `${p.omh}/approvals/${target}`, `${draftDigest(draft)}\n`)
+      return ok(`dropped approval for run ${target} (led by ${other}); its lead will approve and resume it.`)
+    }
+    return fail(`run ${target} is led by a live session (${other}) and has no pending draft. Approve it from there, or take it over with "/omh approve ${target} force".`)
+  }
+
+  // Case 3: not a git repo, or no usable backend -> existing behaviour with one-line reason.
+  const repo = await repoName($, p.root)
+  // `auto` means hc even outside it (for workers); a new lead needs a window the user is looking at.
+  const outside = (await $.env.get('HERDR_ENV')) !== '1' && rt.selfTerminal === null
+  const backend = cfg === null ? { error: 'config could not be loaded' } : outside ? { error: 'not running in herdr or a herdr-core terminal' } : await backendOf(cfg)
+  if (repo === null || 'error' in backend) {
+    const why = repo === null ? 'not a git repository' : 'error' in backend ? backend.error : 'no backend'
+    const res = await approveHere(target, runId, force)
+    return res.ok ? { ...res, text: `note: approving in this session (${why}).\n${res.text}` } : res
+  }
+
+  // Case 5: hand off to a new lead in a linked git worktree.
+  const run = target
+  if (await isFinished(run)) {
+    return fail(`run ${run} is already finished. Close it with /omh close ${run} or draft a new run.`)
+  }
+
+  const draft = await readText($, p.draft(run))
+  const hasDraft = draft !== null && draft.trim() !== ''
+  const planMd = await readText($, p.planMd(run))
+  const hasPlan = planMd !== null && planMd.trim() !== ''
+  if (!hasDraft && !hasPlan) {
+    return fail(`run ${run} has no draft to approve (${p.draft(run)}); ask the lead to draft one first`)
+  }
+  if (!hasDraft && hasPlan && !isApproved(planMd, await readText($, p.approval(run)))) {
+    const re = await approvePlan(run)
+    if (!re.ok) return re
+    await logEvent('approved', run, { file: re.file })
+  }
+  const expectedDigest = hasDraft ? draftDigest(draft) : null
+
+  const existing = await existingWorktree($, { root: p.root, directory: cfg!.worktree.directory, run })
+  let untrackedNote = ''
+  if (existing === null) {
+    let changes: Awaited<ReturnType<typeof trackedChanges>>
+    try {
+      changes = await trackedChanges($, p.root)
+    } catch (err) {
+      return fail(`could not check git status in ${p.root}: ${(err as Error).message}`)
+    }
+    if (changes.tracked.length > 0) {
+      const shown = changes.tracked.slice(0, 10)
+      const extra = changes.tracked.length > shown.length ? `\n- … and ${changes.tracked.length - shown.length} more` : ''
+      return fail(
+        `cannot open a worktree for ${run}: uncommitted changes in tracked files would not be carried over:\n` +
+          `${shown.map(f => `- ${f}`).join('\n')}${extra}\n` +
+          `Commit them first, or run \`/omh approve ${run} here\` to approve in this checkout.`,
+      )
+    }
+    if (changes.hasUntracked) {
+      untrackedNote = `\nnote: ${changes.untracked.length} untracked file${changes.untracked.length === 1 ? '' : 's'} in ${p.root} will not be copied to the worktree.`
+    }
+  }
+
+  const lockDir = launchLock(run)
+  const lock = await acquireLaunchLock($, lockDir, opts.lockStaleMs ?? LAUNCH_LOCK_STALE_MS)
+  if (lock === null) return alreadyOpening(run)
+  rt.handingOff.add(run)
+
+  const absOmh = p.omh.startsWith('/') ? p.omh : `${p.root.replace(/\/+$/, '')}/${p.omh}`
+  const pollMs = Math.max(1, opts.pollMs ?? 1_000)
+  const sleep =
+    opts.sleep ??
+    (async (ms: number) => {
+      await $.process.run(['sleep', String(Math.max(0.05, ms / 1000))], { timeoutMs: ms + 5_000 }).catch(() => undefined)
+    })
+
+  const clearCurrentRun = async () => {
+    if (p.boundRun === null && (await $.fs.read(p.currentRun).catch(() => '')).trim() === run) {
+      await remove($, p.currentRun)
+    }
+    await refreshRun().catch(() => undefined)
+  }
+
+  const background = async (report: (text: string) => void): Promise<Answer> => {
+    try {
+      const wt = await ensureWorktree($, { root: p.root, directory: cfg!.worktree.directory, run })
+      if ('error' in wt) {
+        return fail(`could not open worktree for ${run}: ${wt.error}`)
+      }
+
+      const leadCmd = cfg!.worktree.leadCommand ?? (cfg!.host === 'opencode' ? ['opencode'] : ['claude'])
+      const leadBin = leadCmd[0]?.split('/').pop() ?? ''
+      if (leadBin === 'claude' && (cfg!.agents.claude === undefined || cfg!.agents.claude.trust === 'claude-json')) {
+        const trustErr = await claudeTrustProblem($, wt.path, cfg!.agents.claude?.env ?? {})
+        if (trustErr !== null) {
+          return fail(`${trustErr}\nWorktree kept at ${wt.path} (branch ${wt.branch}). Fix trust and retry \`/omh approve ${run}\`.`)
+        }
+      }
+
+      if (cfg!.worktree.setup !== null && cfg!.worktree.setup.trim() !== '') {
+        const setupRes = await runSetup($, { path: wt.path, command: cfg!.worktree.setup })
+        if (!setupRes.ok) {
+          return fail(`${setupRes.error}\nWorktree kept at ${wt.path} (branch ${wt.branch}). Fix the issue and retry \`/omh approve ${run}\`.`)
+        }
+      }
+
+      let pane: string
+      try {
+        const started = await startLead($, {
+          kind: backend.kind,
+          run,
+          cwd: wt.path,
+          command: leadCmd,
+          repoRoot: await mainCheckout($, p.root), // herdr opens worktrees from the main checkout only
+          label: run,
+          omhDir: absOmh,
+        })
+        pane = started.pane
+      } catch (err) {
+        return fail(`could not start lead for ${run}: ${(err as Error).message}\nWorktree kept at ${wt.path} (branch ${wt.branch}). Retry with \`/omh approve ${run}\`.`)
+      }
+
+      const waited = await waitForLead($, {
+        run,
+        pane,
+        root: wt.path,
+        ...(opts.waitTimeoutMs !== undefined && { timeoutMs: opts.waitTimeoutMs }),
+        ...(opts.blockedTimeoutMs !== undefined && { blockedTimeoutMs: opts.blockedTimeoutMs }),
+        pollMs,
+        readLead: r => readLead(r),
+        sleep,
+        onBlocked: () => {
+          report(`lead for ${run} (${pane}) is waiting on a prompt (trust folder or login dialog). Answer it in that terminal; still waiting up to 10 minutes.`)
+        },
+      })
+      if (!waited.ok) {
+        await closePane($, pane).catch(() => undefined)
+        return fail(
+          `lead for ${run} did not bind in ${wt.path} (branch ${wt.branch}): ${waited.reason}. ` +
+            `Closed ${pane}; worktree kept at ${wt.path}. Retry with \`/omh approve ${run}\`.` +
+            (waited.screen.trim() ? `\nScreen:\n${excerpt(waited.screen, 10)}` : ''),
+        )
+      }
+
+      if (expectedDigest !== null) {
+        const latestDraft = await readText($, p.draft(run))
+        if (latestDraft === null || draftDigest(latestDraft) !== expectedDigest) {
+          return fail(
+            `draft for ${run} changed while opening the worktree; did not approve it. ` +
+              `Review the draft and run \`/omh approve ${run}\` again (lead ${pane} is running in ${wt.path}).`,
+          )
+        }
+        const dropFile = `${p.omh}/approvals/${run}`
+        const rejectedFile = `${dropFile}.rejected`
+        await remove($, rejectedFile)
+        await writeAtomic($, dropFile, `${expectedDigest}\n`)
+
+        const waitMs = opts.approvalWaitMs ?? APPROVAL_WAIT_MS
+        const deadline = (await $.clock.now()) + waitMs
+        const maxPolls = Math.max(1, Math.ceil(waitMs / pollMs))
+        for (let i = 0; i < maxPolls; i++) {
+          const approved = (await readText($, p.approval(run)))?.trim()
+          if (approved === expectedDigest) {
+            await clearCurrentRun()
+            return ok(`approved ${run} in worktree ${wt.path} (branch ${wt.branch}, lead ${pane}).`)
+          }
+          if (await $.fs.exists(rejectedFile)) {
+            return fail(`approval for ${run} was rejected by lead ${pane} in ${wt.path} (${rejectedFile}).`)
+          }
+          if ((await $.clock.now()) >= deadline) break
+          await sleep(pollMs)
+        }
+        const finalApproved = (await readText($, p.approval(run)))?.trim()
+        if (finalApproved === expectedDigest) {
+          await clearCurrentRun()
+          return ok(`approved ${run} in worktree ${wt.path} (branch ${wt.branch}, lead ${pane}).`)
+        }
+        if (await $.fs.exists(rejectedFile)) {
+          return fail(`approval for ${run} was rejected by lead ${pane} in ${wt.path} (${rejectedFile}).`)
+        }
+        if (!(await leadLive(pane))) {
+          await remove($, dropFile) // nobody is left to claim it, and this session must not
+          return fail(`lead ${pane} for ${run} ended before it approved the run; worktree kept at ${wt.path}. Retry with \`/omh approve ${run}\`.`)
+        }
+        return fail(`dropped approval for ${run} to lead ${pane} in ${wt.path}, but did not see plan.approved within ${Math.round(waitMs / 1000)}s; check that terminal.`)
+      }
+
+      // No draft (plan already approved): wake the newly bound lead directly.
+      const next = (await $.fs.exists(p.plan(run)))
+        ? `plan.json already exists: continue the current wave (omh_status shows it); call omh_status action "plan" again only if the edit changed the tasks.`
+        : `Derive the waves from ${p.planMd(run)} with omh_status action "plan", then dispatch the first wave.`
+      const wakeText = `plan.md approved (/omh approve). You now lead run ${run}, working in ${wt.path}. ${next}`
+      try {
+        await sendLeadPrompt($, pane, wakeText)
+      } catch (err) {
+        return fail(`lead ${pane} bound to ${run} in ${wt.path}, but could not be woken: ${(err as Error).message}`)
+      }
+      await clearCurrentRun()
+      return ok(`started lead ${pane} for ${run} in worktree ${wt.path} (branch ${wt.branch}).`)
+    } finally {
+      rt.handingOff.delete(run)
+      await releaseLaunchLock($, lockDir, lock)
+    }
+  }
+
+  const openingText = existing
+    ? `opening worktree for ${run} (reusing ${existing.path})...`
+    : `opening worktree for ${run}...${untrackedNote}`
+  return { ok: true, text: openingText, background }
 }
 
 type Dropped = { run: string; text: string; wake?: string }
@@ -1328,6 +1635,7 @@ export async function pollApprovals(): Promise<Dropped[]> {
   const done: Dropped[] = []
   for (const e of entries) {
     const run = e.name
+    if (rt.handingOff.has(run)) continue // dropped by this session for the lead it is opening
     const closed = await isClosed(run)
     const other = closed || p.boundRun === run ? null : await otherLiveLead(run)
     const mine = !closed && (p.boundRun === run || (p.boundRun === null && other === null && (await openRun()) === run))
@@ -1350,7 +1658,8 @@ export async function pollApprovals(): Promise<Dropped[]> {
       continue
     }
     await remove($, claimed)
-    const a = mine ? await approveRun(run) : await approveUnbound(run)
+    // `here`: the contract says the session that claims the file approves and leads the run; no worktree is opened for it.
+    const a = mine ? await approveRun(run, { here: true }) : await approveUnbound(run)
     done.push({ run, text: a.text, ...(a.wake !== undefined && { wake: a.wake }) })
   }
   return done
@@ -1388,6 +1697,8 @@ export async function closeRun(runId?: string, force = false): Promise<Answer> {
   if (other !== null && !force && p.boundRun !== run) {
     return fail(`run ${run} is led by a live session (${other}), not this one. Close it from there, or take it over with "/omh close ${run} force".`)
   }
+  const lead = await readLead(run)
+  const linked = lead?.root ? await linkedWorktreeOf($, p.root, lead.root) : null
   const mine = Object.values(await workers()).filter(w => w.run === run).map(w => w.name)
   const files = (await listWorkers($, p)).filter(f => f.run === run).map(f => f.name)
   const names = [...new Set([...mine, ...files])]
@@ -1399,5 +1710,8 @@ export async function closeRun(runId?: string, force = false): Promise<Answer> {
   if (p.boundRun === run) await unbindRun()
   else await refreshRun()
   lines.push(`run ${run} closed.`)
+  if (linked !== null) {
+    lines.push(`worktree kept at ${linked.path}${linked.branch ? ` (branch ${linked.branch})` : ''} — not merged or removed.`)
+  }
   return ok(lines.join('\n'))
 }

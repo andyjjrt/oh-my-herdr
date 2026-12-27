@@ -8,6 +8,7 @@
 
 import { BLOCKED_CHECK_URL, blockedCheckUrlProblem } from './blocked-check'
 import type { Display, Engine } from './host'
+import { mainCheckout } from './worktree'
 
 /** The host whose subagent API a profile targets. */
 export type ConfigHost = 'claudecode' | 'opencode'
@@ -50,7 +51,7 @@ export type AgentSpec = {
   bin: string
   /** Extra launch arguments for every profile of this agent, before the profile's own (placeholders are expanded at spawn). */
   args?: string[]
-  /** A preflight before a pane worker starts: `claude-json` checks ~/.claude.json for a trusted cwd or parent. */
+  /** A preflight before a pane worker starts: `claude-json` checks ~/.claude.json for a trusted cwd, parent or main checkout. */
   trust?: 'claude-json'
   stall_seconds?: number
   diagnose?: DiagnoseRules
@@ -95,6 +96,17 @@ export type HcConfig = {
 
 export type BlockedCheckConfig = { enabled: boolean; url: string; model: string; falseAlarmBelow: number }
 
+/** How `/omh approve` opens a worktree and starts the new lead. `directory` stays as written; expand it with expandHome. */
+export type WorktreeConfig = {
+  onApprove: boolean
+  /** Where worktrees go, as `<directory>/<repo>/<run>`: absolute, `~`, or `~/...`. */
+  directory: string
+  /** Shell command run in a new worktree before its lead starts; null: none. */
+  setup: string | null
+  /** Program and arguments for the new lead; null: the host's default. */
+  leadCommand: string[] | null
+}
+
 export type Config = {
   file: string
   dir: string
@@ -108,6 +120,7 @@ export type Config = {
   maxPanesPerTab: number
   /** Wake the lead when a task has been out longer than this (0: off). */
   maxTaskMinutes: number
+  worktree: WorktreeConfig
   quota: QuotaConfig
   blockedCheck?: BlockedCheckConfig
   profiles: Record<string, Profile>
@@ -175,14 +188,12 @@ export function claudeTrusted(raw: unknown, cwd: string): boolean {
   }
 }
 
-/** What to tell the user when claude would stop at its folder-trust dialog. */
-export function claudeTrustMessage(cwd: string, file = '~/.claude.json'): string {
-  const clean = cwd.replace(/\/+$/, '') || '/'
-  const i = clean.lastIndexOf('/')
-  const parent = i <= 0 ? '/' : clean.slice(0, i)
+/** What to tell the user when claude would stop at its folder-trust dialog; `root` is the folder to trust. */
+export function claudeTrustMessage(root: string, file = '~/.claude.json'): string {
+  const clean = root.replace(/\/+$/, '') || '/'
   return (
-    `claude has not trusted ${clean} or any parent folder (per ${file}), so it would stop at its trust dialog. ` +
-    `Run once \`cd ${parent} && claude\`, choose "Yes, I trust this folder", and exit. Trusting a common parent such as ~/.herdr/worktrees covers every worktree under it. ` +
+    `claude has not trusted ${clean} (per ${file}), so it would stop at its trust dialog. ` +
+    `Run once \`cd ${clean} && claude\`, choose "Yes, I trust this folder", and exit. Trusting a repo's main checkout covers all its worktrees. ` +
     `If this check is wrong for your setup, turn it off with "agents": {"claude": {"trust": null}} in config.json.`
   )
 }
@@ -190,7 +201,8 @@ export function claudeTrustMessage(cwd: string, file = '~/.claude.json'): string
 /**
  * The preflight for `trust: 'claude-json'`: a message when the cwd is untrusted, else null. It reads
  * the file claude itself reads ($CLAUDE_CONFIG_DIR/.claude.json, else ~/.claude.json) and compares the
- * physical path claude records. Anything it cannot be sure of (no file, bad JSON, no absolute path)
+ * physical path claude records. A linked worktree is trusted when its repo's main checkout is; claude
+ * may still ask in a repo only an ancestor of which is trusted, which is left to its dialog. Anything it cannot be sure of (no file, bad JSON, no absolute path)
  * skips the check: a false refusal is worse than the startup timeout it replaces.
  */
 export async function claudeTrustProblem($: Engine, cwd: string, agentEnv: Record<string, string> = {}): Promise<string | null> {
@@ -207,7 +219,9 @@ export async function claudeTrustProblem($: Engine, cwd: string, agentEnv: Recor
   const real = await $.process.run(['realpath', '--', cwd], { timeoutMs: 5_000 }).catch(() => null)
   const path = real && real.exitCode === 0 && real.stdout.trim() !== '' ? real.stdout.trim() : cwd
   if (claudeTrusted(json, path) || claudeTrusted(json, cwd)) return null
-  return claudeTrustMessage(path, file)
+  const main = await mainCheckout($, path)
+  if (claudeTrusted(json, main)) return null
+  return claudeTrustMessage(main, file)
 }
 
 export function normalizeAgent(name: string, raw: unknown): AgentSpec {
@@ -262,6 +276,64 @@ function normalizeProviders(raw: unknown): QuotaConfig['providers'] {
   return out
 }
 
+const WORKTREE_DIR_DEFAULT = '~/.herdr/worktrees'
+
+const valueKind = (v: unknown): string => (v === null ? 'null' : Array.isArray(v) ? 'array' : typeof v)
+
+function worktreeDirectoryOk(dir: string): boolean {
+  return dir === '~' || dir.startsWith('~/') || dir.startsWith('/')
+}
+
+/** Parse `worktree`, falling back to defaults. Bad values are returned as problems for configProblems. */
+function normalizeWorktree(raw: unknown): { config: WorktreeConfig; problems: string[] } {
+  const config: WorktreeConfig = { onApprove: true, directory: WORKTREE_DIR_DEFAULT, setup: null, leadCommand: null }
+  if (raw === undefined) return { config, problems: [] }
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { config, problems: [`worktree must be an object (got ${valueKind(raw)})`] }
+  }
+  const w = raw as Json
+  const problems: string[] = []
+  if (w.on_approve !== undefined) {
+    if (typeof w.on_approve === 'boolean') config.onApprove = w.on_approve
+    else problems.push(`worktree.on_approve must be true or false (got ${valueKind(w.on_approve)})`)
+  }
+  if (w.directory !== undefined) {
+    if (typeof w.directory !== 'string') {
+      problems.push(`worktree.directory must be a string path (got ${valueKind(w.directory)}); using ${WORKTREE_DIR_DEFAULT}`)
+    } else if (!worktreeDirectoryOk(w.directory)) {
+      problems.push(`worktree.directory must be absolute or start with ~/ (got '${w.directory}'); using ${WORKTREE_DIR_DEFAULT}`)
+    } else {
+      config.directory = w.directory
+    }
+  }
+  if (w.setup !== undefined && w.setup !== null) {
+    if (typeof w.setup === 'string') config.setup = w.setup
+    else problems.push(`worktree.setup must be a string or null (got ${valueKind(w.setup)})`)
+  }
+  if (w.lead_command !== undefined && w.lead_command !== null) {
+    const lc = w.lead_command
+    if (Array.isArray(lc) && lc.length > 0 && lc.every(x => typeof x === 'string' && x !== '')) config.leadCommand = [...lc]
+    else problems.push(`worktree.lead_command must be a non-empty array of strings (got ${valueKind(lc)})`)
+  }
+  return { config, problems }
+}
+
+/** Worktree problems whose bad values fell back to defaults; configProblems reads them by Config identity. */
+const worktreeProblems = new WeakMap<Config, string[]>()
+
+/**
+ * Expand a leading `~` in a worktree directory to `home` and drop trailing slashes. Config keeps
+ * `directory` as written; callers expand it before using the path. Pure.
+ */
+export function expandHome(directory: string, home: string): string {
+  const strip = (p: string) => p.replace(/\/+$/, '') || '/'
+  if (directory !== '~' && !directory.startsWith('~/')) return strip(directory)
+  const rest = directory.slice(1).replace(/^\/+/, '')
+  if (rest === '') return strip(home)
+  const base = strip(home)
+  return base === '/' ? strip(`/${rest}`) : strip(`${base}/${rest}`)
+}
+
 export function normalizeConfig(file: string, raw: unknown, builtinAgents: unknown, host: ConfigHost = currentConfigHost): Config {
   const r = asRecord(raw)
   const q = asRecord(r.quota)
@@ -299,7 +371,8 @@ export function normalizeConfig(file: string, raw: unknown, builtinAgents: unkno
     })
     categories[name] = category
   }
-  return {
+  const worktree = normalizeWorktree(r.worktree)
+  const cfg: Config = {
     file,
     dir: file.slice(0, file.lastIndexOf('/')),
     host,
@@ -309,6 +382,7 @@ export function normalizeConfig(file: string, raw: unknown, builtinAgents: unkno
     maxConcurrent: typeof r.max_concurrent === 'number' ? r.max_concurrent : 0,
     maxPanesPerTab: typeof r.max_panes_per_tab === 'number' && r.max_panes_per_tab >= 1 ? Math.floor(r.max_panes_per_tab) : 4,
     maxTaskMinutes: typeof r.max_task_minutes === 'number' ? r.max_task_minutes : 0,
+    worktree: worktree.config,
     quota: {
       enabled: q.enabled !== false,
       threshold: typeof q.threshold === 'number' ? q.threshold : 95,
@@ -326,6 +400,8 @@ export function normalizeConfig(file: string, raw: unknown, builtinAgents: unkno
     categories,
     agents,
   }
+  if (worktree.problems.length > 0) worktreeProblems.set(cfg, worktree.problems)
+  return cfg
 }
 
 /** A subagent the config routes some category to: its type and model (undefined: the lead's). */
@@ -410,6 +486,7 @@ export function configProblems(cfg: Config): string[] {
       out.push(`blocked_check.false_alarm_below must be a number between 0 and 1 (got ${String(threshold)})`)
     }
   }
+  out.push(...(worktreeProblems.get(cfg) ?? []))
   return out
 }
 

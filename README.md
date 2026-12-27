@@ -14,8 +14,8 @@ Inspired by [OmO (oh-my-openagent)](https://omo.dev).
 
 1. **You give a goal:** Type `/ulw paginate the orders API and add tests`.
 2. **The lead explores and plans:** It fans out quick read-only scouts to understand your codebase, writes a plain-English plan, and **pauses for your approval**.
-3. **You approve:** Review the draft with `/omh plan`, then run `/omh approve`.
-4. **Workers execute in waves:** The lead splits the plan into waves of non-overlapping tasks (so two workers never edit the same file) and dispatches them in parallel.
+3. **You approve:** Review the draft with `/omh plan`, then run `/omh approve`. By default the run moves into its own git worktree with a new lead there, so this session stays free for the next piece of work.
+4. **Workers execute in waves:** The run's lead splits the plan into waves of non-overlapping tasks (so two workers never edit the same file) and dispatches them in parallel inside the run's worktree.
 5. **Automatic wake-ups and checks:** You don't have to babysit terminals. The lead is woken automatically when a wave finishes or a worker gets stuck, verifies each result, and moves on to the next wave.
 
 ---
@@ -47,7 +47,9 @@ Inspired by [OmO (oh-my-openagent)](https://omo.dev).
    ```text
    /ulw paginate the orders API and add tests
    ```
-   When the lead finishes drafting `.omh/runs/<run>/draft.md`, preview it with `/omh plan` and kick off execution with `/omh approve`.
+   When the lead finishes drafting `.omh/runs/<run>/draft.md`, preview it with `/omh plan` and kick off execution with `/omh approve`. By default that opens the run in its own git worktree (`~/.herdr/worktrees/<repo>/<run>`, branch `omh/<run>`) with a new lead there; add `here` (`/omh approve here`) to run it in this session instead.
+
+   > **First approval:** Claude Code asks once per repo whether you trust it. If you have used Claude Code in the repo's main checkout, its worktrees are covered; if not, run `claude` there once and accept "Yes, I trust this folder".
 
 > **Tip:** Add `.omh/` to your project's `.gitignore`. That's where `oh-my-herdr` stores plans, briefs, and worker results for each run.
 
@@ -93,7 +95,9 @@ senpi                            # then run /login → OpenCode Go
 | `/omh check` | Check your active config, installed worker agents, and subscription quotas |
 | `/omh status` | Show a quick summary of the current run (`/omh status full` lists every task and worker) |
 | `/omh plan` | Toggle a side-by-side preview of the current plan next to the lead |
-| `/omh approve` | Approve the current draft (`draft.md` → `plan.md`) so the lead can start dispatching waves |
+| `/omh approve [run] [here] [force]` | Approve the draft and hand the run to a new lead in its own git worktree (`here` approves in this session; `force` takes over a run and implies `here`) |
+| `/omh runs` | List every run with its state, lead, and checkout |
+| `/omh close [run] [force]` | Close a run, tear down its workers, and print its worktree path and branch (`force` closes an unfinished run) |
 | `/omh board` | Toggle the full status board pane (waves, tasks, workers, and quotas) |
 | `/omh quota` | Check current usage across all configured subscriptions |
 | `/omh teardown` | Close all worker panes |
@@ -107,6 +111,7 @@ All commands work in both Claude Code and opencode. In opencode's TUI, read-only
 ## Why use oh-my-herdr?
 
 - **Plan first, code second:** The lead writes a readable plan and waits for your sign-off before touching code. Tasks are grouped into waves with strict file ownership so parallel workers never step on each other's toes.
+- **Isolated worktrees:** Each approved run gets its own git worktree and lead, so the approving session is free to plan the next run while the previous one works.
 - **Mix panes and subagents seamlessly:** Fast, lightweight tasks (like codebase exploration) can run immediately in host subagents, while longer coding tasks or other model providers run in visible herdr panes. Both are tracked and diagnosed the same way.
 - **Smart, quota-aware routing:** Every task is categorized (`explore`, `quick`, `deep`, `reviewer`, etc.). `oh-my-herdr` picks the first configured profile whose provider still has quota left — and automatically picks a *different* model family to review another model's code.
 - **Zero idle polling:** After dispatching a wave, the lead ends its turn instead of burning tokens waiting. When a wave finishes — or if a worker hits a snag (`quota-exhausted`, `permission-prompt`, `config-error`, `crashed`, `interrupted`) or runs past its time limit (`overtime`) — `oh-my-herdr` wakes the lead with a clear diagnosis.
@@ -140,6 +145,7 @@ All commands work in both Claude Code and opencode. In opencode's TUI, read-only
 | **No `omh_*` tools in Claude Code** | The plugin only activates when Claude Code is running inside a herdr pane (`HERDR_ENV=1`) or an `hc` terminal. Start `herdr` first, then run `claude` inside a pane. |
 | **No `omh_*` tools in opencode** | Make sure the plugin is listed under `plugins` in `opencode.json` (requires opencode 2.4.2+), and that `OMH_ROLE=worker` is not set in your shell. |
 | **A Claude worker is stuck on "Do you trust this project?"** | Claude hasn't trusted that folder yet. Switch to that worker's pane and accept the prompt once. |
+| **A new run's lead is stuck on "Do you trust this folder?"** | Claude hasn't trusted this repo yet. Accept once in that pane, or run `claude` in the repo's main checkout beforehand and accept "Yes, I trust this folder"; that covers all its worktrees. |
 | **`config-error` diagnosis** | Usually a typo in a model ID, a missing login, or an unset API key. Re-dispatching won't fix it — update your config and verify with `/omh check`. |
 | **`quota-exhausted` or `no-profile`** | A subscription hit its quota limit. The lead will try another profile; if everything is exhausted, run `/omh quota` to see when each provider resets. |
 | **A subagent worker is `blocked` (Claude Code)** | It's waiting on a permission prompt inside the lead's own session. Approve or deny it there. |

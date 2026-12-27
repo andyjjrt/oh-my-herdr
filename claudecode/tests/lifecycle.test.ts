@@ -350,8 +350,9 @@ describe('finish and close', () => {
     expect(text).toContain(`run ${RUN} closed`)
     expect(text).not.toContain('worktree')
     expect(text).not.toContain('git ')
-    expect(calls.some(c => c[0] === 'git')).toBe(true) // boot reads the toplevel only
-    expect(calls.filter(c => c[0] === 'git').every(c => c.includes('rev-parse'))).toBe(true)
+    expect(calls.some(c => c[0] === 'git')).toBe(true)
+    // Only reads: boot asks for the toplevel, close asks whether the run has its own worktree.
+    expect(calls.filter(c => c[0] === 'git').every(c => c.includes('rev-parse') || c.join(' ').endsWith('worktree list --porcelain'))).toBe(true)
     expect(JSON.parse(mem.get(`${OMH_DIR}/runs/${RUN}/closed.json`)!)).toMatchObject({ forced: false })
     expect(await tool($, { action: 'draft', name: 'next', markdown: '# next' })).toContain('draft written for run 20261121-next')
     expect(mem.get(`${OMH_DIR}/current-run`)).toBe('20261121-next\n')
@@ -1015,5 +1016,90 @@ describe('fixes from the F6 spot-check', () => {
     } finally {
       Object.assign(rt, saved)
     }
+  })
+})
+
+describe('worktree approve through the mod', () => {
+  test('/omh approve opens a worktree in the background, toasts completion, and leaves the outer session unbound', async ($, on) => {
+    const mem = fresh()
+    const dirs = new Set<string>()
+    const toasts: string[] = []
+    const logs: string[] = []
+    on('ui.toast', (_$: any, e: any) => (toasts.push(String(e.message ?? e.text ?? '')), { value: undefined }))
+    on('ui.log', (_$: any, e: any) => (logs.push(String(e.message ?? e.text ?? '')), { value: undefined }))
+    const md = '# Feature\n'
+    const digest = draftDigest(md)
+    const ASSET = /\/skills\/oh-my-herdr\/assets\/(agents|config\.default)\.json$/
+    const asset = (p: string) => {
+      const m = ASSET.exec(p)?.[1]
+      return m === undefined ? undefined : JSON.stringify(m === 'agents' ? AGENTS : { ...CONFIG, backend: 'hc', worktree: { on_approve: true, directory: '/wt', setup: null, lead_command: null } })
+    }
+    const dirOf = (p: string) => [...mem.keys()].some(k => k.startsWith(`${p.replace(/\/$/, '')}/`))
+    on('fs.read', (_$: any, e: any) => {
+      const t = asset(e.path) ?? mem.get(e.path)
+      if (t === undefined) throw new Error(`ENOENT ${e.path}`)
+      return { value: t }
+    })
+    on('fs.write', (_$: any, e: any) => (mem.set(e.path, e.text), { value: undefined }))
+    on('fs.exists', (_$: any, e: any) => ({ value: asset(e.path) !== undefined || mem.has(e.path) || dirs.has(e.path) || dirOf(e.path) }))
+    on('fs.stat', (_$: any, e: any) => {
+      if (mem.has(e.path)) return { value: { kind: 'file', size: mem.get(e.path)!.length, mtimeMs: 0 } }
+      if (dirs.has(e.path) || dirOf(e.path)) return { value: { kind: 'dir', size: 0, mtimeMs: 0 } }
+      throw new Error(`ENOENT ${e.path}`)
+    })
+    on('fs.list', (_$: any, e: any) => {
+      const dir = `${e.path.replace(/\/$/, '')}/`
+      const names = new Set([...mem.keys()].filter(k => k.startsWith(dir)).map(k => k.slice(dir.length).split('/')[0]!))
+      return { value: [...names].map(name => ({ name, kind: mem.has(dir + name) ? 'file' : 'dir', size: 0 })) }
+    })
+    on('process.run', (_$: any, e: any) => {
+      const argv = [...e.argv] as string[]
+      const out = (stdout = '', exitCode = 0) => ({ value: { exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
+      if (argv[0] === 'mkdir') {
+        const d = argv[argv.length - 1]!
+        if (dirs.has(d)) return out('', 1)
+        dirs.add(d)
+        return out()
+      }
+      if (argv[0] === 'rmdir') return (dirs.delete(argv[argv.length - 1]!), out())
+      if (argv[0] === 'rm') return (mem.delete(argv[argv.length - 1]!), out())
+      if (argv[0] === 'mv') {
+        const from = argv[1]!
+        if (!mem.has(from)) return out('', 1)
+        mem.set(argv[2]!, mem.get(from)!)
+        mem.delete(from)
+        return out()
+      }
+      if (argv[0] === 'sleep') {
+        if (mem.has(`${OMH_DIR}/approvals/${RUN}`)) mem.set(`${OMH_DIR}/runs/${RUN}/plan.approved`, `${digest}\n`)
+        return out()
+      }
+      if (argv[0] === 'python3') return out(argv[3]!)
+      if (argv[0] === 'git') {
+        if (argv.includes('--show-toplevel')) return out('/work\n')
+        if (argv.includes('--git-common-dir')) return out('/work/.git\n')
+        if (argv.includes('status')) return out('')
+        if (argv.includes('list')) return out('worktree /work\nHEAD aaa\nbranch refs/heads/main\n')
+        if (argv.includes('show-ref')) return out('', 1)
+        if (argv.includes('add')) return out()
+      }
+      if (argv[0] === 'hc' && argv[1] === 'run') {
+        mem.set(`${OMH_DIR}/runs/${RUN}/lead.json`, JSON.stringify({ pane: 'hc:t55', root: `/wt/work/${RUN}` }))
+        return out(JSON.stringify({ address: 't55' }))
+      }
+      if (argv[0] === 'hc' && argv[1] === 'get') return out(JSON.stringify({ state: 'live', status: { state: 'idle' } }))
+      return out('', 1)
+    })
+    prompts(on)
+    await lead($, on, { HC_TERMINAL_ID: 't0' })
+    await tool($, { action: 'draft', name: 'feat', markdown: md })
+    const immediate = await omh($, 'approve')
+    expect(immediate).toContain(`opening worktree for ${RUN}`)
+    expect(await omh($, 'runs')).not.toMatch(/this session, bound/)
+    // Let background promise settle
+    for (let i = 0; i < 30 && toasts.length === 0; i++) await new Promise(r => setTimeout(r, 10))
+    expect(toasts.some(t => t.includes(`approved ${RUN}`) && t.includes(`/wt/work/${RUN}`))).toBe(true)
+    expect(await omh($, 'runs')).not.toMatch(/this session, bound/)
+    expect(mem.has(`${OMH_DIR}/current-run`)).toBe(false)
   })
 })

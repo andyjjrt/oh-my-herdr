@@ -3,23 +3,27 @@
 // tones to theme colours. The progress line is shared with Claude Code (core/progress.ts); the
 // board mirrors claudecode/hooks/lib/board.tsx.
 
-import { progressSegments, type Segment, type Tone } from '../../../core/progress'
+import { overviewSegments, progressSegments, type Segment, type Tone } from '../../../core/progress'
 import { isSubagentWorker } from '../../../core/subagent'
-import type { OmhQuota, OmhRunView, OmhTaskStatus, OmhWorker } from '../../../core/types'
+import type { OmhOverview, OmhQuota, OmhRunView, OmhTaskStatus, OmhWorker } from '../../../core/types'
 import type { Snapshot } from '../rpc/protocol'
 
-export { progressBar, shortRun, quotaHint, type Tone, type Segment } from '../../../core/progress'
+export { progressBar, shortRun, quotaHint, overviewSegments, overviewLine, type Tone, type Segment } from '../../../core/progress'
+
+export type OverviewSnapshot = Snapshot & { overview?: OmhOverview | null }
 
 /**
- * omh <run> ██░░░░ 2/5 · W2/3 · ●2 ◆1 ⚠1 · quota claude 92%
- * null when there is nothing to show (no server, no run, no plan.json yet): the slot stays empty.
+ * omh <run> ██░░░░ 2/5 · W2/3 · ●2 ◆1 ⚠  1 · quota claude 92%
+ * Or, when unbound with no local plan.json, the worktree-run overview:
+ * omh 2 running · 1 done · ⚠  1 · ✎ draft
+ * null when there is nothing to show (no server, no run, no overview): the slot stays empty.
  */
-export function statusSegments(snap: Snapshot | null): Segment[] | null {
+export function statusSegments(snap: OverviewSnapshot | null): Segment[] | null {
   if (snap === null || !snap.active) return null
-  return progressSegments(snap.run, snap.quota)
+  return progressSegments(snap.run, snap.quota) ?? overviewSegments(snap.overview ?? null)
 }
 
-export function statusLine(snap: Snapshot | null): string | null {
+export function statusLine(snap: OverviewSnapshot | null): string | null {
   const segs = statusSegments(snap)
   return segs === null ? null : segs.map(s => s.text).join('')
 }

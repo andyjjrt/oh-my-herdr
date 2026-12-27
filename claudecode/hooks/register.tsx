@@ -3,14 +3,14 @@
 
 import type { EngineInterface, Register } from 'claude-code'
 
-import { approveRun, check, closeRun, closeTask, collect, dispatch, draftPlan, extendTask, finishRun, listRuns, passGate, planFile, pollApprovals, quotaReport, recheckTask, spawn, status, teardown, writePlan, type Answer } from '../core/actions'
+import { approveRun, check, closeRun, closeTask, collect, dispatch, draftPlan, extendTask, finishRun, listRuns, parseApproveArgs, passGate, planFile, pollApprovals, quotaReport, recheckTask, spawn, status, teardown, writePlan, type Answer } from '../core/actions'
 import { parseDraftEdits } from '../core/plan'
 import { BOARD_ID, boardView } from './lib/board'
 import { bind, leadTurn, readEnv } from './lib/engine'
 import { Paths } from '../core/files'
 import { ownerOf, relativeTo } from '../core/guards'
 import { agentCallRule, kindText, routedSubagents } from '../core/config'
-import { loadPlan, dropLostBinding, otherLiveLead, writeLeadFile, config, flushWake, host, onSubagentEnd, optionsOf, reconcile, refreshQuota, refreshRun, rt, workers } from '../core/runtime'
+import { loadPlan, dropLostBinding, otherLiveLead, writeLeadFile, config, flushWake, host, onSubagentEnd, optionsOf, reconcile, refreshOverview, refreshQuota, refreshRun, rt, workers } from '../core/runtime'
 import type { Engine, Options } from '../core/host'
 import { subagentIdOf } from '../core/subagent'
 import { backgroundIdOf, leftoverShells, leftoverText, selfMatchingPgrep, selfMatchText, ShellLedger, wrapsCommand } from '../core/shells'
@@ -242,7 +242,7 @@ export const register: Register = (on, options) => {
     await Promise.all([
       ...TOOLS.map(t => $.tool.register({ name: t.name, description: t.description, inputSchema: t.inputSchema as unknown as Record<string, unknown>, isDeferred: false }).catch(() => undefined)),
       $.command.register({ name: 'ulw', description: 'oh-my-herdr: ultrawork — plan, fan out to worker agents, verify', argumentHint: '<goal>' }).catch(() => undefined),
-      $.command.register({ name: 'omh', description: 'oh-my-herdr: status | plan | approve | runs | close | quota | check | board | teardown', argumentHint: 'status [full]|plan|approve [run] [force]|runs|close [run] [force]|quota|check|board|teardown', immediate: true }).catch(() => undefined),
+      $.command.register({ name: 'omh', description: 'oh-my-herdr: status | plan | approve | runs | close | quota | check | board | teardown', argumentHint: 'status [full]|plan|approve [run] [here] [force]|runs|close [run] [force]|quota|check|board|teardown', immediate: true }).catch(() => undefined),
     ])
     // Reattaching watchers reads herdr and the disk: keep it out of the session's start.
     engine.clock.after(0, () => {
@@ -261,6 +261,7 @@ export const register: Register = (on, options) => {
           $.ui.log(`oh-my-herdr: ${d.text}`)
           if (d.wake !== undefined) wakeLead($, engine, d.wake)
         }
+        await refreshOverview() // the status line reads its atom, so a change redraws it
       })().catch(() => undefined)
     })
     engine.clock.every(120_000, () => {
@@ -318,11 +319,26 @@ export const register: Register = (on, options) => {
       case 'teardown':
         return { text: (await teardown(undefined)).text }
       case 'approve': {
-        const words = e.args.trim().split(/\s+/).slice(1)
-        const force = words.includes('force') || words.includes('--force')
-        const answer = await approveRun(words.find(w => w !== 'force' && w !== '--force'), force)
-        // The lead ended its turn to wait for this: wake it to split the plan into waves.
-        if (answer.ok && answer.wake !== undefined) wakeLead($, host(), answer.wake)
+        const { run, here, force } = parseApproveArgs(e.args.trim().split(/\s+/).slice(1))
+        const answer = await approveRun(run, { here, force })
+        if (answer.background) {
+          const notify = (msg: string) => {
+            $.ui.toast(msg)
+            $.ui.log(`oh-my-herdr: ${msg}`)
+          }
+          void answer
+            .background(notify)
+            .catch((err): Answer => ({ ok: false, text: `approve failed: ${(err as Error).message}` }))
+            .then(async res => {
+              notify(res.text)
+              // A toast is gone in seconds: a failure (with where the worktree is and how to retry) stays in the conversation.
+              if (!res.ok) await host().session.append({ message: { type: 'user', content: [{ type: 'text', text: `[oh-my-herdr] ${res.text}` }] } })
+            })
+            .catch(() => undefined)
+        } else if (answer.ok && answer.wake !== undefined) {
+          // The lead ended its turn to wait for this: wake it to split the plan into waves.
+          wakeLead($, host(), answer.wake)
+        }
         return { text: answer.text }
       }
       case 'runs':
@@ -352,7 +368,7 @@ export const register: Register = (on, options) => {
         return { text: r.isPlaced ? 'board opened' : `board will show when there is room${'reason' in r && r.reason ? ` (${r.reason})` : ''}` }
       }
       default:
-        return { text: 'usage: /omh status [full] | plan | approve [run] [force] | runs | close [run] [force] | quota | check | board | teardown' }
+        return { text: 'usage: /omh status [full] | plan | approve [run] [here] [force] | runs | close [run] [force] | quota | check | board | teardown' }
     }
   }).catch(() => ({ text: 'oh-my-herdr: the command failed; see the debug log' }))
 

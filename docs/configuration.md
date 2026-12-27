@@ -257,34 +257,85 @@ Each tab holds up to `max_panes_per_tab` panes (default `4`), arranged in an eve
 
 ## Working with git worktrees
 
-`oh-my-herdr` doesn't create or delete git worktrees for you — you stay in full control of git. To run a task in its own isolated branch and directory:
+By default, `/omh approve` gives a run its own git worktree and a new lead inside it, so the session that approved stays free to plan the next run.
 
-```sh
-git worktree add ../repo.worktrees/x -b feat/x
-cd ../repo.worktrees/x && claude
-/omh approve <id>
+What `/omh approve [run]` does:
+
+1. Creates a linked worktree at `<worktree.directory>/<repo>/<run>` (by default `~/.herdr/worktrees/<repo>/<run>`) on branch `omh/<run>`, started from the current `HEAD` of your checkout. An existing worktree for that run at that path on that branch is reused; an existing branch without a worktree is attached; a conflicting path or a branch checked out elsewhere stops with an error and leaves git alone.
+2. Starts a new lead there with `OMH_RUN=<run>` (on the `hc` backend inside the Herdr app, or a `herdr` workspace grouped under the repo), without stealing focus.
+3. Has that lead approve the run and work it. The approving session is not bound to the run and can draft the next piece of work right away. In the Herdr app and herdr, the worktree is grouped under its repository.
+
+Choose how approve behaves:
+
+| Situation | Result |
+| --- | --- |
+| Unbound session, git repo, usable backend | Opens a worktree and a new lead; this session stays free |
+| Already bound to this run | Approves in place and keeps leading it |
+| `/omh approve [run] here` | Binds this session instead (the old behaviour, working in this checkout) |
+| `/omh approve [run] force` | Takes the run over in this session (`force` implies `here`) |
+| `worktree.on_approve: false` | `here` is the default |
+| Not a git repo, or no usable backend (e.g. `backend: "herdr"` outside herdr) | Approves in this session and says why |
+| Another live lead owns the run | With a pending draft: drops the approval for that lead and starts nothing. Without a draft: refuses and names the lead (unless `force`) |
+
+A session already bound to a run can still approve a different run: the new run goes to its own worktree lead and this session keeps its binding. Binding this session to another run (`here` / `force`) is refused until its current run is finished or closed.
+
+**Before the handoff** (answered right away):
+
+- A finished run is refused: close it or draft a new run.
+- The run needs a `draft.md`, or an already approved `plan.md` (an edited `plan.md` is re-approved). If the lead is running and has a pending revised draft, `/omh approve <run>` from outside drops the approval for that lead instead of starting anything.
+- Uncommitted changes in tracked files stop the handoff, because the new worktree starts from `HEAD` and would not see them. The reply lists the files; commit them, or use `/omh approve <run> here`. Untracked files only produce a note. Ignored files (`node_modules`, `.env`, …) are not carried over either.
+- A per-run launch lock (`runs/<run>/.launch.lock`) makes a second approve during a launch answer `already opening a worktree lead` instead of opening a second one. It is released when the launch ends (a lock older than 45 minutes counts as stale).
+
+**In the background** (the command answers `opening worktree for <run>...` and reports progress and the outcome):
+
+- Runs `worktree.setup` if set, in the new worktree.
+- Starts the lead program (`worktree.lead_command`, else `claude` for Claude Code or `opencode` for opencode), checks Claude folder trust first when the lead is `claude`, and waits for the new lead to write `lead.json`. If the lead stops at a prompt (trust or login dialog), it is left open and you are asked once to answer it there; it keeps waiting up to 10 minutes.
+- Drops the approval file (`.omh/approvals/<run>`) for the new lead, which approves the run and starts working. The draft digest must still match; if the draft changed meanwhile, nothing is approved.
+- If the lead dies or times out, the terminal it started is closed and the worktree is kept so you can retry with `/omh approve <run>`. Setup or startup failures also keep the worktree and say how to retry.
+
+**The new lead only sees the plan**, not the conversation that drafted it. Keep drafts self-contained (findings with `file:line`, constraints, decisions, acceptance checks).
+
+### `worktree` config
+
+```json
+{
+  "worktree": {
+    "on_approve": true,
+    "directory": "~/.herdr/worktrees",
+    "setup": null,
+    "lead_command": null
+  }
+}
 ```
 
-Running `/omh approve [<id>]` binds your current session to that run in whichever checkout you're in. The run records `{ pane, root }` in `lead.json`, and `/omh runs` shows every active run with its lead and directory.
+| Field | Default | What it does |
+| --- | --- | --- |
+| `on_approve` | `true` | `true`: `/omh approve` opens a worktree and a new lead. `false`: approve in the current session (same as `here`). |
+| `directory` | `"~/.herdr/worktrees"` | Where worktrees go, as `<directory>/<repo>/<run>`. Must be absolute (`/…`), `~`, or `~/…`; anything else falls back to the default and `/omh check` reports it. `~` expands to your home directory. |
+| `setup` | `null` | Optional shell command (`sh -c`) run in the worktree before each lead launch, e.g. `bun install`. A failure stops the launch and keeps the worktree. Ignored files are not copied, so this is where to recreate `node_modules` or `.env`. |
+| `lead_command` | `null` | Optional non-empty array of strings: the program and its arguments for the new lead (e.g. `["claude", "--permission-mode", "auto"]`). `null` uses the host's default: `claude` on Claude Code, `opencode` on opencode. Permission mode and CLI flags are not inherited from the approving session. |
 
-- Running two leads in the same checkout is allowed, though keeping their changes separate is up to you.
-- `omh_status finish` and `/omh close [run] [force]` only update `.omh/` state (`close` requires `force` if a run isn't finished yet) — they never touch git or delete worktrees.
+A bad value falls back to its default and is shown by `/omh check`.
+
+**Removing worktrees.** `oh-my-herdr` only creates worktrees on approval; it never merges, deletes, resets, or prunes anything. `/omh close [run] [force]` tears down the run's workers and, when the run's lead is in a linked worktree, prints its path and branch (`worktree kept at <path> (branch omh/<run>) — not merged or removed.`). Remove the worktree yourself with Herdr's Remove worktree action or `git worktree remove <path>`, and delete the branch when you are done with it. `omh_status finish` only records `finished.json`.
+
+**Working in a checkout you made yourself.** Create the checkout as usual (`git worktree add ../repo.worktrees/x -b feat/x`), start `claude` or `opencode` there, and run `/omh approve <id> here` so this session leads the run in that checkout. Running two leads in the same checkout is allowed; keeping their changes separate is up to you.
 
 ### Environment variables
 
 | Variable | What it controls |
 | --- | --- |
 | `OMH_DIR` | Overrides the `.omh/` directory location. By default, `oh-my-herdr` resolves to your main checkout's `.omh/` via `git rev-parse --git-common-dir`, so worktrees automatically share run state. |
-| `OMH_RUN` | Binds a freshly started lead to a specific run ID (using its current checkout as the root). Ignored if the session was already bound or if the run is closed (`closed.json`). |
+| `OMH_RUN` | Binds a freshly started lead to a specific run ID (using its current checkout as the root); `/omh approve` starts the new worktree lead with it. Ignored if the session was already bound or if the run is closed (`closed.json`). |
 | `OMH_ROLE` | Set to `worker` automatically on every spawned worker so the plugin stays dormant inside worker panes. |
 
 ---
 
 ## Worker trust and `.omh` access in worktrees
 
-A worker in a fresh worktree can hit two separate obstacles. Both come from the worktree living outside the main checkout.
+A worker or new lead in a fresh worktree can hit two separate obstacles. Both come from the worktree living outside the main checkout.
 
-**1. Folder trust.** The first time an agent opens a folder it hasn't seen, it may ask you to trust it. herdr worktrees live at `~/.herdr/worktrees/<repo>/<branch>`, and that is outside the repo, so every new worktree is a new folder.
+**1. Folder trust.** The first time an agent opens a folder it hasn't seen, it may ask you to trust it. Worktrees opened by `/omh approve` live at `~/.herdr/worktrees/<repo>/<run>` (or under `worktree.directory`), outside the repo, so every new worktree is a new folder.
 
 **2. `.omh/` is outside the workspace.** `oh-my-herdr` always resolves `.omh/` through `git rev-parse --git-common-dir`, which points at the main checkout. That holds from a herdr worktree too:
 
@@ -299,12 +350,12 @@ The worker starts in the worktree, so the central `.omh/` is outside its workspa
 | Agent | Trust dialog | What `oh-my-herdr` does |
 | --- | --- | --- |
 | `agy` | Yes, and a trusted parent does **not** cover subfolders. | Adds a session-only `--settings` that trusts the exact cwd and allows writes to the central `.omh`. |
-| `claude` | Yes, but trust **is** inherited from any ancestor. | Reads `~/.claude.json` before spawning and fails fast with the trust hint. Never writes that file. |
+| `claude` | Once per repo: a worktree **is** covered by its repo's main checkout. | Reads `~/.claude.json` before spawning and fails fast with the trust hint. Never writes that file. |
 | `opencode`, `pi`, `senpi` | No dialog. | Nothing needed. |
 
 **agy.** The built-in `agy` entry passes `--settings` with `trustedWorkspaces: ["{cwd}"]` and `permissions.allow: ["write_file({omh_dir})"]`, so a new worktree starts with no trust dialog and no write prompt for `.omh/`. The flag is session-only and never saved to `~/.gemini/antigravity-cli/settings.json`. Override or clear it under `agents.agy` (shown below).
 
-**claude.** Trust is inherited, so one accepted ancestor covers every worktree below it. Fix it once with `cd ~/.herdr/worktrees && claude`, answer "Yes, I trust this folder", then exit. Before starting a claude worker, `oh-my-herdr` reads `~/.claude.json` (read-only) and fails fast with this hint if neither the cwd nor an ancestor is trusted; if the file is missing or unreadable, or the cwd is not an absolute path, the check is skipped. It reads `$CLAUDE_CONFIG_DIR/.claude.json` when that is set (as claude does), and compares the resolved (symlink-free) path. It never writes `~/.claude.json`, which would race running Claude Code sessions. If the check is ever wrong for your setup, turn it off with `"agents": {"claude": {"trust": null}}` in `config.json`.
+**claude.** Claude Code keeps trust per git repo: once you have accepted the dialog in the main checkout, none of its worktrees ask, wherever they live. Trusting a parent folder does not cover the repos inside it (checked with Claude Code 2.1.352). If you have never opened the repo in Claude Code, run `claude` in the main checkout once, answer "Yes, I trust this folder", then exit. Before starting a claude worker, `oh-my-herdr` reads `~/.claude.json` (read-only) and fails fast with this hint if neither the cwd, an ancestor nor the repo's main checkout is trusted; if the file is missing or unreadable, or the cwd is not an absolute path, the check is skipped. `/omh approve` runs the same check on the worktree before starting a claude lead and stops with that hint (keeping the worktree) if trust is missing. It reads `$CLAUDE_CONFIG_DIR/.claude.json` when that is set (as claude does), and compares the resolved (symlink-free) path. It never writes `~/.claude.json`, which would race running Claude Code sessions. If the check is ever wrong for your setup, turn it off with `"agents": {"claude": {"trust": null}}` in `config.json`.
 
 **opencode, pi, senpi.** No trust dialog in a fresh folder, so nothing to configure.
 
@@ -465,7 +516,7 @@ You can define custom CLI agents or override built-in ones under `"agents"`:
 
 - **`host`:** For `"launch": "subagent"` agents — either `"claudecode"` (default) or `"opencode"` (used by `oc-subagent` in [agents.json](../skills/oh-my-herdr/assets/agents.json)). Profiles for the other host are automatically filtered out so one config works on both.
 - **`args`:** Extra launch arguments for every profile of this agent, prepended before the profile's `args`. `{cwd}`, `{root}` and `{omh_dir}` expand at spawn ([details](#placeholders-in-args)).
-- **`trust`:** A preflight before a pane worker starts. `"claude-json"` reads `~/.claude.json` (read-only) for a trusted cwd or parent and fails fast with how to trust one; the built-in `claude` entry uses it.
+- **`trust`:** A preflight before a pane worker starts. `"claude-json"` reads `~/.claude.json` (read-only) for a trusted cwd, parent or main checkout and fails fast with how to trust one; the built-in `claude` entry uses it.
 - **`reports`, `min_version`, `version_cmd`:** Declare which backends an agent can report status to, and the minimum required version:
   ```jsonc
   {

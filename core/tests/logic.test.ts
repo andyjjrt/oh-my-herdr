@@ -438,7 +438,7 @@ describe('plan', () => {
       alerts: 1,
       wave_done: 1,
       wave_total: 2,
-      line: `░░░░░░ 0/${total} ⚠1`,
+      line: `░░░░░░ 0/${total} ⚠  1`,
       updated_at: '2026-11-14T00:00:00.000Z',
       stage: 'running',
     })
@@ -485,7 +485,7 @@ describe('progress line', () => {
   }
 
   test('a run: bar, wave, task states and quota', () => {
-    expect(progressLine(run, { a: quota('claude', 92) })).toBe('omh demo ░░░░░░ 0/3 · W1/2 · ●1 ◆1 ⚠1 · quota claude 92%')
+    expect(progressLine(run, { a: quota('claude', 92) })).toBe('omh demo ░░░░░░ 0/3 · W1/2 · ●1 ◆1 ⚠  1 · quota claude 92%')
   })
 
   test('nothing to show with no run or no current wave', () => {

@@ -41,12 +41,25 @@ describe('commands', () => {
     try {
       expect((await draftPlan('# Demo\n\nGoal: demonstrate the port.\n', 'demo')).ok).toBe(true)
       const omh = fake.commands.find(command => command.name === 'omh')!
-      await omh.execute({ sessionID: 'ses_approve', prompt: { text: 'approve' }, delivery: 'queue' })
+      await omh.execute({ sessionID: 'ses_approve', prompt: { text: 'approve here' }, delivery: 'queue' })
       const run = (await readFile(join(fake.root, '.omh/current-run'), 'utf8')).trim()
       const lead = JSON.parse(await readFile(join(fake.root, '.omh/runs', run, 'lead.json'), 'utf8'))
       expect(lead).toMatchObject({ pane: 'w1:p1', session: 'ses_approve' })
       expect(fake.synthetic.at(-1)!.text).toContain('now leads')
       expect(fake.synthetic.at(-1)!.resume).toBeUndefined()
+    } finally {
+      await fake.close()
+    }
+  })
+
+  test('/omh approve in a non-git checkout falls back to this session with a note', async () => {
+    const { fake } = await setup({ tools: false })
+    try {
+      expect((await draftPlan('# Demo\n\nGoal: demonstrate the port.\n', 'demo')).ok).toBe(true)
+      const omh = fake.commands.find(command => command.name === 'omh')!
+      await omh.execute({ sessionID: 'ses_approve_nogit', prompt: { text: 'approve' }, delivery: 'queue' })
+      expect(fake.synthetic.at(-1)!.text).toContain('not a git repository')
+      expect(fake.synthetic.at(-1)!.text).toContain('now leads')
     } finally {
       await fake.close()
     }

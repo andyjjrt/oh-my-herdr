@@ -1,11 +1,11 @@
 // Where the run's progress shows, as the `display` option says:
 //
 //   statusline  added to the end of Claude Code's own hint line under the prompt, while a run is open —
-//                 ⏵⏵ auto mode on · esc to interrupt · omh demo ██░░░░ 2/5 · W1/2 · ●2 ◆1 ⚠1 · quota claude 92%
+//                 ⏵⏵ auto mode on · esc to interrupt · omh demo ██░░░░ 2/5 · W1/2 · ●2 ◆1 ⚠  1 · quota claude 92%
 //               The engine keeps drawing its line (mode pill, background tasks, …); the mod only adds
 //               its `tail`, which the terminal draws dim and cuts where the row ends.
 //   panel       one row above the prompt while a run is open —
-//                 omh demo ██░░░░ 2/5 · W1/2 · ●2 ◆1 ⚠1 · quota claude 92%
+//                 omh demo ██░░░░ 2/5 · W1/2 · ●2 ◆1 ⚠  1 · quota claude 92%
 //   off         neither.
 //
 // Anything else (model, folder, branch, usage) belongs in Claude Code's own status line; the mod
@@ -14,7 +14,8 @@
 import { atom, read } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
 
-import { progressLine, progressSegments, type Segment, type Tone } from '../../core/progress'
+import { overviewLine, overviewSegments, progressLine, progressSegments, type Segment, type Tone } from '../../core/progress'
+import { rt } from '../../core/runtime'
 import type { OmhQuota, OmhRunView } from '../../core/types'
 
 export { displayOf } from '../../core/config'
@@ -25,8 +26,9 @@ export { progressBar } from '../../core/progress'
 // reading either while drawing redraws when it changes.
 const RUN = atom({ plugin: 'oh-my-herdr', key: 'run' } as const, null, { shape: 'run-1' })
 const QUOTA = atom({ plugin: 'oh-my-herdr', key: 'quota' } as const, {}, { shape: 'quota-1' })
+const OVERVIEW = atom({ plugin: 'oh-my-herdr', key: 'overview' } as const, null, { shape: 'overview-1' })
 
-/** omh <run> ██░░░░ 2/5 · W1/2 · ●2 ◆1 ⚠1 · quota claude 92%; null with no open run. */
+/** omh <run> ██░░░░ 2/5 · W1/2 · ●2 ◆1 ⚠  1 · quota claude 92%; null with no open run. */
 export function progressText(run: OmhRunView | null, quota: Record<string, OmhQuota> = {}): string | null {
   return progressLine(run, quota)
 }
@@ -35,7 +37,8 @@ export function progressText(run: OmhRunView | null, quota: Record<string, OmhQu
 export async function statusTail($: EngineInterface): Promise<string | null> {
   const run = await read($, RUN)
   const quota = await read($, QUOTA)
-  return progressText(run, quota ?? {})
+  const overview = await read($, OVERVIEW)
+  return progressText(run, quota ?? {}) ?? (rt.paths?.boundRun ? null : overviewLine(overview))
 }
 
 /** Tone → the props the engine's Text takes for it. */
@@ -49,11 +52,12 @@ const TONE = {
   base: {},
 } satisfies Record<Tone, Record<string, unknown>>
 
-/** `display: panel`: one row above the prompt while a run is open; null otherwise. */
+/** `display: panel`: one row above the prompt while a run or worktree overview is open; null otherwise. */
 export async function progressPanel($: EngineInterface, el: { Box: any; Text: any }): Promise<unknown> {
   const run = await read($, RUN)
   const quota = await read($, QUOTA)
-  const segs = progressSegments(run, quota ?? {})
+  const overview = await read($, OVERVIEW)
+  const segs = progressSegments(run, quota ?? {}) ?? (rt.paths?.boundRun ? null : overviewSegments(overview))
   if (segs === null) return null
   const { Box, Text } = el
   return (
