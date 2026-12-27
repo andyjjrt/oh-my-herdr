@@ -51,6 +51,7 @@ mock.module('herdr', () => ({
   notify: (n: any) => ran.push(['notify', n]),
   run: (name: string, args: any) => ran.push([name, args]),
   // Made in ~; the project is where its second tab's terminal went since.
+  settings: () => ({ zoom: 2 }),
   spaces: () => shown ? [{ id: 's1', active: true, folder: '/home', machine: 'mini', tabs: [{ id: 'tab1', active: false }, { id: 'tab2', active: true }] }] : [],
   theme: () => new Proxy({}, { get: (_, k) => String(k) }),
   window: () => null,
@@ -66,21 +67,21 @@ test('the mod reads the shown space on its machine, draws the run, and goes to a
 
   let drawn = view.render()
   const lines = texts(drawn)
-  for (const s of ['ship it', 'r1 · 0/3 closed', '1/2', 'Wave 1', 'do A', 'do B', 'do C']) expect(lines).toContain(s)
-  expect(lines.some(s => s.startsWith('working · '))).toBe(true)
+  for (const s of ['ship it', 'r1 · 0/3 closed', '1/2', 'W1', 'W2', 'A', 'do A', 'do B', 'do C', 'idle']) expect(lines).toContain(s)
+  expect(lines.some(s => s.startsWith('running · '))).toBe(true)
 
-  // Rows: 0 wave, 1 A, 2 B, 3 wave, 4 join, 5 C. A is selected already, so a click goes to its worker.
-  click(drawn, 'task-1')
+  // Boxes: 0 A, 1 B, 2 C. A is selected already, so a click goes to its worker.
+  click(drawn, 'task-0')
   expect(ran.pop()).toEqual(['agent.focus', { terminal: 'mini/t7' }])
   known = []
-  click(drawn, 'task-1')
+  click(drawn, 'task-0')
   expect(ran.pop()).toEqual(['terminal.peek', { terminal: 'mini/t7' }])
 
-  click(drawn, 'task-5')
+  click(drawn, 'task-2')
   expect(ran).toEqual([])
   drawn = view.render()
   expect(texts(drawn)).toContain('waiting for A, B')
-  click(drawn, 'task-5')
+  click(drawn, 'task-2')
   expect(ran.pop()![0]).toBe('notify')
 
   click(drawn, 'next-run')
@@ -111,4 +112,17 @@ test('the run stays when the focus moves to the graph, and while the app knows n
   expect(await looked()).toEqual([])
   expect(texts(view.render())).toContain('ship it')
   shown = true
+})
+
+test('the graph is laid out for the width of the pane', async () => {
+  const { default: Graph } = await import(join(import.meta.dir, '../app/mods/omh-graph/main.js'))
+  const view = new Graph()
+  view.init({}, cx)
+  await settle()
+  const boxWidth = () => byId(view.render(), 'task-0').calls.find(([n]) => n === 'w')![1][0]
+  const resize = byId(view.render(), 'root').calls.find(([n]) => n === 'on_size_change')![1][0]
+  resize({ width: 2000, height: 900 }, cx)
+  expect(boxWidth()).toBe(200)
+  resize({ width: 640, height: 900 }, cx) // 320 px at zoom 2: two boxes, the gap, the margins
+  expect(boxWidth()).toBe(125)
 })

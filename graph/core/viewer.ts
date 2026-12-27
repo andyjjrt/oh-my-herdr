@@ -36,13 +36,6 @@ export class Viewer {
     this.selected = id
   }
 
-  /** Select the task `by` rows down. */
-  move(by: number): void {
-    const tasks = this.run === null ? [] : tasksOf(this.run)
-    const at = tasks.findIndex(t => t.id === this.selected)
-    this.selected = tasks[Math.max(0, Math.min(tasks.length - 1, at + by))]?.id ?? null
-  }
-
   /** Another project: forget the run the user picked in the last one. */
   reset(): void {
     this.turn++

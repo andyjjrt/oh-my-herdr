@@ -2,12 +2,13 @@
 // core.js is generated from graph/core/ of the oh-my-herdr repository.
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { agents, checking, exec, focused, notify, panes, run, spaces, theme, window } from "herdr";
-import { Viewer, clean, detail, graphRows, rowNote, summary } from "./core.js";
+import { agents, checking, exec, focused, notify, panes, run, settings, spaces, theme, window } from "herdr";
+import { Viewer, clean, detail, layoutDag, lineKind, openGate, statusText, summary, tasksOf } from "./core.js";
 
 const POLL_MS = 2000;
-const COLUMN = 18, LINE = 2, NODE = 12;
-const HEIGHT = { wave: 28, join: 14, task: 26 };
+/** The graph's measures in px (graph/core/layout.ts, Size). */
+const SIZE = { minNode: 120, maxNode: 200, nodeHeight: 68, gap: 14, lane: 14, port: 18, before: 14, track: 10, after: 20 };
+const GUTTER = 32, PAD = 12, LINE = 2, DOT = 8;
 
 /** Where the shown space is now: its terminals' live folders, the shown tab's first. Its own folder comes
  *  last: that is only where new terminals start, often ~. Null while the app knows no space. */
@@ -27,32 +28,23 @@ const shellOn = on => async (script, args) => {
   return r.stdout;
 };
 
-const colorOf = (status, t) => ({ pending: t.dim, working: t.working, blocked: t.blocked, alert: t.ansi1, reported: t.accent, verified: t.ansi2, abandoned: t.dim })[status];
+const colorOf = (status, t) => ({ pending: t.muted, working: t.working, blocked: t.blocked, alert: t.ansi1, reported: t.accent, verified: t.done, abandoned: t.dim })[status];
 
-function lane(cell, height, t) {
-  const x = (COLUMN - LINE) / 2, y = (height - LINE) / 2;
-  const line = () => div().absolute().bg(t.dim);
-  const box = div().relative().flex_none().w(COLUMN).h(height);
-  if (cell.left) box.child(line().left(0).top(y).w(COLUMN / 2 + LINE / 2).h(LINE));
-  if (cell.right) box.child(line().left(x).top(y).w(COLUMN - x).h(LINE));
-  // A gap in the line passing behind, so a crossing does not read as a connection.
-  if (cell.crossing) box.child(div().absolute().left(x - 3).top(0).w(LINE + 6).h(height).bg(t.surface));
-  if (cell.up) box.child(line().left(x).top(0).w(LINE).h(y + LINE));
-  if (cell.down) box.child(line().left(x).top(y).w(LINE).h(height - y));
-  return box;
+const box = (x, y, w, h) => div().absolute().left(x).top(y).w(w).h(h);
+
+function line(l, color) {
+  return l.y1 === l.y2
+    ? box(l.x1 - LINE / 2, l.y1 - LINE / 2, l.x2 - l.x1 + LINE, LINE).bg(color)
+    : box(l.x1 - LINE / 2, l.y1, LINE, l.y2 - l.y1).bg(color);
 }
 
-function node(status, height, t) {
-  const color = colorOf(status, t);
-  const dot = div().absolute().left((COLUMN - NODE) / 2).top((height - NODE) / 2).size(NODE).rounded(NODE / 2).border(2).border_color(color);
-  // Hollow: nothing to check yet. Filled: under way or finished.
-  dot.bg(status === "pending" || status === "abandoned" ? t.surface : color);
-  return status === "working" ? dot.loop("opacity", { from: 0.4, to: 1, period: 1600 }) : dot;
-}
+/** A small triangle ending at (x, y). */
+const arrow = (x, y, color) => [5, 4, 3, 2, 1].map((half, i) => box(x - half, y - 6 + i, half * 2, 1).bg(color));
 
 export default class OmhGraph extends View {
   init(_props, cx) {
     this.viewer = new Viewer();
+    this.width = 420; // until the first layout says
     this.at = null;
     this.cwd = null; // of the terminal last focused in this space: clicking the graph takes the focus away
     if (checking()) return;
@@ -105,21 +97,26 @@ export default class OmhGraph extends View {
 
   render() {
     const t = theme(), v = this.viewer;
-    const root = v_flex().size_full().bg(t.surface).text_color(t.foreground).text_size(13);
+    const root = v_flex().id("root").on_size_change((size, cx) => {
+      const width = Math.floor(size.width / (settings()?.zoom || 1));
+      if (width === this.width) return;
+      this.width = width;
+      cx.notify();
+    }).size_full().bg(t.surface).text_color(t.foreground).text_size(13);
     if (!v.run) {
       const text = v.error ?? (v.ready ? "No oh-my-herdr run with a plan in this space." : "Reading .omh…");
       return root.p(16).gap(10).child(div().text_color(t.muted).child(text)).when(v.runs.length > 1, e => e.child(this.switcher(t)));
     }
-    const now = Date.now(), { view, tasks } = v.run;
-    const rows = graphRows(view, new Map([...tasks].map(([id, x]) => [id, x.deps])));
+    const now = Date.now(), { view } = v.run, gate = openGate(v.run);
     return root
       .child(v_flex().flex_none().px(14).py(10).gap(4).border_b(1).border_color(t.border)
         .child(div().font_semibold().truncate().child(clean(view.goal)))
         .child(h_flex().items_center().gap(8)
           .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(`${view.id} · ${summary(v.run)}`))
           .when(v.runs.length > 1, e => e.child(this.switcher(t))))
+        .when(gate !== null, e => e.child(div().text_size(12).text_color(t.blocked).child(gate)))
         .when(Boolean(v.error), e => e.child(div().truncate().text_size(12).text_color(t.blocked).child(clean(v.error)))))
-      .child(v_flex().id("graph").flex_1().min_h(0).py(6).overflow_y_scroll().children(rows.map((r, i) => this.row(r, i, now, t))))
+      .child(div().id("graph").flex_1().min_h(0).overflow_scroll().child(this.graph(now, t)))
       .when(v.selected !== null, e => e.child(this.detail(now, t)));
   }
 
@@ -132,32 +129,48 @@ export default class OmhGraph extends View {
       .child(arrow("next-run", "›", 1));
   }
 
-  row(r, i, now, t) {
-    const height = HEIGHT[r.kind];
-    const status = r.kind === "task" ? r.task.status : null;
-    const lanes = h_flex().flex_none().children(r.cells.map(c => {
-      const box = lane(c, height, t);
-      return c.node ? box.child(node(status, height, t)) : box;
-    }));
-    const line = h_flex().flex_none().w_full().h(height).px(10).gap(8).items_center().child(lanes);
-    if (r.kind === "join") return line;
-    if (r.kind === "wave") {
-      const current = r.wave.id === this.viewer.run.view.current;
-      return line.text_size(12).text_color(current ? t.foreground : t.dim)
-        .child(div().flex_none().font_semibold().child(`Wave ${r.wave.id}${r.wave.gatePassed ? " ✓" : ""}`))
-        .child(current ? div().flex_1().min_w(0).truncate().child(clean(r.wave.gate)) : div().flex_1().h(1).bg(t.border));
-    }
-    const task = r.task, color = colorOf(status, t), note = rowNote(this.viewer.run, task, now);
-    const plain = status === "verified" || status === "pending"; // the dot says enough
+  graph(now, t) {
+    const { run, selected } = this.viewer, { view, tasks } = run;
+    const dag = layoutDag(view, new Map([...tasks].map(([id, x]) => [id, x.deps])), { ...SIZE, width: this.width - GUTTER - 2 * PAD });
+    const color = { plain: t.dim, running: t.working, selected: t.foreground };
+    const kinds = Object.keys(color);
+    // What stands out is drawn last, over the plain lines it shares pieces with.
+    const lines = dag.lines.map(l => ({ ...l, kind: lineKind(run, l, selected) })).sort((a, b) => kinds.indexOf(a.kind) - kinds.indexOf(b.kind));
+    const across = lines.filter(l => l.y1 === l.y2), down = lines.filter(l => l.y1 !== l.y2);
+    const kindInto = a => down.filter(l => l.x1 === a.x && l.y2 === a.y).pop()?.kind ?? "plain";
+    const byId = new Map(tasksOf(run).map(x => [x.id, x]));
+    const canvas = div().absolute().left(PAD + GUTTER).top(PAD).w(dag.width).h(dag.height)
+      .children(across.map(l => line(l, color[l.kind])))
+      // A gap where a line only passes another, so that it does not read as a connection.
+      .children(dag.crossings.map(c => box(c.x - 4, c.y - 2, 8, 4).bg(t.surface)))
+      .children(down.map(l => line(l, color[l.kind])))
+      .children(dag.arrows.flatMap(a => arrow(a.x, a.y, color[kindInto(a)])))
+      .children(dag.nodes.map((n, i) => this.node(n, i, byId.get(n.id), now, t)));
+    return div().relative().flex_none().w(dag.width + GUTTER + 2 * PAD).h(dag.height + 2 * PAD)
+      .children(dag.waves.map(w => {
+        const wave = view.waves.find(x => x.id === w.id);
+        return box(PAD, PAD + w.y + 8, GUTTER, 34).text_size(12).text_color(w.id === view.current ? t.foreground : t.dim)
+          .child(div().font_semibold().child(`W${w.id}`)).child(div().child(wave.gatePassed ? "✓" : ""));
+      }))
+      .child(canvas);
+  }
+
+  node(n, i, task, now, t) {
+    const color = colorOf(task.status, t), picked = task.id === this.viewer.selected;
+    const quiet = task.status === "pending" || task.status === "abandoned";
+    const dot = div().flex_none().size(DOT).rounded(DOT / 2).border(1).border_color(color).bg(quiet ? t.raised : color);
     // One click selects, a second click on the same task goes to its worker.
-    return line.id(`task-${i}`).hover(s => s.bg(t.hover)).when(task.id === this.viewer.selected, e => e.bg(t.selected))
+    return v_flex().id(`task-${i}`).absolute().left(n.x).top(n.y).w(n.w).h(n.h).px(picked ? 9 : 10).py(picked ? 6 : 7).gap(3).overflow_hidden()
+      .rounded(8).border(picked ? 2 : 1).border_color(picked ? t.foreground : quiet ? t.border : color).bg(picked ? t.selected : t.raised).hover(s => s.bg(t.hover))
       .on_click((_e, cx) => {
-        if (this.viewer.selected === task.id) this.open(task.id);
+        if (picked) this.open(task.id);
         else { this.viewer.select(task.id); cx.notify(); }
       })
-      .child(div().flex_none().text_color(t.muted).child(task.id))
-      .child(div().flex_1().min_w(0).truncate().text_color(status === "pending" || status === "abandoned" ? t.muted : t.foreground).child(clean(task.title)))
-      .when(!plain, e => e.child(div().flex_none().max_w(200).truncate().text_size(12).text_color(color).child(note ? `${status} · ${note}` : status)));
+      .child(div().truncate().text_size(12).font_semibold().text_color(quiet ? t.muted : t.foreground).child(task.id))
+      .child(div().truncate().text_size(11).text_color(t.muted).child(clean(task.title)))
+      .child(h_flex().items_center().gap(5).text_size(11).text_color(color)
+        .child(task.status === "working" ? dot.loop("opacity", { from: 0.4, to: 1, period: 1600 }) : dot)
+        .child(div().flex_1().min_w(0).truncate().child(statusText(this.viewer.run, task, now))));
   }
 
   detail(now, t) {

@@ -3,16 +3,22 @@
 An optional live view of the run's tasks and their dependencies:
 
 ```text
-    ✓ Wave 1
-✓     T1 PR link parser
-│ ✓   T2 Path classification
-├─╯
-│   ▶ Wave 2 — gate: all tests pass
-●     T3 Review flow · 12m
-├─╮
-│ │   Wave 3
-│ ○   T4 Docs
-○     T5 Independent review
+W1  ╭───────────────────╮  ╭───────────────────╮
+✓   │ T1 PR link parser │  │ T2 Path classes   │
+    │ ✓ done            │  │ ✓ done            │
+    ╰─────────┬─────────╯  ╰─────────┬─────────╯
+              ╰───────────┬──────────╯
+                          ▼
+W2              ╭───────────────────╮
+                │ T3 Review flow    │
+                │ ● running · 12m   │
+                ╰─────────┬─────────╯
+              ╭───────────┴──────────╮
+              ▼                      ▼
+W3  ╭───────────────────╮  ╭───────────────────╮
+    │ T4 Docs           │  │ T5 Review         │
+    │ ○ idle            │  │ ○ idle            │
+    ╰───────────────────╯  ╰───────────────────╯
 ```
 
 It only reads `.omh/`. There are two views over one core (`graph/core/`), and neither has a build step
@@ -86,28 +92,28 @@ everything on the remote machine.
 
 | Key | Does |
 | --- | --- |
-| `↑` `↓` / `j` `k` | select a task; its state, and what it waits for or needs, show below |
-| `←` `→` / `h` `l` | another run |
+| `↑` `↓` `←` `→` / `k` `j` `h` `l` | select a task; its state, and what it waits for or needs, show below |
+| `n` / `p` | next / previous run |
 | `enter` | go to the worker's herdr pane; for an hc worker, show its `hc attach` command |
 | `q` | quit |
 
 ## Reading it
 
-A lane runs down from a task to the tasks that need it. A dependency that another one already implies
-is not drawn. Only the current wave shows its gate.
+Each task is a box, each wave a row, and a line runs down from a task to the tasks that need it. A
+dependency that another one already implies is not drawn. The selected task's lines stand out.
 
-| Icon | State | Task |
+| State | Terminal | Task |
 | --- | --- | --- |
-| `○` | pending | not started |
-| `●` | working | a worker is on it |
-| `?` | blocked | the worker is waiting on a prompt or question |
-| `!` | alert | the worker stopped, stalled or is gone |
-| `◆` | reported | reported by the worker, not verified yet |
-| `✓` | verified | verified by the lead |
-| `✗` | abandoned | given up |
+| idle | `○` | not started |
+| running | `●` | a worker is on it, and for how long |
+| blocked | `?` | the worker is waiting on a prompt or question |
+| alert | `!` | the worker stopped, stalled or is gone |
+| reported | `◆` | reported by the worker, not verified yet |
+| done | `✓` | verified by the lead |
+| abandoned | `✗` | given up |
 
-The app shows a coloured dot: hollow when there is nothing to check, green when verified. The other
-states are also in words.
+`✓` below a wave's number: its gate has passed. When all of a wave's tasks are closed and only the gate
+is left, the header says what it is. The app uses a coloured dot and border instead of the icons.
 
 The view starts on the open run led in this checkout, else the newest open one. Blocked and most alert
 states come from the lead through `status.json`, so they are as fresh as the lead session; without

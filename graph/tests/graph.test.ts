@@ -8,41 +8,107 @@ import { dirname, join } from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
 
 import * as bundle from '../app/mods/omh-graph/core.js'
-import { directDeps, graphRows, laneText, type LoadedRun, parseRun, readParts, runIds, type Shell, tasksOf, Viewer } from '../core'
-import { cut, frame } from '../tui/frame'
+import { directDeps, layoutDag, type LoadedRun, nextNode, parseRun, readParts, runIds, type Shell, tasksOf, Viewer } from '../core'
+import { cut, dagOf, frame, SIZE } from '../tui/frame'
 import type { OmhRunView } from '../../core/types'
 
 type Spec = [id: string, ...deps: string[]][][]
 
-function graph(waves: Spec): string[] {
-  const run: OmhRunView = {
+function runOf(waves: Spec): LoadedRun {
+  const view: OmhRunView = {
     id: 'r', dir: '/x', goal: 'g', current: 1,
-    waves: waves.map((tasks, i) => ({ id: i + 1, gate: 'ok', gatePassed: false, tasks: tasks.map(([id]) => ({ id, title: id, category: 'quick', status: 'pending', worker: null, profile: null, note: null })) })),
+    waves: waves.map((tasks, i) => ({ id: i + 1, gate: 'ok', gatePassed: false, tasks: tasks.map(([id]) => ({ id, title: '', category: 'quick', status: 'pending', worker: null, profile: null, note: null })) })),
   }
-  const deps = new Map(waves.flat().map(([id, ...d]) => [id, d]))
-  return graphRows(run, deps).map(r => `${laneText(r)} ${r.kind === 'task' ? r.task.id : r.kind === 'wave' ? `W${r.wave.id}` : ''}`.trimEnd())
+  return { view, tasks: new Map(waves.flat().map(([id, ...deps]) => [id, { id, deps }])) as unknown as LoadedRun['tasks'] }
+}
+/** The graph as a terminal shows it, without the header and the waves' numbers. */
+const graph = (waves: Spec, width = 44): string[] =>
+  frame({ run: runOf(waves), selected: null, width, height: Infinity, now: 0, place: null }).slice(3).map(l => stripVTControlCharacters(l).slice(4).trimEnd())
+
+/** Follows the drawn lines down from every box, as a reader does: what each task leads to. */
+function readEdges(lines: string[], ids: string[]): string[] {
+  const at = (x: number, y: number) => lines[y]?.[x] ?? ' '
+  const SIDES: Record<string, string> = { '│': 'ud', '─': 'lr', '╯': 'ul', '╮': 'dl', '╰': 'ur', '╭': 'dr', '┤': 'udl', '├': 'udr', '┬': 'dlr', '┴': 'ulr', '┼': 'udlr' }
+  const nameBelow = (x: number, y: number) => ids.find(id => new RegExp(`│ ${id} +│`).test(lines[y + 2]!.slice(lines[y + 1]!.lastIndexOf('╭', x))) && lines[y + 2]!.indexOf(` ${id} `) < x + 16 && lines[y + 2]!.indexOf(` ${id} `) >= lines[y + 1]!.lastIndexOf('╭', x))
+  const found = new Set<string>()
+  for (const id of ids) {
+    const row = lines.findIndex(l => l.includes(`│ ${id} `))
+    const left = lines[row]!.indexOf(`│ ${id} `)
+    const x0 = lines[row + 2]!.indexOf('┬', left)
+    if (x0 < 0 || x0 > lines[row + 2]!.indexOf('╯', left)) continue
+    const seen = new Set<string>()
+    const go = (x: number, y: number, came: 'u' | 'l' | 'r') => {
+      if (seen.has(`${x},${y},${came}`)) return
+      seen.add(`${x},${y},${came}`)
+      const ch = at(x, y)
+      if (ch === '▼') return void found.add(`${id}>${nameBelow(x, y)}`)
+      const sides = ch === '│' && came !== 'u' ? 'lr' : (SIDES[ch] ?? '') // a line passing over another
+      if (!sides.includes(came)) throw new Error(`broken line at ${x},${y} '${ch}'\n${lines.join('\n')}`)
+      if (sides.includes('d')) go(x, y + 1, 'u')
+      if (sides.includes('l') && came !== 'l') go(x - 1, y, 'r')
+      if (sides.includes('r') && came !== 'r') go(x + 1, y, 'l')
+    }
+    go(x0, row + 3, 'u')
+  }
+  return [...found].sort()
 }
 
 describe('graph', () => {
-  test('a chain is one straight lane', () => {
-    expect(graph([[['A']], [['B', 'A']]])).toEqual(['  W1', '○ A', '│ W2', '○ B'])
-  })
-
-  test('fan-in, then fan-out, then fan-in; implied dependencies are left out', () => {
-    expect(graph([[['T1'], ['T2']], [['T3', 'T1', 'T2']], [['T4', 'T3'], ['T5', 'T1', 'T2', 'T3']], [['T6', 'T3', 'T4', 'T5']]])).toEqual([
-      '    W1', '○   T1', '│ ○ T2',
-      '├─╯', '│   W2', '○   T3',
-      '├─╮', '│ │ W3', '│ ○ T4', '○ │ T5',
-      '├─╯', '│   W4', '○   T6',
+  test('fan-in, then fan-out; implied dependencies are left out', () => {
+    expect(graph([[['T1'], ['T2']], [['T3', 'T1', 'T2']], [['T4', 'T3'], ['T5', 'T1', 'T2', 'T3']]])).toEqual([
+      '╭─────────────────╮  ╭─────────────────╮',
+      '│ T1              │  │ T2              │',
+      '│ ○ idle          │  │ ○ idle          │',
+      '╰────────┬────────╯  ╰────────┬────────╯',
+      '         ╰──────────┬─────────╯',
+      '                    ▼',
+      '           ╭─────────────────╮',
+      '           │ T3              │',
+      '           │ ○ idle          │',
+      '           ╰────────┬────────╯',
+      '         ╭──────────┴─────────╮',
+      '         ▼                    ▼',
+      '╭─────────────────╮  ╭─────────────────╮',
+      '│ T4              │  │ T5              │',
+      '│ ○ idle          │  │ ○ idle          │',
+      '╰─────────────────╯  ╰─────────────────╯',
     ])
   })
 
-  test('a lane that is crossed but not joined stays a plain line', () => {
-    expect(graph([[['A'], ['B'], ['C']], [['D', 'A', 'C'], ['E', 'B']]])).toEqual(['      W1', '○     A', '│ ○   B', '│ │ ○ C', '├─│─╯', '│ │   W2', '○ │   D', '  ○   E'])
+  test('a chain is straight, also beside a line that passes it', () => {
+    const lines = graph([[['A']], [['B', 'A']], [['C', 'B']]])
+    expect(new Set(lines.filter(l => l.includes('▼')).map(l => l.indexOf('▼'))).size).toBe(1)
+    expect(lines.join('')).not.toMatch(/[╮╯][^│]*[╰╭]─*[▼]/)
   })
 
-  test('tasks with no dependencies share the first column', () => {
-    expect(graph([[['A'], ['B']]])).toEqual(['  W1', '○ A', '○ B'])
+  test('the lines say what the plan says, whatever its shape', () => {
+    let seed = 7
+    const rnd = (n: number) => (seed = (seed * 1103515245 + 12345) % 2147483648) % n
+    for (let k = 0; k < 1500; k++) {
+      let n = 0
+      const waves: Spec = []
+      for (let w = 0, depth = 2 + rnd(4); w < depth; w++) {
+        const before = waves.flat().map(t => t[0])
+        waves.push(Array.from({ length: 1 + rnd(4) }, () => [`t${n++}`, ...before.filter(() => rnd(3) === 0)] as [string, ...string[]]))
+      }
+      const all = waves.flat()
+      const want = [...directDeps(all.map(t => t[0]), new Map(all.map(([id, ...d]) => [id, d])))].flatMap(([id, ds]) => ds.map(d => `${d}>${id}`)).sort()
+      const lines = graph(waves, 40 + rnd(80))
+      expect([lines.join('\n'), readEdges(lines, all.map(t => t[0]))]).toEqual([lines.join('\n'), want])
+    }
+  })
+
+  test('boxes never overlap and stay inside; the keys move between them', () => {
+    const run = runOf([[['A'], ['B'], ['C']], [['D', 'A', 'C'], ['E', 'B']]])
+    const dag = dagOf(run, 60)
+    for (const a of dag.nodes) {
+      expect(a.x >= 0 && a.x + a.w <= dag.width && a.y + a.h <= dag.height).toBe(true)
+      for (const b of dag.nodes) if (a !== b && a.y === b.y) expect(a.x + a.w <= b.x || b.x + b.w <= a.x).toBe(true)
+    }
+    const row = dag.nodes.filter(n => n.y === 0).sort((a, b) => a.x - b.x).map(n => n.id)
+    expect(nextNode(dag, row[0]!, 'right')).toBe(row[1]!)
+    expect(nextNode(dag, row[0]!, 'left')).toBe(row[0]!)
+    expect(nextNode(dag, nextNode(dag, 'A', 'down'), 'up')).not.toBe('D')
   })
 
   test('directDeps keeps only what no other dependency implies', () => {
@@ -114,6 +180,11 @@ describe('reading .omh/', () => {
     // A finished run led here does not hide the ones still open.
     write(root, 'runs/b/finished.json', {})
     expect(runIds(await readParts(shell, root, null))).toEqual(['e', 'c', 'b', 'a'])
+    // So is one with every gate passed, from before there was a finished.json.
+    write(root, 'runs/e/gates.json', { passed: [1] })
+    expect(runIds(await readParts(shell, root, null))[0]).toBe('e')
+    write(root, 'runs/e/gates.json', { passed: [1, 2] })
+    expect(runIds(await readParts(shell, root, null))[0]).toBe('c')
     expect(runIds(await readParts(shell, join(root, 'nowhere'), null))).toEqual([])
   })
 
@@ -140,7 +211,7 @@ describe('reading .omh/', () => {
     expect(await v.refresh(shell, cwds)).toBe(false) // nothing new
     expect(await v.step(shell, cwds, 1)).toBe(true)
     expect([v.id, v.selected]).toEqual(['r1', 'C']) // C needs someone
-    v.move(-1)
+    v.select('B')
     write(root, 'runs/r3/plan.json', plan)
     expect(await v.refresh(shell, cwds)).toBe(true)
     expect([v.id, v.selected]).toEqual(['r1', 'B'])
@@ -164,7 +235,8 @@ describe('reading .omh/', () => {
     const theirs = bundle.parseRun(await bundle.readParts(shell, root, 'r1'), 'r1')
     expect(theirs).toEqual(await load(root))
     const deps = new Map([['D', ['A', 'B']]])
-    expect(bundle.graphRows(theirs.view, deps).map(bundle.laneText)).toEqual(graphRows(theirs.view, deps).map(laneText))
+    const size = { ...SIZE, width: 60 }
+    expect(bundle.layoutDag(theirs.view, deps, size)).toEqual(layoutDag(theirs.view, deps, size))
   })
 
   const screen = (r: LoadedRun, over = {}) => frame({ run: r, selected: 'D', width: 60, height: 40, now: 60_000, place: '1/2', ...over })
@@ -172,7 +244,7 @@ describe('reading .omh/', () => {
   test('a screen: states, the selected task and what it waits for', async () => {
     const text = screen(await load(project(base))).map(stripVTControlCharacters)
     expect(text[1]).toBe('r1 · 1/4 closed · run 1/2')
-    expect(text).toContain('│ ●     B do B · 1m')
+    expect(text.join('\n')).toMatch(/● running/)
     expect(text).toContain('waiting for B')
     expect(text.at(-1)).toContain('q quit')
   })
@@ -188,6 +260,12 @@ describe('reading .omh/', () => {
       expect(lines.join('')).not.toContain('\x1b[2J')
     }
     expect(cut('中文字', 4)).toBe('中…')
+  })
+
+  test('says when only the gate is left', async () => {
+    const closed = Object.fromEntries(['A', 'B', 'C'].map(t => [`runs/r1/${t}/verified.json`, {}]))
+    expect(screen(await load(project({ ...base, ...closed }))).join('\n')).toContain('waiting for gate 1: tests pass')
+    expect(screen(await load(project(base))).join('\n')).not.toContain('waiting for gate')
   })
 
   test('a short pane scrolls to the selected task', async () => {

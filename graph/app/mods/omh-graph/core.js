@@ -1,6 +1,5 @@
-// GENERATED FILE - do not edit; bundled from /graph/core by bun scripts/sync.ts (sources 23e3cb43b18b8b6a)
+// GENERATED FILE - do not edit; bundled from /graph/core by bun scripts/sync.ts (sources e1287c0ce976d669)
 // graph/core/layout.ts
-var ICON = { pending: "○", working: "●", blocked: "?", alert: "!", reported: "◆", verified: "✓", abandoned: "✗" };
 function directDeps(order, deps) {
   const above = new Map;
   const out = new Map;
@@ -11,71 +10,202 @@ function directDeps(order, deps) {
   }
   return out;
 }
-var cell = (over = {}) => ({ up: false, down: false, left: false, right: false, crossing: false, node: false, ...over });
-function graphRows(run, deps) {
+function layoutDag(run, deps, size) {
   const order = run.waves.flatMap((w) => w.tasks.map((t) => t.id));
   const needs = directDeps(order, deps);
-  const waiting = new Map(order.map((id) => [id, 0]));
-  for (const list of needs.values())
-    for (const d of list)
-      waiting.set(d, waiting.get(d) + 1);
-  const lanes = [];
-  const passing = () => lanes.map((l) => cell({ up: l !== null, down: l !== null }));
-  const rows = [];
-  for (const wave of run.waves) {
-    if (wave.tasks.length === 0)
-      rows.push({ kind: "wave", wave, cells: passing() });
-    for (const task of wave.tasks) {
-      const own = needs.get(task.id);
-      const from = own.map((d) => lanes.indexOf(d));
-      for (const d of own)
-        waiting.set(d, waiting.get(d) - 1);
-      const ends = (c) => waiting.get(lanes[c]) === 0;
-      let column = [...from].sort((a, b) => a - b).find(ends) ?? -1;
-      if (column < 0)
-        column = lanes.indexOf(null);
-      if (column < 0)
-        column = lanes.push(null) - 1;
-      if (from.some((c) => c !== column)) {
-        const joined = [...from, column];
-        const lo = Math.min(...joined);
-        const hi = Math.max(...joined);
-        const cells = passing().map((lane, c) => {
-          const across = { left: c > lo && c <= hi, right: c >= lo && c < hi };
-          if (!joined.includes(c))
-            return { ...lane, ...across, crossing: lane.up && across.left };
-          const up = from.includes(c);
-          return cell({ ...across, up, down: c === column || up && !ends(c) });
-        });
-        rows.push({ kind: "join", cells });
-      }
-      for (const c of from)
-        if (ends(c))
-          lanes[c] = null;
-      if (task === wave.tasks[0]) {
-        const cells = passing();
-        cells[column] = cell({ up: from.length > 0, down: from.length > 0 });
-        rows.push({ kind: "wave", wave, cells });
-      }
-      const goesOn = waiting.get(task.id) > 0;
-      const cells = passing();
-      cells[column] = cell({ node: true, up: from.length > 0, down: goesOn });
-      rows.push({ kind: "task", task, wave, cells });
-      lanes[column] = goesOn ? task.id : null;
+  const rows = arrange(run.waves.map((w) => w.tasks.map((t) => t.id)), needs);
+  const width = place(rows, size);
+  const out = { width, height: 0, waves: [], nodes: [], lines: [], arrows: [], crossings: [] };
+  let y = 0;
+  rows.forEach((row, r) => {
+    out.waves.push({ id: run.waves[r].id, y });
+    for (const i of row) {
+      if (i.box)
+        out.nodes.push({ id: i.task, x: i.x, y, w: i.w, h: size.nodeHeight });
+      else
+        out.lines.push({ x1: centre(i), y1: y, x2: centre(i), y2: y + size.nodeHeight, edges: i.ends.map((e) => [i.task, e]) });
+    }
+    y += size.nodeHeight;
+    out.height = y;
+    if (r < rows.length - 1)
+      y = connect(row, y, size, out);
+  });
+  return out;
+}
+function arrange(waves, needs) {
+  const waveOf = new Map(waves.flatMap((ids, r) => ids.map((id) => [id, r])));
+  const item = (task, box, ends) => ({ task, box, ends, up: [], down: [], w: 0, x: 0 });
+  const rows = waves.map((ids) => ids.map((id) => item(id, true, [id])));
+  const boxes = new Map(rows.flat().map((i) => [i.task, i]));
+  const link = (a, b) => (a.down.push(b), b.up.push(a));
+  for (const [from, r] of waveOf) {
+    let ends = [...needs].filter(([, list]) => list.includes(from)).map(([id]) => id);
+    let at = boxes.get(from);
+    for (let next = r + 1;ends.length > 0; next++) {
+      for (const id of ends)
+        if (waveOf.get(id) === next)
+          link(at, boxes.get(id));
+      ends = ends.filter((id) => waveOf.get(id) > next);
+      if (ends.length === 0)
+        break;
+      const lane = item(from, false, ends);
+      rows[next].push(lane);
+      link(at, lane);
+      at = lane;
     }
   }
-  const width = Math.max(0, ...rows.map((r) => r.cells.length));
-  for (const r of rows)
-    while (r.cells.length < width)
-      r.cells.push(cell());
-  return rows;
+  let best = rows.map((r) => [...r]);
+  let fewest = crossings(best);
+  let tryRows = best;
+  for (let n = 0;n < 8 && fewest > 0; n++) {
+    const down = n % 2 === 0;
+    tryRows = tryRows.map((r) => [...r]);
+    const at = new Map(tryRows.flatMap((r) => r.map((x, i) => [x, i])));
+    for (const row of down ? tryRows : [...tryRows].reverse()) {
+      const key = new Map(row.map((x, i) => [x, mean((down ? x.up : x.down).map((o) => at.get(o))) ?? i]));
+      row.sort((a, b) => key.get(a) - key.get(b));
+      row.forEach((x, i) => at.set(x, i));
+    }
+    const found = crossings(tryRows);
+    if (found < fewest)
+      [best, fewest] = [tryRows, found];
+  }
+  return best;
 }
-var BOX = { 0: " ", 3: "│", 5: "╯", 6: "╮", 7: "┤", 9: "╰", 10: "╭", 11: "├", 12: "─", 13: "┴", 14: "┬", 15: "┼" };
-function laneText(r) {
-  return r.cells.map((c, i) => {
-    const box = c.node && r.kind === "task" ? ICON[r.task.status] : c.crossing ? "│" : BOX[(c.up ? 1 : 0) + (c.down ? 2 : 0) + (c.left ? 4 : 0) + (c.right ? 8 : 0)];
-    return i === r.cells.length - 1 ? box : box + (c.right ? "─" : " ");
-  }).join("");
+var mean = (n) => n.length === 0 ? null : n.reduce((a, b) => a + b, 0) / n.length;
+function crossings(rows) {
+  let n = 0;
+  for (const row of rows) {
+    const links = row.flatMap((a, i) => a.down.map((b) => [i, rows.find((r) => r.includes(b)).indexOf(b)]));
+    links.forEach(([a, b], i) => links.slice(i + 1).forEach(([c, d]) => n += (a - c) * (b - d) < 0 ? 1 : 0));
+  }
+  return n;
+}
+var centre = (i) => Math.floor(i.x + i.w / 2);
+function place(rows, size) {
+  let node = size.maxNode;
+  for (const row of rows) {
+    const boxes = row.filter((i) => i.box).length;
+    const rest = (row.length - boxes) * size.lane + (row.length - 1) * size.gap;
+    if (boxes > 0)
+      node = Math.min(node, Math.floor((size.width - rest) / boxes));
+  }
+  node = Math.max(size.minNode, node);
+  const span = (row) => row.reduce((n, i) => n + i.w + size.gap, -size.gap);
+  for (const i of rows.flat())
+    i.w = i.box ? node : size.lane;
+  const width = Math.max(size.width, ...rows.map(span));
+  const put = (row, want) => {
+    const free = Math.max(0, width - span(row));
+    const blocks = [];
+    let offset = 0;
+    for (const i of row) {
+      blocks.push({ sum: (want(i) ?? i.x + i.w / 2) - i.w / 2 - offset, n: 1 });
+      while (blocks.length > 1 && blocks.at(-2).sum / blocks.at(-2).n >= blocks.at(-1).sum / blocks.at(-1).n) {
+        const b = blocks.pop();
+        blocks.at(-1).sum += b.sum;
+        blocks.at(-1).n += b.n;
+      }
+      offset += i.w + size.gap;
+    }
+    const shift = blocks.flatMap((b) => Array(b.n).fill(Math.min(free, Math.max(0, b.sum / b.n))));
+    offset = 0;
+    row.forEach((i, k) => {
+      i.x = shift[k] + offset;
+      offset += i.w + size.gap;
+    });
+  };
+  for (const row of rows)
+    put(row, () => width / 2);
+  const mid = (i) => i.x + i.w / 2;
+  for (let n = 0;n < 60; n++)
+    for (const row of n % 2 === 0 ? rows : [...rows].reverse())
+      put(row, (i) => mean([...i.up, ...i.down].map(mid)));
+  for (const i of rows.flat())
+    i.x = Math.round(i.x);
+  return width;
+}
+function connect(row, top, size, out) {
+  const groups = [];
+  for (const i of row) {
+    if (i.down.length === 0)
+      continue;
+    const same = groups.find((g) => g.to.length === i.down.length && g.to.every((t) => i.down.includes(t.item)));
+    if (same)
+      same.from.push(i);
+    else
+      groups.push({ from: [i], to: i.down.map((item) => ({ item, x: centre(item) })), level: 0 });
+  }
+  const from = (g) => g.from.map(centre);
+  for (const item of new Set(groups.flatMap((g) => g.to.map((t) => t.item)))) {
+    const into = groups.filter((g) => g.to.some((t) => t.item === item)).sort((a, b) => mean(from(a)) - mean(from(b)));
+    const straight = into.findIndex((g) => g.from.length === 1 && centre(g.from[0]) === centre(item));
+    const middle = straight >= 0 ? straight : (into.length - 1) / 2;
+    const step = Math.min(size.port, Math.floor((item.w - 2) / (into.length + 1)));
+    into.forEach((g, i) => g.to.find((t) => t.item === item).x += Math.round((i - middle) * step));
+  }
+  const xs = (g) => [...from(g), ...g.to.map((t) => t.x)];
+  const isStraight = (g) => new Set(xs(g)).size === 1;
+  const overlap = (a, b) => Math.min(...xs(a)) <= Math.max(...xs(b)) && Math.min(...xs(b)) <= Math.max(...xs(a));
+  const above = (a, b) => a !== b && from(a).some((x) => b.to.some((t) => t.x === x));
+  const bent = groups.filter((g) => !isStraight(g)).sort((a, b) => Math.min(...xs(a)) - Math.min(...xs(b)));
+  const placed = [];
+  while (placed.length < bent.length) {
+    const left = bent.filter((g) => !placed.includes(g));
+    const g = left.find((x) => !left.some((o) => above(o, x))) ?? left[0];
+    for (const o of left)
+      if (above(o, g)) {
+        for (const t of g.to)
+          if (from(o).includes(t.x))
+            t.x += Math.max(1, Math.round(size.port / 2));
+      }
+    g.level = placed.filter((p) => above(p, g)).reduce((n, p) => Math.max(n, p.level + 1), 0);
+    while (placed.some((p) => p.level === g.level && overlap(p, g)))
+      g.level++;
+    placed.push(g);
+  }
+  const end = top + size.before + Math.max(0, ...bent.map((g) => g.level)) * size.track + size.after;
+  const lines = [];
+  for (const g of groups) {
+    const y = isStraight(g) ? end : top + size.before + g.level * size.track;
+    const edges = (sources, targets) => sources.flatMap((s) => targets.flatMap((t) => t.item.ends.filter((e) => s.ends.includes(e) || s.box).map((e) => [s.task, e])));
+    const add = (x1, y1, x2, y2, e) => lines.push({ x1, y1, x2, y2, edges: e, group: g });
+    for (const s of g.from)
+      add(centre(s), top, centre(s), y, edges([s], g.to));
+    if (!isStraight(g)) {
+      for (const t of g.to)
+        add(t.x, y, t.x, end, edges(g.from, [t]));
+      const stops = [...new Set(xs(g))].sort((a, b) => a - b);
+      stops.slice(1).forEach((x, i) => {
+        const x0 = stops[i];
+        const over = (a, b) => Math.min(a, b) <= x0 && Math.max(a, b) >= x;
+        add(x0, y, x, y, g.from.flatMap((s) => edges([s], g.to.filter((t) => over(centre(s), t.x)))));
+      });
+    }
+    for (const t of g.to)
+      if (t.item.box)
+        out.arrows.push({ x: t.x, y: end, to: t.item.task });
+  }
+  for (const h of lines) {
+    if (h.y1 !== h.y2)
+      continue;
+    for (const v of lines)
+      if (v.x1 === v.x2 && v.group !== h.group && v.x1 > h.x1 && v.x1 < h.x2 && v.y1 < h.y1 && v.y2 > h.y1)
+        out.crossings.push({ x: v.x1, y: h.y1 });
+  }
+  out.lines.push(...lines.map(({ group: _, ...l }) => l));
+  return end;
+}
+function nextNode(dag, id, to) {
+  const at = dag.nodes.find((n) => n.id === id);
+  if (!at)
+    return dag.nodes[0]?.id ?? null;
+  const side = to === "left" || to === "right";
+  const sign = to === "left" || to === "up" ? -1 : 1;
+  const dx = (n) => n.x + n.w / 2 - at.x - at.w / 2;
+  const there = dag.nodes.filter((n) => side ? n.y === at.y && dx(n) * sign > 0 : (n.y - at.y) * sign > 0);
+  there.sort((a, b) => Math.abs(a.y - at.y) - Math.abs(b.y - at.y) || Math.abs(dx(a)) - Math.abs(dx(b)));
+  return there[0]?.id ?? at.id;
 }
 // core/route.ts
 var INTENTS = ["explore", "research", "implement", "fix", "review", "plan", "write"];
@@ -250,6 +380,10 @@ done
 run=$2
 set --
 for f in runs/*/lead.json; do [ -s "$f" ] && set -- "$@" "$f"; done
+for d in runs/*; do
+  if [ -e "$d/finished.json" ] || [ -e "$d/closed.json" ]; then continue; fi
+  for f in "$d/plan.json" "$d/gates.json"; do [ -s "$f" ] && set -- "$@" "$f"; done
+done
 if [ -n "$run" ]; then
   printf '\036results\n'
   for f in "runs/$run"/*/result.md; do [ -s "$f" ] && basename "$(dirname "$f")"; done
@@ -280,7 +414,12 @@ function json(parts, name) {
 }
 function runIds(parts) {
   const root = parts.get("root");
-  const rank = (ended, id) => ended ? 2 : json(parts, `runs/${id}/lead.json`)?.root === root ? 0 : 1;
+  const passed = (id) => {
+    const waves = json(parts, `runs/${id}/plan.json`)?.waves;
+    const gates = json(parts, `runs/${id}/gates.json`)?.passed;
+    return Array.isArray(waves) && Array.isArray(gates) && waves.length > 0 && waves.every((w) => gates.includes(w?.id));
+  };
+  const rank = (ended, id) => ended || passed(id) ? 2 : json(parts, `runs/${id}/lead.json`)?.root === root ? 0 : 1;
   return (parts.get("runs") ?? "").split(`
 `).filter(Boolean).map((l) => ({ id: l.slice(2), rank: rank(l[0] === "1", l.slice(2)) })).sort((a, b) => a.rank - b.rank).map((r) => r.id);
 }
@@ -353,11 +492,27 @@ function duration(ms) {
     return `${Math.floor(min / 60)}h${String(min % 60).padStart(2, "0")}m`;
   return `${Math.floor(min / 1440)}d${Math.floor(min % 1440 / 60)}h`;
 }
+var LABEL = { pending: "idle", working: "running", blocked: "blocked", alert: "alert", reported: "reported", verified: "done", abandoned: "abandoned" };
 var tasksOf = (run) => run.view.waves.flatMap((w) => w.tasks);
 function summary(run) {
   const all = tasksOf(run);
   const closed = all.filter((t) => t.status === "verified" || t.status === "abandoned").length;
   return `${closed}/${all.length} closed`;
+}
+function openGate(run) {
+  const wave = run.view.waves.find((w) => w.id === run.view.current);
+  const done = wave?.tasks.every((t) => t.status === "verified" || t.status === "abandoned");
+  return wave && done ? `waiting for gate ${wave.id}: ${clean(wave.gate)}` : null;
+}
+function lineKind(run, line, selected) {
+  if (line.edges.some((e) => selected !== null && e.includes(selected)))
+    return "selected";
+  const running = new Set(tasksOf(run).filter((t) => t.status === "working").map((t) => t.id));
+  return line.edges.some(([, to]) => running.has(to)) ? "running" : "plain";
+}
+function statusText(run, t, now) {
+  const note = rowNote(run, t, now);
+  return note ? `${LABEL[t.status]} · ${note}` : LABEL[t.status];
 }
 function rowNote(run, t, now) {
   if (t.status === "blocked" || t.status === "alert")
@@ -375,7 +530,7 @@ function detail(run, id, now) {
   const time = info.dispatchedAt === null ? null : info.closedAt !== null ? `took ${duration(info.closedAt - info.dispatchedAt)}` : `sent ${duration(now - info.dispatchedAt)} ago`;
   return [
     `${t.id} ${t.title}`,
-    [t.status, t.profile, info.retries > 0 ? `${info.retries} retries` : null, time].filter(Boolean).join(" · "),
+    [LABEL[t.status], t.profile, info.retries > 0 ? `${info.retries} retries` : null, time].filter(Boolean).join(" · "),
     t.status === "pending" && waits.length > 0 ? `waiting for ${waits.join(", ")}` : t.status === "blocked" || t.status === "alert" ? t.note : null
   ].filter((l) => Boolean(l)).map(clean);
 }
@@ -403,11 +558,6 @@ class Viewer {
   }
   select(id) {
     this.selected = id;
-  }
-  move(by) {
-    const tasks = this.run === null ? [] : tasksOf(this.run);
-    const at = tasks.findIndex((t) => t.id === this.selected);
-    this.selected = tasks[Math.max(0, Math.min(tasks.length - 1, at + by))]?.id ?? null;
   }
   reset() {
     this.turn++;
@@ -469,20 +619,22 @@ class Viewer {
   }
 }
 export {
-  ICON,
+  LABEL,
   SCRIPT,
   Viewer,
   clean,
   detail,
   directDeps,
   duration,
-  graphRows,
-  laneText,
+  layoutDag,
+  lineKind,
+  nextNode,
+  openGate,
   parseParts,
   parseRun,
   readParts,
-  rowNote,
   runIds,
+  statusText,
   summary,
   tasksOf
 };

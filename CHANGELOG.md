@@ -23,8 +23,9 @@
   `git worktree remove`. Reviewers may not read the main checkout, so `worktree.directory` must be
   outside the repository. Azure DevOps has not been tested against a real server yet. See
   [docs/review.md](docs/review.md).
-- **Task graph.** A live, read-only view that draws the run's tasks and their dependencies like
-  `git log --graph`, with states, workers and gates. It comes as a mod for the Herdr app
+- **Task graph.** A live, read-only view that draws the run's tasks as a graph: a box per
+  task with its state (idle, running, blocked, reported, done, …), a row per wave, and lines for the
+  dependencies. It comes as a mod for the Herdr app
   (`graph/app/`) and as a herdr plugin (`herdr plugin install andyjjrt/oh-my-herdr`), which also runs
   in any terminal with `bun graph/tui/main.ts`. Both are optional, share one core, and have no build
   step or binary. See [docs/graph.md](docs/graph.md).

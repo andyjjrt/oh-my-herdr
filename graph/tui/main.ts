@@ -9,8 +9,8 @@
 import { execFile, spawnSync } from 'node:child_process'
 import { stripVTControlCharacters } from 'node:util'
 
-import { parseRun, readParts, runIds, type Shell, Viewer } from '../core'
-import { frame } from './frame'
+import { nextNode, parseRun, readParts, runIds, type Shell, Viewer } from '../core'
+import { dagOf, frame } from './frame'
 
 const HERDR = process.env.HERDR_BIN_PATH || 'herdr'
 const POLL_MS = 1_000
@@ -66,7 +66,7 @@ function live(): void {
     const lines =
       v.run !== null
         ? frame({ run: v.run, selected: v.selected, width, height, now: Date.now(), place: `${v.runs.indexOf(v.id!) + 1}/${v.runs.length}`, message: message ?? v.error })
-        : [v.error ?? (v.ready ? 'No run with a plan in this project yet.' : 'reading .omh…'), v.runs.length > 1 ? '←→ run · q quit' : 'q quit']
+        : [v.error ?? (v.ready ? 'No run with a plan in this project yet.' : 'reading .omh…'), v.runs.length > 1 ? 'n p run · q quit' : 'q quit']
     const text = lines.join('\x1b[K\r\n')
     if (text === last) return
     last = text
@@ -80,6 +80,10 @@ function live(): void {
       message = res.status === 0 ? null : `could not focus ${pane}: ${(res.stderr || res.error?.message || '').trim()}`
     } else if (pane.startsWith('hc:')) message = `worker is in hc: hc attach ${pane.slice(3)}`
     else message = 'this worker is a subagent of the lead; it has no pane'
+  }
+  const move = (to: Parameters<typeof nextNode>[2]) => {
+    const id = v.run === null ? null : nextNode(dagOf(v.run, stdout.columns || 80), v.selected, to)
+    if (id !== null) v.select(id)
   }
   const quit = () => process.exit(0)
 
@@ -97,10 +101,12 @@ function live(): void {
     // Several quick key presses can arrive as one chunk.
     for (const key of String(data).match(/\x1b[[O][A-D]|[\s\S]/g) ?? []) {
       if (key === 'q' || key === '\x03') quit()
-      else if (key === 'k' || /^\x1b.A$/.test(key)) v.move(-1)
-      else if (key === 'j' || /^\x1b.B$/.test(key)) v.move(1)
-      else if (key === 'l' || /^\x1b.C$/.test(key)) void v.step(shell, cwds, 1).then(draw)
-      else if (key === 'h' || /^\x1b.D$/.test(key)) void v.step(shell, cwds, -1).then(draw)
+      else if (key === 'k' || /^\x1b.A$/.test(key)) move('up')
+      else if (key === 'j' || /^\x1b.B$/.test(key)) move('down')
+      else if (key === 'l' || /^\x1b.C$/.test(key)) move('right')
+      else if (key === 'h' || /^\x1b.D$/.test(key)) move('left')
+      else if (key === 'n') void v.step(shell, cwds, 1).then(draw)
+      else if (key === 'p') void v.step(shell, cwds, -1).then(draw)
       else if (key === '\r') focus()
     }
     draw()

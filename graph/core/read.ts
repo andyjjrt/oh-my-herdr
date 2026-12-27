@@ -29,6 +29,10 @@ done
 run=$2
 set --
 for f in runs/*/lead.json; do [ -s "$f" ] && set -- "$@" "$f"; done
+for d in runs/*; do
+  if [ -e "$d/finished.json" ] || [ -e "$d/closed.json" ]; then continue; fi
+  for f in "$d/plan.json" "$d/gates.json"; do [ -s "$f" ] && set -- "$@" "$f"; done
+done
 if [ -n "$run" ]; then
   printf '\036results\n'
   for f in "runs/$run"/*/result.md; do [ -s "$f" ] && basename "$(dirname "$f")"; done
@@ -74,7 +78,13 @@ function json<T>(parts: Parts, name: string): T | null {
 /** Runs with a plan.json: the open one led in this checkout first, then other open ones, then finished or closed; newest first. */
 export function runIds(parts: Parts): string[] {
   const root = parts.get('root')
-  const rank = (ended: boolean, id: string) => (ended ? 2 : json<{ root?: string }>(parts, `runs/${id}/lead.json`)?.root === root ? 0 : 1)
+  // As /omh runs has it: with every gate passed a run is finished, also one from before finished.json.
+  const passed = (id: string) => {
+    const waves = json<{ waves?: { id: number }[] }>(parts, `runs/${id}/plan.json`)?.waves
+    const gates = json<{ passed?: number[] }>(parts, `runs/${id}/gates.json`)?.passed
+    return Array.isArray(waves) && Array.isArray(gates) && waves.length > 0 && waves.every(w => gates.includes(w?.id))
+  }
+  const rank = (ended: boolean, id: string) => (ended || passed(id) ? 2 : json<{ root?: string }>(parts, `runs/${id}/lead.json`)?.root === root ? 0 : 1)
   return (parts.get('runs') ?? '')
     .split('\n')
     .filter(Boolean)
