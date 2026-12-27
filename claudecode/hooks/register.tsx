@@ -4,6 +4,7 @@
 import type { EngineInterface, Register } from 'claude-code'
 
 import { approveRun, check, closeRun, closeTask, collect, dispatch, draftPlan, extendTask, finishRun, listRuns, parseApproveArgs, passGate, planFile, pollApprovals, quotaReport, recheckTask, spawn, status, teardown, writePlan, type Answer } from '../core/actions'
+import { cleanRun } from '../core/clean'
 import { reviewCommand } from '../core/review-run'
 import { parseDraftEdits } from '../core/plan'
 import { BOARD_ID, boardView } from './lib/board'
@@ -243,7 +244,7 @@ export const register: Register = (on, options) => {
     await Promise.all([
       ...TOOLS.map(t => $.tool.register({ name: t.name, description: t.description, inputSchema: t.inputSchema as unknown as Record<string, unknown>, isDeferred: false }).catch(() => undefined)),
       $.command.register({ name: 'ulw', description: 'oh-my-herdr: ultrawork — plan, fan out to worker agents, verify', argumentHint: '<goal>' }).catch(() => undefined),
-      $.command.register({ name: 'omh', description: 'oh-my-herdr: status | plan | approve | review | runs | close | quota | check | board | teardown', argumentHint: 'status [full]|plan|approve [run] [here] [force]|review [<url> [again]]|runs|close [run] [force]|quota|check|board|teardown', immediate: true }).catch(() => undefined),
+      $.command.register({ name: 'omh', description: 'oh-my-herdr: status | plan | approve | review | runs | close | clean | quota | check | board | teardown', argumentHint: 'status [full]|plan|approve [run] [here] [force]|review [<url> [again]]|runs|close [run] [force]|clean [run]|quota|check|board|teardown', immediate: true }).catch(() => undefined),
     ])
     // Reattaching watchers reads herdr and the disk: keep it out of the session's start.
     engine.clock.after(0, () => {
@@ -368,6 +369,8 @@ export const register: Register = (on, options) => {
         const force = words.includes('force') || words.includes('--force')
         return { text: (await closeRun(words.find(w => w !== 'force' && w !== '--force'), force)).text }
       }
+      case 'clean':
+        return { text: (await cleanRun(e.args.trim().split(/\s+/)[1])).text }
       case 'plan': {
         if ((await $.ui.panes()).some((p: { id: string }) => p.id === PLAN_ID)) {
           await $.ui.close({ id: PLAN_ID })
@@ -388,7 +391,7 @@ export const register: Register = (on, options) => {
         return { text: r.isPlaced ? 'board opened' : `board will show when there is room${'reason' in r && r.reason ? ` (${r.reason})` : ''}` }
       }
       default:
-        return { text: 'usage: /omh status [full] | plan | approve [run] [here] [force] | review [<url> [again]] | runs | close [run] [force] | quota | check | board | teardown' }
+        return { text: 'usage: /omh status [full] | plan | approve [run] [here] [force] | review [<url> [again]] | runs | close [run] [force] | clean [run] | quota | check | board | teardown' }
     }
   }).catch(() => ({ text: 'oh-my-herdr: the command failed; see the debug log' }))
 

@@ -10,7 +10,7 @@
 
 import type { HcConfig } from './config'
 import type { Engine, EnvName } from './host'
-import { HerdrError } from './herdr'
+import { HerdrError, inCheckout } from './herdr'
 
 export const HC_PREFIX = 'hc:'
 
@@ -202,13 +202,6 @@ export function whereSpaceName(where: string): string {
   return (idx === -1 ? where : where.slice(0, idx)).trim()
 }
 
-function inCheckout(dir: unknown, root: string): boolean {
-  if (typeof dir !== 'string' || dir === '') return false
-  const normRoot = root.replace(/\/+$/, '') || '/'
-  const normDir = dir.replace(/\/+$/, '') || '/'
-  return normDir === normRoot || normDir.startsWith(normRoot === '/' ? '/' : `${normRoot}/`)
-}
-
 /**
  * Find the `herdr.space` of a live terminal whose `where` label names the same space as `where`
  * and whose cwd (or foreground cwd) is inside `root`. Used when the lead was opened from Herdr
@@ -233,6 +226,22 @@ async function spaceFromWhere($: Engine, where: string, root: string): Promise<s
     if (inCheckout(rec(full.foreground).cwd, root) || inCheckout(full.cwd, root)) return space
   }
   return null
+}
+
+/** Live terminals whose program was started in `dir` or is there now, as pane addresses. */
+export async function hcTerminalsIn($: Engine, dir: string): Promise<string[]> {
+  const list = (await hc($, ['ls'])).terminals
+  const addresses = (Array.isArray(list) ? list : []).map(t => rec(t).address).filter((a): a is string => typeof a === 'string')
+  // `hc ls` gives only the folder a terminal started in; `hc get` has the live one.
+  const all = await Promise.all(
+    addresses.map(a =>
+      hc($, ['get', a]).catch((err): Json => {
+        if (err instanceof HerdrError && err.code === 'not_found') return {} // ended meanwhile
+        throw err
+      }),
+    ),
+  )
+  return addresses.filter((_, i) => all[i]!.state !== 'finished' && (inCheckout(rec(all[i]!.foreground).cwd, dir) || inCheckout(all[i]!.cwd, dir))).map(hcPane)
 }
 
 /** Where a new worker goes in the Herdr app: labels for an omh tab with room, or none. */

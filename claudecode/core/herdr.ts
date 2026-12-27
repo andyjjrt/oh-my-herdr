@@ -170,6 +170,20 @@ export async function tabPanes($: Engine, tab: string): Promise<string[] | null>
   return (Array.isArray(list) ? list : []).map(rec).filter(p => p.tab_id === tab && typeof p.pane_id === 'string').map(p => p.pane_id as string)
 }
 
+/** Whether `dir` is `root` or inside it. Pure. */
+export function inCheckout(dir: unknown, root: string): boolean {
+  if (typeof dir !== 'string' || dir === '') return false
+  const normRoot = root.replace(/\/+$/, '') || '/'
+  const normDir = dir.replace(/\/+$/, '') || '/'
+  return normDir === normRoot || normDir.startsWith(normRoot === '/' ? '/' : `${normRoot}/`)
+}
+
+/** Panes whose shell or program is in `dir`. */
+export async function herdrPanesIn($: Engine, dir: string): Promise<string[]> {
+  const list = rec((await herdr($, ['pane', 'list'])).result).panes
+  return (Array.isArray(list) ? list : []).map(rec).filter(p => typeof p.pane_id === 'string' && (inCheckout(p.foreground_cwd, dir) || inCheckout(p.cwd, dir))).map(p => p.pane_id as string)
+}
+
 export async function closePane($: Engine, pane: string): Promise<void> {
   await herdr($, ['pane', 'close', pane])
 }

@@ -794,7 +794,7 @@ export async function approvePlan(runId?: string): Promise<Answer & { file?: str
 }
 
 /** Ids of the runs under .omh/runs, the scout run left out. */
-async function runIds($: ReturnType<typeof host>, p: ReturnType<typeof paths>): Promise<string[]> {
+export async function runIds($: ReturnType<typeof host>, p: ReturnType<typeof paths>): Promise<string[]> {
   let entries: { name: string; kind: string }[] = []
   try {
     entries = await $.fs.list(p.runs)
@@ -805,7 +805,7 @@ async function runIds($: ReturnType<typeof host>, p: ReturnType<typeof paths>): 
 }
 
 /** A run named in full, or by a suffix that names only one (`b` for `20261121-b`); null if none or ambiguous. */
-async function findRun($: ReturnType<typeof host>, p: ReturnType<typeof paths>, id: string): Promise<string | null> {
+export async function findRun($: ReturnType<typeof host>, p: ReturnType<typeof paths>, id: string): Promise<string | null> {
   const ids = await runIds($, p)
   if (ids.includes(id)) return id
   const hits = ids.filter(r => r.endsWith(`-${id}`))
@@ -1711,7 +1711,7 @@ export async function closeRun(runId?: string, force = false): Promise<Answer> {
   else await refreshRun()
   lines.push(`run ${run} closed.`)
   if (linked !== null) {
-    lines.push(`worktree kept at ${linked.path}${linked.branch ? ` (branch ${linked.branch})` : ''} — not merged or removed.`)
+    lines.push(`worktree kept at ${linked.path}${linked.branch ? ` (branch ${linked.branch})` : ''} — not merged or removed.${linked.branch === `omh/${run}` ? ` Once it is merged, \`/omh clean ${run}\` from another checkout removes it.` : ''}`)
   }
   return ok(lines.join('\n'))
 }

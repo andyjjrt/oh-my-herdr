@@ -231,6 +231,7 @@ describe('approve binds this session to the run', () => {
     mem.set(`${OMH_DIR}/runs/${RUN}/gates.json`, JSON.stringify({ passed: [1] }))
     await tool($, { action: 'finish' })
     expect(await omh($, 'close')).toContain(`run ${RUN} closed`)
+    expect(await omh($, 'clean')).toContain('nothing to clean')
     // current-run still names the closed run: it is nobody's.
     expect(mem.get(`${OMH_DIR}/current-run`)).toBe(`${RUN}\n`)
     expect(await omh($, 'runs')).not.toMatch(/feat.*this session/)

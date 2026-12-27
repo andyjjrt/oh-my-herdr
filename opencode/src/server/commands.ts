@@ -5,6 +5,7 @@
 import { randomUUID } from 'node:crypto'
 
 import { type Answer, approveRun, check, closeRun, listRuns, parseApproveArgs, planFile, quotaReport, status, teardown } from '../../../core/actions'
+import { cleanRun } from '../../../core/clean'
 import { reviewCommand } from '../../../core/review-run'
 import { kindText, routedSubagents } from '../../../core/config'
 import { config } from '../../../core/runtime'
@@ -80,6 +81,8 @@ export async function omhText(args: string): Promise<string> {
       const force = rest.includes('force') || rest.includes('--force')
       return (await closeRun(rest.find(w => w !== 'force' && w !== '--force'), force)).text
     }
+    case 'clean':
+      return (await cleanRun(words[1])).text
     case 'plan': {
       const file = await planFile()
       return file === null ? 'no plan.md yet; the lead writes it with omh_status action "draft"' : `plan.md: ${file}`
@@ -87,7 +90,7 @@ export async function omhText(args: string): Promise<string> {
     case 'board':
       return 'the board is drawn by the opencode TUI part; this server command has no pane to open'
     default:
-      return 'usage: /omh status [full] | plan | approve [run] [here] [force] | review [<url> [again]] | runs | close [run] [force] | quota | check | board | teardown'
+      return 'usage: /omh status [full] | plan | approve [run] [here] [force] | review [<url> [again]] | runs | close [run] [force] | clean [run] | quota | check | board | teardown'
   }
 }
 

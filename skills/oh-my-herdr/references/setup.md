@@ -203,8 +203,8 @@ By default `/omh approve [run]` opens a linked git worktree at `<worktree.direct
 (default `~/.herdr/worktrees/<repo>/<run>`) on branch `omh/<run>` and starts a new lead there, so
 the approving session stays free. It reuses an existing worktree for that run, refuses uncommitted
 changes in tracked files (commit, or approve with `/omh approve <run> here`), and never merges or
-removes worktrees. `/omh close` prints the path and branch; remove it yourself with Herdr's Remove
-worktree or `git worktree remove <path>`. See docs/configuration.md.
+removes worktrees on its own. `/omh close` prints the path and branch; once it is merged,
+`/omh clean <run>` from another checkout removes the lead, the worktree and the branch. See docs/configuration.md.
 
 - Ignored files (`node_modules`, `.env`) are not carried over: set `worktree.setup` to a shell command
   to run in the worktree before each lead launch.

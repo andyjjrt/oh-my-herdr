@@ -28,6 +28,10 @@
   (`graph/app/`) and as a herdr plugin (`herdr plugin install andyjjrt/oh-my-herdr`), which also runs
   in any terminal with `bun graph/tui/main.ts`. Both are optional, share one core, and have no build
   step or binary. See [docs/graph.md](docs/graph.md).
+- **`/omh clean [run]`.** Removes what `/omh approve` opened for a closed run: the lead's terminal, the
+  worktree and its branch. It refuses, changing nothing, when the run is not closed, the branch is not
+  merged into the current one, files are uncommitted, or the worktree is in use. Bare `/omh clean`
+  lists closed runs that still have a worktree.
 - `.omh/runs/<run>/status.json` and `.omh/status.json` gain `tasks`: each task's `id`, `status` and
   `note` as the lead sees them.
 

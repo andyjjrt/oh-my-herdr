@@ -67,9 +67,9 @@ export const OmhRpc = Rpc.define({
 export const IMMEDIATE = ['status', 'quota', 'check', 'runs', 'board', 'plan'] as const
 export type Immediate = (typeof IMMEDIATE)[number]
 /** Subcommands that change state; they keep going through the server command (T5). */
-export const MUTATING = ['approve', 'review', 'close', 'teardown'] as const
+export const MUTATING = ['approve', 'review', 'close', 'clean', 'teardown'] as const
 
-export const USAGE = 'usage: /omh status [full] | plan | approve [run] [here] [force] | review [<url> [again]] | runs | close [run] [force] | quota | check | board | teardown'
+export const USAGE = 'usage: /omh status [full] | plan | approve [run] [here] [force] | review [<url> [again]] | runs | close [run] [force] | clean [run] | quota | check | board | teardown'
 
 export type CommandInput = { args?: string; sessionID?: string }
 /** `open` names the panel the TUI should toggle (board, plan). */

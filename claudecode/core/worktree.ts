@@ -4,7 +4,7 @@
 // distinct from the source in Git rename detection, so the source keeps its history.
 // Git worktree creation and lead-session launch primitives, host-neutral (Engine only).
 // Used to open a linked worktree for a run and start an independent lead session inside it
-// on either the hc or herdr backend. Never deletes, resets, prunes or forces git state.
+// on either the hc or herdr backend. Never deletes, resets, prunes or forces git state (clean.ts removes).
 
 import type { Engine, EnvName } from './host'
 import { agentStatus, readScreen, type BackendKind } from './backend'

@@ -99,6 +99,7 @@ senpi                            # then run /login → OpenCode Go
 | `/omh review <PR link> [again]` | Review a GitHub or Azure DevOps PR of this repo in the background and get a one-page decision brief (`again` re-runs; bare `/omh review` lists saved reviews) |
 | `/omh runs` | List every run with its state, lead, and checkout |
 | `/omh close [run] [force]` | Close a run, tear down its workers, and print its worktree path and branch (`force` closes an unfinished run) |
+| `/omh clean [run]` | Remove a closed run's worktree: closes its lead and deletes the worktree and its merged branch (bare `/omh clean` lists what is left) |
 | `/omh board` | Toggle the full status board pane (waves, tasks, workers, and quotas) |
 | `/omh quota` | Check current usage across all configured subscriptions |
 | `/omh teardown` | Close all worker panes |
