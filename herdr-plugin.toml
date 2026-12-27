@@ -4,7 +4,7 @@
 
 id = "oh-my-herdr"
 name = "oh-my-herdr"
-version = "0.6.0"
+version = "0.6.1"
 description = "The oh-my-herdr run as a live task graph: waves, dependencies, workers and gates."
 min_herdr_version = "0.8.0"
 platforms = ["linux", "macos"]
