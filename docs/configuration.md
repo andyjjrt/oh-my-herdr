@@ -224,6 +224,7 @@ You can pick your default in the **Worker backend** plugin option (`/plugin` →
   "backend": "auto",            // "auto" | "herdr" | "hc"
   "hc": {
     "panes": "tab",             // inside the Herdr app: "tab" or "none"
+    "grid": true,               // arrange 3 or more workers in a tab as a grid (false: two a tab)
     "notify": false             // whether hc types worker notes into the lead pane
   }
 }
@@ -242,8 +243,18 @@ In Claude Code, the plugin activates whenever the lead runs in herdr (`HERDR_ENV
 - **Status reporting:** `hc` relies on agents reporting status via OSC 7501 rather than screen scraping. Claude Code and `pi` support this; agents that don't report status are skipped by routing on `hc`.
 - **Environment & secrets:** Workers inherit the lead's `PATH` and `OMH_ROLE=worker`, but **not** API keys or tokens (because `hc` exposes terminal argv to anyone listing terminals). Make sure secrets are available to the `hc` server environment, or restart it from your shell with `hc server restart --fresh`.
 - **Persistence:** Workers start with `--outlive-parent` and automatically reattach if you restart the lead.
-- **Herdr app layout:** With `hc.panes: "tab"`, workers open in `omh` tabs inside the lead's space (`max_panes_per_tab` per tab). With `"none"`, they stay listed as sub-agents you can click to open. Outside the app, they're standard `hc` terminals (`hc ls`, `hc attach <address>`).
+- **Herdr app layout:** With `hc.panes: "tab"`, workers open in `omh` tabs inside the lead's space as an even grid of up to `max_panes_per_tab` (4 → 2×2). See [the grid](#the-worker-grid-in-the-herdr-app). They start without a parent terminal, so the app's next / previous agent reaches each one (with `hc.notify: true` they keep it, since the notes need it). With `"none"`, they stay listed as sub-agents you can click to open. Outside the app, they're standard `hc` terminals (`hc ls`, `hc attach <address>`).
 - **Notifications:** `hc.notify` is off by default because `oh-my-herdr` already handles waking the lead; `hc` also does not send desktop notifications.
+
+---
+
+### The worker grid in the Herdr app
+
+The app always puts a new terminal to the right of a tab's last pane, at half its width, so four workers would come out 1/2, 1/4, 1/8 and 1/8 wide. With `hc.grid` on (the default), `oh-my-herdr` waits for the app to show a tab's third or later worker, then rewrites that tab as a grid in the app's layout document (`herdr-app`) on the machine running `hc`.
+
+- That document also holds your other spaces and tabs, and its format belongs to the app. Only `omh` worker tabs are changed, and a write is refused if anything changed since it was read.
+- A worker tab you have changed yourself (a dragged divider, a split, a pane of your own) is left alone, and the next worker opens in a new tab. The same happens if the app is closed or an update changes the format.
+- Set `"hc": { "grid": false }` to turn it off: each tab then takes two workers side by side, with no edits to the document. `max_panes_per_tab: 1` gives each worker its own tab.
 
 ---
 

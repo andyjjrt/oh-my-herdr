@@ -12,7 +12,8 @@ import { type BackendSetting, claudeTrustProblem, configProblems, expandArgs, is
 import { diagnose, excerpt } from './diagnose'
 import { hasText, listWorkers, ownsWorker, readGates, readJson, remove, runTag, runWorkerName, writeAtomic, writeJson, type Closing, type DispatchFile, type WorkerFile } from './files'
 import { agentStatus, closePane, paneExists, promptWorker, readCommand, readScreen, resolveBackend, type BackendKind } from './backend'
-import { hcPane, hcRun, hcWaitReady, PASS_ENV, placement } from './hc'
+import { APP_TAB_PANES, hcCount, hcPane, hcRun, hcWaitReady, inPlacingOrder, PASS_ENV, placement } from './hc'
+import { arrangeGrid } from './hc-grid'
 import { createTab, herdr, HerdrError, paneHome, shellQuote, splitPane, tabPanes } from './herdr'
 import { place, type TabSlot } from './layout'
 import { applyDraftEdits, DONE, draftDigest, findTask, isApproved, isScout, parsePlan, planRunId, SCOUT_ID, SCOUT_INTENTS, SCOUT_RUN, TASK_ID, unknownCategory, type DraftEdit } from './plan'
@@ -257,8 +258,14 @@ async function startHcWorker(
   const argv = [...(spec.launch === 'command' ? (spec.command ?? [spec.bin]) : [spec.bin]), ...args]
   let address: string
   try {
-    const labels = { 'omh.worker': name, ...(await placement($, { cfg: cfg.hc, root: paths().root, lead: rt.selfTerminal, maxPanes: cfg.maxPanesPerTab })) }
-    address = await hcRun($, { name, cwd, argv, env, labels, notify: cfg.hc.notify })
+    address = await inPlacingOrder(async () => {
+      const labels = { 'omh.worker': name, ...(await placement($, { cfg: cfg.hc, root: paths().root, lead: rt.selfTerminal, maxPanes: cfg.maxPanesPerTab })) }
+      const started = await hcRun($, { name, cwd, argv, env, labels, notify: cfg.hc.notify })
+      const tab = (labels as Record<string, string>)['herdr.tab']
+      // Before the next one is placed: two edits at once would only make each other start over.
+      if (cfg.hc.grid && tab !== undefined && (await hcCount($, { 'herdr.tab': tab }).catch(() => 0)) > APP_TAB_PANES) await arrangeGrid($, tab, started)
+      return started
+    })
   } catch (err) {
     return fail(`could not start a herdr-core terminal for '${name}': ${(err as Error).message}`)
   }

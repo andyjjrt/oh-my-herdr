@@ -90,6 +90,11 @@ export type HcConfig = {
    * herdr.tab labels); `none` leaves them as sub-agents, in the agents list without a pane.
    */
   panes: 'tab' | 'none'
+  /**
+   * Arrange a worker tab of three or more as a grid, by editing that tab in the app's layout document.
+   * Off: two panes a tab, side by side, which the app does by itself.
+   */
+  grid: boolean
 }
 
 export type BlockedCheckConfig = { enabled: boolean; url: string; model: string; falseAlarmBelow: number }
@@ -379,7 +384,7 @@ export function normalizeConfig(file: string, raw: unknown, builtinAgents: unkno
     dir: file.slice(0, file.lastIndexOf('/')),
     host,
     backend: r.backend === 'herdr' || r.backend === 'hc' ? r.backend : 'auto',
-    hc: { notify: h.notify === true, panes: h.panes === 'none' ? 'none' : 'tab' },
+    hc: { notify: h.notify === true, panes: h.panes === 'none' ? 'none' : 'tab', grid: h.grid !== false },
     lead: typeof r.lead === 'string' ? r.lead : null,
     maxConcurrent: typeof r.max_concurrent === 'number' ? r.max_concurrent : 0,
     maxPanesPerTab: typeof r.max_panes_per_tab === 'number' && r.max_panes_per_tab >= 1 ? Math.floor(r.max_panes_per_tab) : 4,

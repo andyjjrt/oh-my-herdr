@@ -14,7 +14,7 @@
     "Model IDs come from senpi's model registry (Nov 2026) — check with `senpi --list-models opencode-go`."
   ],
   "backend": "auto",
-  "hc": { "panes": "tab", "notify": false },
+  "hc": { "panes": "tab", "grid": true, "notify": false },
 
   "lead": "claude-opus",
   "max_concurrent": 5,

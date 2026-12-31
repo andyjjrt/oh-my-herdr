@@ -285,6 +285,7 @@ describe('startLead (fake host)', () => {
       '--bg',
       '--outlive-parent',
       '--no-notify',
+      '--no-parent',
       '--cwd',
       '/wt/repo/20261227-feat',
       '--name',

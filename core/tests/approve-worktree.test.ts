@@ -685,7 +685,7 @@ describe('hc placement fallback (Herdr mobile where label)', () => {
         return undefined
       },
     })
-    const labels = await placement($, { cfg: { notify: false, panes: 'tab' }, root: '/repo', lead: 't1', maxPanes: 4 })
+    const labels = await placement($, { cfg: { notify: false, panes: 'tab', grid: false }, root: '/repo', lead: 't1', maxPanes: 4 })
     expect(labels).toEqual({ 'herdr.space': 'sp-matched', 'herdr.tab': tabId('/repo', 1) })
   })
 
@@ -698,7 +698,7 @@ describe('hc placement fallback (Herdr mobile where label)', () => {
         return undefined
       },
     })
-    const labels = await placement($, { cfg: { notify: false, panes: 'tab' }, root: '/repo', lead: 't1', maxPanes: 4 })
+    const labels = await placement($, { cfg: { notify: false, panes: 'tab', grid: false }, root: '/repo', lead: 't1', maxPanes: 4 })
     expect(labels).toEqual({ 'herdr.space': spaceId('/repo'), 'herdr.tab': tabId('/repo', 1) })
   })
 
@@ -706,7 +706,7 @@ describe('hc placement fallback (Herdr mobile where label)', () => {
     const $ = fakeHost({
       process: argv => (argv[0] === 'hc' && argv[1] === 'get' ? ok(JSON.stringify({ labels: {} })) : undefined),
     })
-    const labels = await placement($, { cfg: { notify: false, panes: 'tab' }, root: '/repo', lead: 't1', maxPanes: 4 })
+    const labels = await placement($, { cfg: { notify: false, panes: 'tab', grid: false }, root: '/repo', lead: 't1', maxPanes: 4 })
     expect(labels).toEqual({})
   })
 })

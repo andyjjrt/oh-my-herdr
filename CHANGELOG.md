@@ -4,6 +4,17 @@
 
 ### Fixed
 
+- **Next / previous agent in the Herdr app no longer jumps around omh terminals.** Leads, workers and
+  reviewers with a tab of their own were started as children of the lead's terminal, and the app steps
+  from the top of that chain ([herdr-app#1518](https://github.com/herdrdev/herdr-app/issues/1518)).
+  They now start without a parent, so the Agents list shows them on their own instead of under the
+  lead. With `hc.notify: true` or `hc.panes: "none"` they keep the parent. Terminals already running
+  are not changed.
+- **Even worker panes in the Herdr app.** The app halves a tab's last pane for each new worker, so four
+  came out 1/2, 1/4, 1/8 and 1/8 wide. omh now arranges them as a grid (4 → 2×2) by editing its own worker
+  tabs in the app's layout document; tabs you changed yourself are left alone. `"hc": { "grid": false }`
+  turns this off: a tab then takes two workers, side by side. Workers started at the same moment no longer
+  overfill a tab.
 - **`/omh review` reports its result.** The brief (or error) was added to the conversation without a
   turn, so the user saw only a "PR review ready" toast and had to ask. It now starts a turn and the
   lead replies with the brief, in Claude Code and opencode.

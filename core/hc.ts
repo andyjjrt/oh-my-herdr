@@ -7,6 +7,7 @@
 import type { HcConfig } from './config'
 import type { Engine, EnvName } from './host'
 import { HerdrError, inCheckout } from './herdr'
+import { gridReady } from './hc-grid'
 
 export const HC_PREFIX = 'hc:'
 
@@ -135,10 +136,14 @@ export type HcLaunch = {
 /** The `hc run` arguments for a worker (after `run`). Pure. */
 export function runArgs(l: HcLaunch, withName: boolean): string[] {
   const termName = `omh-${l.name}`.slice(0, 32)
+  // The Herdr app's next / previous agent steps from the top of the parent chain, so from a terminal with a
+  // tab of its own it would jump as if from the lead. A parent is only needed for hc's notes to it.
+  const orphan = l.labels['herdr.tab'] !== undefined && !l.notify
   return [
     '--bg',
     '--outlive-parent',
     ...(l.notify ? [] : ['--no-notify']),
+    ...(orphan ? ['--no-parent'] : []),
     '--cwd',
     l.cwd,
     ...(withName ? ['--name', termName] : []),
@@ -240,6 +245,21 @@ export async function hcTerminalsIn($: Engine, dir: string): Promise<string[]> {
   return addresses.filter((_, i) => all[i]!.state !== 'finished' && (inCheckout(rec(all[i]!.foreground).cwd, dir) || inCheckout(all[i]!.cwd, dir))).map(hcPane)
 }
 
+/**
+ * The most panes in one Herdr app tab omh does not arrange (hc-grid.ts). The app puts each new terminal of a tab to the right of the last one
+ * and gives it half of that one's width (1/2, 1/4, 1/8, 1/8), so only two come out even.
+ */
+export const APP_TAB_PANES = 2
+
+let placing: Promise<unknown> = Promise.resolve()
+
+/** Place and start one terminal at a time: two at once would both count the same tab as having room. */
+export function inPlacingOrder<T>(start: () => Promise<T>): Promise<T> {
+  const next = placing.then(start, start)
+  placing = next.catch(() => undefined)
+  return next
+}
+
 /** Where a new worker goes in the Herdr app: labels for an omh tab with room, or none. */
 export async function placement($: Engine, opts: { cfg: HcConfig; root: string; lead: string | null; maxPanes: number }): Promise<Record<string, string>> {
   if (opts.cfg.panes === 'none') return {}
@@ -252,7 +272,9 @@ export async function placement($: Engine, opts: { cfg: HcConfig; root: string; 
   }
   for (let n = 1; n < 100; n++) {
     const tab = tabId(opts.root, n)
-    if ((await hcCount($, { 'herdr.tab': tab }).catch(() => 0)) < Math.max(1, opts.maxPanes)) return { 'herdr.space': space, 'herdr.tab': tab }
+    const count = await hcCount($, { 'herdr.tab': tab }).catch(() => 0)
+    if (count >= Math.max(1, opts.maxPanes)) continue
+    if (count < APP_TAB_PANES || (opts.cfg.grid && (await gridReady($, tab, count)))) return { 'herdr.space': space, 'herdr.tab': tab }
   }
   return {}
 }
