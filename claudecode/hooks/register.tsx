@@ -5,7 +5,7 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import { approveRun, check, closeRun, closeTask, collect, dispatch, draftPlan, extendTask, finishRun, listRuns, parseApproveArgs, passGate, planFile, pollApprovals, quotaReport, recheckTask, spawn, status, teardown, writePlan, type Answer } from '../core/actions'
 import { cleanRun } from '../core/clean'
-import { reviewCommand } from '../core/review-run'
+import { reviewCommand, reviewTurnText } from '../core/review-run'
 import { parseDraftEdits } from '../core/plan'
 import { BOARD_ID, boardView } from './lib/board'
 import { bind, leadTurn, readEnv } from './lib/engine'
@@ -17,7 +17,7 @@ import type { Engine, Options } from '../core/host'
 import { subagentIdOf } from '../core/subagent'
 import { backgroundIdOf, leftoverShells, leftoverText, selfMatchingPgrep, selfMatchText, ShellLedger, wrapsCommand } from '../core/shells'
 import { ACTIVE } from '../core/settle'
-import { statusText, ulwPrompt } from '../core/text'
+import { handedOffText, statusText, ulwPrompt } from '../core/text'
 import { progressPanel, statusTail } from './lib/statusbar'
 import { compactCall, compactResult, OMH_TOOL, resultText } from './lib/toolrow'
 import { drawMarkdown, looksLikeMarkdown, splitCollected } from './lib/prismantis'
@@ -333,8 +333,9 @@ export const register: Register = (on, options) => {
             .catch((err): Answer => ({ ok: false, text: `approve failed: ${(err as Error).message}` }))
             .then(async res => {
               notify(res.text)
-              // A toast is gone in seconds: a failure (with where the worktree is and how to retry) stays in the conversation.
-              if (!res.ok) await host().session.append({ message: { type: 'user', content: [{ type: 'text', text: `[oh-my-herdr] ${res.text}` }] } })
+              // The model hears neither the toast nor the log: without this row it takes the run for not handed off.
+              const text = res.ok ? handedOffText(res.text) : `[oh-my-herdr] ${res.text}`
+              await host().session.append({ message: { type: 'user', content: [{ type: 'text', text }] } })
             })
             .catch(() => undefined)
         } else if (answer.ok && answer.wake !== undefined) {
@@ -353,10 +354,17 @@ export const register: Register = (on, options) => {
           void answer
             .background(notify)
             .catch((err): Answer => ({ ok: false, text: `review failed: ${(err as Error).message}` }))
-            .then(async res => {
+            .then(res => {
               notify(res.ok ? 'PR review ready' : res.text)
-              // Deliver the brief or failure into the session without starting a model turn or touching the wake queue.
-              await host().session.append({ message: { type: 'user', content: [{ type: 'text', text: `[oh-my-herdr] ${res.text}` }] } })
+              // An appended row is not shown to the user and waits for their next prompt: start a turn that answers with it.
+              const engine = host()
+              const text = reviewTurnText(res)
+              engine.clock.after(0, () => {
+                engine.prompt.submit({ text }).catch(async err => {
+                  $.ui.toast(`oh-my-herdr: could not report the PR review: ${(err as Error).message}`)
+                  await engine.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } }).catch(() => undefined)
+                })
+              })
             })
             .catch(() => undefined)
         }

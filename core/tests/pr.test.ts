@@ -611,6 +611,74 @@ describe('fetchPr: GitHub (gh), Azure DevOps (REST), and git-only fallback', () 
     expect($.calls.some(c => c[0] === 'curl')).toBe(false)
   })
 
+  describe('Azure DevOps credentials without a PAT', () => {
+    const pr = parsePrUrl('https://dev.azure.com/Org/Proj/_git/Repo/pullrequest/9')
+    if ('error' in pr) throw new Error(pr.error)
+    const JWT = 'eyJhbGciOi.eyJzdWIiOi.c2lnbmF0dXJl'
+    const body = ok(`${JSON.stringify({ title: 'T', description: 'why it changed' })}\n200`)
+    const isFill = (argv: readonly string[]) => argv.at(-2) === 'credential' && argv.at(-1) === 'fill'
+    const world = (o: { pat?: string; fill?: string; az?: string; curl?: (stdin: string) => ProcessRunResult }) => {
+      const auth: string[] = []
+      let fillInput = ''
+      const $ = fakeHost({
+        env: o.pat ? { AZURE_DEVOPS_EXT_PAT: o.pat } : {},
+        process: (argv, init) => {
+          if (isFill(argv)) {
+            fillInput = init?.stdin ?? ''
+            return o.fill === undefined ? fail('no helper', 128) : ok(o.fill)
+          }
+          if (argv[0] === 'az') return o.az === undefined ? fail('not logged in') : ok(`${o.az}\n`)
+          if (argv[0] === 'curl') {
+            auth.push(/Authorization: ([^"]*)/.exec(init?.stdin ?? '')?.[1] ?? '')
+            return o.curl?.(init?.stdin ?? '') ?? body
+          }
+          return undefined
+        },
+      })
+      return { $, auth, input: () => fillInput }
+    }
+    const basic = (s: string) => `Basic ${Buffer.from(s).toString('base64')}`
+
+    test("uses git's own credential, asked for this host and never prompting", async () => {
+      const w = world({ fill: 'protocol=https\nhost=dev.azure.com\nusername=me\npassword=git-secret\n' })
+      const r = await fetchPrMetadata(w.$, pr, '/repo')
+      expect(r.metadata?.description).toBe('why it changed')
+      expect(w.auth).toEqual([basic('me:git-secret')])
+      expect(w.input()).toBe('protocol=https\nhost=dev.azure.com\npath=Org/Proj/_git/Repo\n\n')
+      const call = w.$.calls.find(isFill)!
+      expect(call).toContain('GIT_TERMINAL_PROMPT=0')
+      expect(call).toContain('GCM_INTERACTIVE=never')
+      expect(JSON.stringify(w.$.calls)).not.toContain('git-secret')
+    })
+
+    test('an access token goes as Bearer, from git or az login', async () => {
+      const g = world({ fill: `protocol=https\nhost=dev.azure.com\nusername=me\npassword=${JWT}\n` })
+      expect((await fetchPrMetadata(g.$, pr)).metadata?.title).toBe('T')
+      expect(g.auth).toEqual([`Bearer ${JWT}`])
+      const a = world({ az: JWT })
+      expect((await fetchPrMetadata(a.$, pr)).metadata?.title).toBe('T')
+      expect(a.auth).toEqual([`Bearer ${JWT}`])
+    })
+
+    test('a refused PAT falls through to the next credential; a credential for another host is never sent', async () => {
+      const w = world({
+        pat: 'old',
+        fill: 'protocol=https\nhost=evil.example\nusername=me\npassword=other\n',
+        az: JWT,
+        curl: stdin => (stdin.includes('Basic') ? ok('no\n401') : body),
+      })
+      expect((await fetchPrMetadata(w.$, pr)).metadata?.title).toBe('T')
+      expect(w.auth).toEqual([basic(':old'), `Bearer ${JWT}`])
+    })
+
+    test('an access token echoed by curl is scrubbed from the reason', async () => {
+      const w = world({ az: JWT, curl: () => fail(`curl: (6) bad ${JWT}`, 6) })
+      const r = await fetchPrMetadata(w.$, pr)
+      expect(r.reason).toContain('REDACTED')
+      expect(r.reason).not.toContain(JWT)
+    })
+  })
+
   test('metadata failure modes (401, 203/HTML sign-in page, bad JSON, timeout) degrade cleanly to null', async () => {
     const pr = parsePrUrl('https://dev.azure.com/Org/Proj/_git/Repo/pullrequest/11')
     expect('error' in pr).toBe(false)

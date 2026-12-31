@@ -20,7 +20,7 @@ import { parseWorktreeList } from './worktree'
 import { mergeProbe, probe, providerOf, providersOf, quotaAllows, quotaFresh, type Provider } from './quota'
 import { ACTIVE, newWorker, type SettleEffect, type SettleEvent, step } from './settle'
 import { endStatusOf, isSubagentPane, isSubagentWorker, settleStatusOf, subagentIdOf, subagentScreen } from './subagent'
-import { alertText, blockedReportText, overtimeText, type ScoutRow, scoutsText, settleText } from './text'
+import { alertText, blockedReportText, overtimeText, type RunNote, type RunNotes, type ScoutRow, scoutsText, settleText } from './text'
 
 export function optionsOf(o: Readonly<Record<string, unknown>>): Options {
   const b = (k: string, d: boolean) => (typeof o[k] === 'boolean' ? (o[k] as boolean) : d)
@@ -844,6 +844,51 @@ async function runSummary($: Engine, p: Paths, id: string): Promise<OmhRunSummar
     return { id, goal: goalOf(await $.fs.read(p.draft(id)).catch(() => ''), id), done: 0, total: 0, state: finished ? 'finished' : 'draft', alerts: 0 }
   }
   return null
+}
+
+/**
+ * What the board cannot draw: this session's own run while it has no plan.json and, for a session bound to
+ * no run (a bound lead sees only its own), the open runs other sessions lead. A finished one is listed
+ * while its worktree is still there.
+ */
+export async function runNotes(): Promise<RunNotes> {
+  const $ = host()
+  const p = paths()
+  const now = await $.clock.now()
+  const mine = await openRun()
+  let own: RunNote | null = null
+  const others: RunNote[] = []
+  const entries = await $.fs.list(p.runs).catch(() => [])
+  for (const { name: id, kind } of entries) {
+    if (kind !== 'dir' || id === SCOUT_RUN || (await $.fs.exists(`${p.run(id)}/closed.json`))) continue
+    if (id !== mine && p.boundRun !== null) continue
+    const opening = rt.handingOff.has(id)
+    const lead = await readJson<LeadFile>($, `${p.run(id)}/lead.json`)
+    if (id !== mine && !lead?.pane && !opening) continue // nobody works it
+    if (id === mine && (await $.fs.exists(p.plan(id)))) continue // the board draws it
+    const s = await runSummary($, p, id)
+    if (s === null) continue
+    const root = lead?.root ?? null
+    if (id !== mine && s.state === 'finished' && (root === null || trimPath(root) === trimPath(p.root) || !(await $.fs.exists(root)))) continue
+    // A draft of this session's own run is newer than what its status file last said.
+    const state = id !== mine ? s.state : (await hasText($, p.draft(id))) ? 'draft' : 'approved'
+    const note: RunNote = {
+      id,
+      goal: s.goal,
+      state,
+      done: s.done,
+      total: s.total,
+      alerts: s.alerts ?? 0,
+      opening,
+      plan: p.planMd(id),
+      lead: lead?.pane ?? null,
+      live: lead?.pane ? await cachedLeadLive($, lead.pane, now) : null,
+      root,
+    }
+    if (id === mine) own = note
+    else others.push(note)
+  }
+  return { own, others: others.sort((a, b) => (a.id < b.id ? -1 : 1)) }
 }
 
 const trimPath = (s: string) => s.replace(/\/+$/, '') || '/'

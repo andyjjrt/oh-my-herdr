@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **`/omh review` reports its result.** The brief (or error) was added to the conversation without a
+  turn, so the user saw only a "PR review ready" toast and had to ask. It now starts a turn and the
+  lead replies with the brief, in Claude Code and opencode.
+- **Azure DevOps PR descriptions without a token.** When `AZURE_DEVOPS_EXT_PAT` is not set or is
+  refused, omh uses the credential git already has for that host, then an `az login` session, so the
+  PR title and description are reviewed instead of skipped. The credential goes only to the link's
+  host, over `curl`'s standard input, and nothing prompts.
+- **A run handed to a worktree lead no longer looks undispatched.** After `/omh approve` the
+  drafting session's model is told the run was handed off, and `omh_status` / `/omh status` in an
+  unbound session list the runs other sessions lead with their progress.
+- **`omh_status` between approval and `plan.json`** shows the run as approved with its `plan.md` and
+  the next step, instead of `No run in progress`. A new worktree lead's first approval no longer says
+  "approved again".
+
 ## 0.6.1 — 2026-12-27
 
 ### Added

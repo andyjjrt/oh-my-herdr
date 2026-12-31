@@ -305,7 +305,7 @@ describe('several sessions, one .omh', () => {
       const doneB = await as(sx, b, async () => pollApprovals())
       expect(doneB).toHaveLength(1)
       expect(doneB[0]).toMatchObject({ run: A })
-      expect(doneB[0]!.wake).toContain('approved again')
+      expect(doneB[0]!.wake).toContain(`You lead run ${A}`)
       expect(mem.get(`${OMH}/runs/${A}/plan.md`)).toContain('# A')
       expect(mem.has(`${OMH}/approvals/${A}`)).toBe(false)
       await as(sx, b, async () => expect(paths().boundRun).toBe(A))
@@ -353,7 +353,11 @@ describe('several sessions, one .omh', () => {
         // It does not follow current-run into A's run: no status, no plan view, no dispatch, no approve.
         expect(await openRun()).toBe(null)
         expect(await currentRun()).toBe(null)
-        expect((await status()).text).not.toContain(A)
+        // omh_status names A only as another session's run.
+        const [here, others] = (await status()).text.split('### Led by other sessions')
+        expect(here).toContain('No run in progress in this session')
+        expect(here).not.toContain(A)
+        expect(others).toContain(A)
         const d = await dispatch(dispatchT('T1'))
         expect(d.ok).toBe(false)
         expect(d.text).not.toContain('dispatched T1')

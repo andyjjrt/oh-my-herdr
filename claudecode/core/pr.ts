@@ -206,15 +206,14 @@ function base64Encode(text: string): string {
   return out
 }
 
-function scrubSecret(text: string, secret: string, b64Secret?: string): string {
+function scrubSecret(text: string, secret: string): string {
   let out = text
   if (secret) {
     out = out.split(secret).join('[REDACTED]')
     const encoded = encodeURIComponent(secret)
     if (encoded && encoded !== secret) out = out.split(encoded).join('[REDACTED]')
   }
-  if (b64Secret) out = out.split(b64Secret).join('[REDACTED]')
-  out = out.replace(/Authorization:\s*Basic\s+\S+/gi, 'Authorization: Basic [REDACTED]')
+  out = out.replace(/Authorization:\s*(Basic|Bearer)\s+\S+/gi, 'Authorization: $1 [REDACTED]')
   return out
 }
 
@@ -734,24 +733,107 @@ async function fetchGithubMetadata(
   }
 }
 
+type AdoCredential = {
+  /** Where it came from, for an error message. */
+  source: string
+  /** The Authorization header's value. */
+  auth: string
+  /** Every form of the secret to scrub from curl's output. */
+  secrets: string[]
+}
+
+/** The Azure DevOps resource id `az` issues tokens for (the same for every organization). */
+const ADO_RESOURCE = '499b84ac-1321-427f-aa17-267ca6975798'
+const JWT_RE = /^eyJ[\w-]+\.[\w-]+\.[\w-]+$/
+
+/** An Entra access token goes as Bearer; a PAT as the password of Basic. */
+function adoCredential(source: string, secret: string, username = ''): AdoCredential {
+  if (JWT_RE.test(secret)) return { source, auth: `Bearer ${secret}`, secrets: [secret] }
+  const b64 = base64Encode(`${username}:${secret}`)
+  return { source, auth: `Basic ${b64}`, secrets: [secret, b64] }
+}
+
+/** The credential git itself uses for the PR's host, from its credential helper. Never prompts. */
+async function gitCredential($: Engine, pr: AdoPrRef, root: string | undefined): Promise<AdoCredential | null> {
+  const path = pr.url.slice(`https://${pr.host}/`.length).replace(/\/pullrequest\/.*$/i, '')
+  const res = await $.process
+    .run(
+      [
+        'env',
+        'GIT_TERMINAL_PROMPT=0',
+        'GCM_INTERACTIVE=never',
+        'GIT_ASKPASS=',
+        'git',
+        ...(root !== undefined ? ['-C', root] : []),
+        '-c',
+        'credential.interactive=never',
+        'credential',
+        'fill',
+      ],
+      { stdin: `protocol=https\nhost=${pr.host}\npath=${path}\n\n`, timeoutMs: METADATA_TIMEOUT_MS },
+    )
+    .catch(() => null)
+  if (!res || res.exitCode !== 0) return null
+  const field = (name: string) => res.stdout.split(/\r?\n/).find(l => l.startsWith(`${name}=`))?.slice(name.length + 1) ?? ''
+  const password = field('password')
+  // A helper may answer for another host; its secret must not go to this one.
+  if (password === '' || field('host').toLowerCase() !== pr.host.toLowerCase()) return null
+  return adoCredential('the git credential helper', password, field('username'))
+}
+
+/** An access token from an `az login` session (Azure DevOps cloud only). */
+async function azCredential($: Engine, pr: AdoPrRef): Promise<AdoCredential | null> {
+  if (pr.service !== 'cloud') return null
+  const res = await $.process
+    .run(['az', 'account', 'get-access-token', '--resource', ADO_RESOURCE, '--query', 'accessToken', '--output', 'tsv'], { timeoutMs: METADATA_TIMEOUT_MS })
+    .catch(() => null)
+  const token = res?.exitCode === 0 ? res.stdout.trim() : ''
+  return JWT_RE.test(token) ? adoCredential('az login', token) : null
+}
+
+type AdoFetched = { metadata: PrMetadata; reason: null } | { metadata: null; reason: string; denied?: boolean }
+
+/** AZURE_DEVOPS_EXT_PAT, then git's own credential, then `az login`: the next one is tried when one is refused. */
 async function fetchAdoMetadata(
   $: Engine,
   pr: AdoPrRef,
+  root: string | undefined,
 ): Promise<{ metadata: PrMetadata; reason: null } | { metadata: null; reason: string }> {
-  const pat = await $.env.get('AZURE_DEVOPS_EXT_PAT')
-  if (!pat) {
-    return { metadata: null, reason: 'AZURE_DEVOPS_EXT_PAT is not set' }
+  const sources: Array<() => Promise<AdoCredential | null>> = [
+    async () => {
+      const pat = await $.env.get('AZURE_DEVOPS_EXT_PAT')
+      return pat ? adoCredential('AZURE_DEVOPS_EXT_PAT', pat) : null
+    },
+    () => gitCredential($, pr, root),
+    () => azCredential($, pr),
+  ]
+  const refused: string[] = []
+  for (const source of sources) {
+    const cred = await source()
+    if (cred === null) continue
+    const res = await requestAdoMetadata($, pr, cred)
+    if (res.metadata !== null) return res
+    if (!res.denied) return { metadata: null, reason: res.reason }
+    refused.push(res.reason)
   }
+  return {
+    metadata: null,
+    reason:
+      refused.length > 0
+        ? refused.join('; ')
+        : 'no Azure DevOps credential: AZURE_DEVOPS_EXT_PAT is not set, and neither the git credential helper nor `az login` has one',
+  }
+}
 
+async function requestAdoMetadata($: Engine, pr: AdoPrRef, cred: AdoCredential): Promise<AdoFetched> {
   const url = adoApiUrl(pr)
-  // Defense in depth: only ever transmit the PAT over HTTPS to the matched host.
+  // Defense in depth: only ever transmit the credential over HTTPS to the matched host.
   if (!url.startsWith(`https://${pr.host}/`)) {
     return { metadata: null, reason: 'refused to send Azure DevOps token to mismatched URL' }
   }
 
-  const b64 = base64Encode(`:${pat}`)
   // Pass Authorization only via curl's stdin config so the token never appears in argv or on disk.
-  const stdin = `header = "Authorization: Basic ${b64}"\nheader = "Accept: application/json"\n`
+  const stdin = `header = "Authorization: ${cred.auth}"\nheader = "Accept: application/json"\n`
   const res = await $.process
     .run(
       [
@@ -775,7 +857,7 @@ async function fetchAdoMetadata(
     )
     .catch(err => ({ exitCode: 127, stdout: '', stderr: (err as Error).message }))
 
-  const safeStderr = scrubSecret(res.stderr, pat, b64)
+  const safeStderr = cred.secrets.reduce((text, secret) => scrubSecret(text, secret), res.stderr)
 
   if (res.exitCode !== 0) {
     if (res.exitCode === 124 || res.exitCode === 28) {
@@ -794,12 +876,13 @@ async function fetchAdoMetadata(
   const httpCode = /^\d{3}$/.test(statusStr) ? Number(statusStr) : null
 
   if (httpCode === 401 || httpCode === 403) {
-    return { metadata: null, reason: `Azure DevOps API returned HTTP ${httpCode} (check AZURE_DEVOPS_EXT_PAT)` }
+    return { metadata: null, denied: true, reason: `Azure DevOps API returned HTTP ${httpCode} (check ${cred.source})` }
   }
   if (httpCode === 203 || (httpCode !== null && httpCode >= 300 && httpCode < 400)) {
     return {
       metadata: null,
-      reason: `Azure DevOps API returned HTTP ${httpCode} (sign-in redirect or invalid token)`,
+      denied: true,
+      reason: `Azure DevOps API returned HTTP ${httpCode} (sign-in redirect or invalid token from ${cred.source})`,
     }
   }
   if (httpCode !== null && httpCode !== 200) {
@@ -808,7 +891,7 @@ async function fetchAdoMetadata(
 
   const trimmedBody = body.trim()
   if (!trimmedBody || trimmedBody.startsWith('<')) {
-    return { metadata: null, reason: 'Azure DevOps API returned HTML instead of JSON (sign-in page?)' }
+    return { metadata: null, denied: true, reason: `Azure DevOps API returned HTML instead of JSON (sign-in page? check ${cred.source})` }
   }
 
   let parsed: unknown
@@ -854,14 +937,16 @@ async function fetchAdoMetadata(
 }
 
 /**
- * Fetch PR metadata via `gh` (GitHub/GHE) or `curl` + `AZURE_DEVOPS_EXT_PAT` (Azure DevOps).
+ * Fetch PR metadata via `gh` (GitHub/GHE) or `curl` (Azure DevOps: `AZURE_DEVOPS_EXT_PAT`, else the
+ * credential git or `az` already has). `root` is the checkout whose git config names the credential helper.
  * Callers must match `pr` against the local repo's remote before calling this.
  */
 export async function fetchPrMetadata(
   $: Engine,
   pr: PrRef,
+  root?: string,
 ): Promise<{ metadata: PrMetadata; reason: null } | { metadata: null; reason: string }> {
-  return pr.platform === 'github' ? fetchGithubMetadata($, pr) : fetchAdoMetadata($, pr)
+  return pr.platform === 'github' ? fetchGithubMetadata($, pr) : fetchAdoMetadata($, pr, root)
 }
 
 // ------------------------------------------------------------------ git fetch & commit resolution
@@ -966,7 +1051,7 @@ export async function fetchPr(
   if ('error' in matched) return matched
 
   const fetchTimeoutMs = opts.timeoutMs ?? GIT_FETCH_TIMEOUT_MS
-  const metaRes = await fetchPrMetadata($, pr)
+  const metaRes = await fetchPrMetadata($, pr, opts.root)
   const metadata = metaRes.metadata
   const metadataReason = metaRes.reason
 
@@ -1038,7 +1123,7 @@ export async function fetchPr(
     if (!headCommit) {
       const hint =
         metadata === null
-          ? ' (if the PR has merge conflicts or is closed, set AZURE_DEVOPS_EXT_PAT so omh can fall back to the source branch)'
+          ? ' (if the PR has merge conflicts or is closed, set AZURE_DEVOPS_EXT_PAT or run `az login` so omh can fall back to the source branch)'
           : ''
       return {
         error: `could not fetch Azure DevOps PR #${pr.number} from ${matched.remote}: ${mergeError ?? 'unable to resolve PR head commit'}${hint}`,

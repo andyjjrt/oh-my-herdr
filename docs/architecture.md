@@ -46,7 +46,7 @@ The codebase is organized into three parts:
 | `core/subagent.ts` | Subagent status mapping and report contract. |
 | `core/backend.ts` | Picks `herdr` vs `hc` for new pane workers and routes calls by pane ID. |
 | `core/worktree.ts` | Creates or reuses a run's linked git worktree (and a `/omh review` PR's detached commit worktree), checks uncommitted tracked changes, runs the optional setup command, and starts/waits for a new lead on `herdr` or `hc`. |
-| `core/pr.ts` | PR link parsing (GitHub / GitHub Enterprise, Azure DevOps cloud and Server), git remote matching against `origin` and `upstream`, git-based PR fetch into omh-owned refs, and optional metadata (`gh`, or `curl` with `AZURE_DEVOPS_EXT_PAT`). |
+| `core/pr.ts` | PR link parsing (GitHub / GitHub Enterprise, Azure DevOps cloud and Server), git remote matching against `origin` and `upstream`, git-based PR fetch into omh-owned refs, and optional metadata (`gh`; or `curl` with `AZURE_DEVOPS_EXT_PAT`, git's own credential or an `az login` token). |
 | `core/review.ts` | Deterministic half of `/omh review`: `.omh/review.md` parsing and path risk classification, reviewer JSON validation (stage 1, stage 2, red recheck), `file:line` citation verification, and one-page brief rendering. |
 | `core/review-run.ts` | `/omh review` orchestration: fetch PR, detached commit worktree, classify diff, isolated read-only reviewer terminals (stage 1 -> stage 2 -> red recheck), citation verification, and saved briefs under `.omh/reviews/`. |
 | `core/herdr.ts` · `core/hc.ts` | Wrappers for the `herdr` and `hc` CLIs (`hc:<address>` identifies `hc` workers). |
@@ -96,7 +96,7 @@ Key rules:
 4. Another live lead owns the run: with a non-empty `draft.md`, write `.omh/approvals/<run>` for that lead and start nothing; without a draft, refuse and name the lead.
 5. Otherwise: worktree handoff.
 
-The handoff does its fast checks synchronously, then answers `opening worktree for <run>...` plus a background function the host runs (Claude Code reports through `$.ui.toast` and log; opencode queues synthetic messages with `resume: false`):
+The handoff does its fast checks synchronously, then answers `opening worktree for <run>...` plus a background function the host runs (Claude Code reports through `$.ui.toast` and log, and appends the result to the conversation so the model knows the run is handed off; opencode queues synthetic messages with `resume: false`). Until the run has a `plan.json`, `omh_status` shows it as drafted or approved, and an unbound session's `omh_status` lists the runs other sessions lead:
 
 - **Fast checks:** run exists, not closed or finished; has `draft.md` or `plan.md` (an edited, unapproved `plan.md` with no draft is re-approved through the existing `approvePlan` path); no uncommitted changes in tracked files (lists up to 10, suggests committing or `/omh approve <run> here`); untracked files only add a note; an existing worktree for the run skips the dirty check.
 - **Launch lock:** an atomic `mkdir` at `runs/<run>/.launch.lock` (stale after 45 minutes, released in `finally`) stops two sessions or a double command from launching the same run twice; the second is told a worktree lead is already opening.

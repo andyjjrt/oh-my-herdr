@@ -1,6 +1,6 @@
 // What the lead reads: wake-up messages, the status summary, the /ulw opening prompt. Pure.
 
-import type { OmhDiagnosis, OmhRunView, OmhTaskStatus, OmhWaveView, OmhWorker } from './types'
+import type { OmhDiagnosis, OmhRunSummary, OmhRunView, OmhTaskStatus, OmhWaveView, OmhWorker } from './types'
 import { configHost, type ConfigHost } from './config'
 import { code, table } from './md'
 import { isSubagentWorker, subagentIdOf } from './subagent'
@@ -108,11 +108,64 @@ export function settleText(run: OmhRunView, wave: OmhWaveView, workers: Record<s
   ].join('\n')
 }
 
+/** A run with no waves to draw: this session's own before its plan.json, or one another session leads. */
+export type RunNote = {
+  id: string
+  goal: string
+  state: OmhRunSummary['state']
+  done: number
+  total: number
+  alerts: number
+  /** This session is opening the run's worktree lead right now. */
+  opening: boolean
+  /** plan.md, for this session's own approved run. */
+  plan: string
+  lead: string | null
+  live: boolean | null
+  root: string | null
+}
+
+export type RunNotes = { own: RunNote | null; others: readonly RunNote[] }
+
+const NO_NOTES: RunNotes = { own: null, others: [] }
+
+function ownNote(n: RunNote): string {
+  const head = `Run ${code(n.id)}: ${n.goal}`
+  if (n.opening) return `${head}\n\nApproved by the user: its worktree lead is being opened. That lead works it, not this session.`
+  if (n.state === 'draft') return `${head}\n\nDrafted, waiting for the user to approve it with /omh approve.`
+  return `${head}\n\nApproved, no waves yet: this session leads it. Derive them from ${n.plan} with omh_status action "plan", then dispatch the first wave.`
+}
+
+/** Runs handed to other sessions, so this one never takes them for not started. */
+function othersNote(others: readonly RunNote[]): string[] {
+  if (others.length === 0) return []
+  return [
+    '',
+    '### Led by other sessions',
+    '',
+    ...others.map(n => {
+      const state = n.opening
+        ? 'its worktree lead is being opened'
+        : `${n.state === 'approved' ? 'approved, waves not derived yet' : n.state}${n.total > 0 ? ` · ${n.done}/${n.total} accepted` : ''}${n.alerts > 0 ? ` · ⚠ ${n.alerts}` : ''}`
+      const lead = n.lead === null ? '' : ` · lead ${n.lead}${n.live === false && n.state !== 'finished' ? ' (gone)' : ''}`
+      return `- ${code(n.id)} ${n.goal} · ${state}${lead}${n.root === null ? '' : ` · ${code(n.root)}`}`
+    }),
+    '',
+    'These are already handed off: do not derive waves or dispatch for them here.',
+  ]
+}
+
+/** What the drafting session is told once its run has a lead of its own. */
+export function handedOffText(result: string): string {
+  return `[oh-my-herdr] ${result}\nThe user approved this run and that lead now works it: it is handed off and under way. Do not derive its waves, dispatch for it or ask for its approval here; omh_status shows how far it is.`
+}
+
 /** The full board, for the lead (omh_status show, after a compaction) and /omh status full. */
-export function statusText(run: OmhRunView | null, workers: Record<string, OmhWorker>): string {
+export function statusText(run: OmhRunView | null, workers: Record<string, OmhWorker>, notes: RunNotes = NO_NOTES): string {
   const out: string[] = []
   if (run === null) {
-    out.push('No run in progress. Start one with /ulw <goal>, or write a plan with omh_status action "plan".')
+    if (notes.own !== null) out.push(ownNote(notes.own))
+    else out.push(`No run in progress${notes.others.length > 0 ? ' in this session' : ''}. Start one with /ulw <goal>, or draft a plan with omh_status action "draft".`)
   } else {
     out.push(`Run ${code(run.id)}: ${run.goal}`, '', `dir ${code(run.dir)}`)
     for (const w of run.waves) {
@@ -127,6 +180,7 @@ export function statusText(run: OmhRunView | null, workers: Record<string, OmhWo
       )
     }
   }
+  out.push(...othersNote(notes.others))
   const ws = Object.values(workers)
   if (ws.length > 0) {
     out.push('', '### Workers', '')
@@ -145,10 +199,11 @@ export function statusText(run: OmhRunView | null, workers: Record<string, OmhWo
  * workers that are busy or in trouble. The full board (run dir, profiles, panes) is `/omh status full`
  * and what the lead reads.
  */
-export function statusBrief(run: OmhRunView | null, workers: Record<string, OmhWorker>): string {
+export function statusBrief(run: OmhRunView | null, workers: Record<string, OmhWorker>, notes: RunNotes = NO_NOTES): string {
   const out: string[] = []
   if (run === null) {
-    out.push('No run in progress. /ulw <goal> starts one.')
+    if (notes.own !== null) out.push(ownNote(notes.own))
+    else out.push(`No run in progress${notes.others.length > 0 ? ' in this session' : ''}. /ulw <goal> starts one.`)
   } else {
     const all = run.waves.flatMap(w => w.tasks)
     const closed = all.filter(t => t.status === 'verified' || t.status === 'abandoned').length
@@ -168,6 +223,7 @@ export function statusBrief(run: OmhRunView | null, workers: Record<string, OmhW
       }
     }
   }
+  out.push(...othersNote(notes.others))
   const ws = Object.values(workers)
   const shown = ws.filter(w => w.phase !== 'idle')
   const idle = ws.length - shown.length

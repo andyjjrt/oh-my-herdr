@@ -140,4 +140,18 @@ describe('commands', () => {
       await fake.close()
     }
   })
+
+  test('when the background review ends, its result resumes the session so the user is told', async () => {
+    const { fake } = await setup({ tools: false })
+    try {
+      const omh = fake.commands.find(command => command.name === 'omh')!
+      await omh.execute({ sessionID: 'ses_rev', prompt: { text: 'review https://github.com/a/b/pull/1' }, delivery: 'queue' })
+      const last = () => fake.synthetic.at(-1)!
+      for (let i = 0; i < 100 && !String(last()?.text).includes('/omh review failed'); i++) await new Promise(r => setTimeout(r, 10))
+      expect(last().text).toContain('/omh review failed')
+      expect(last().resume).toBeUndefined()
+    } finally {
+      await fake.close()
+    }
+  })
 })

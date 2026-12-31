@@ -16,8 +16,8 @@ is independent of `/ulw` runs; the result arrives in the session when it is read
 | `/omh review` | List this repository's saved reviews: PR, commit, status, and path. |
 
 The command answers at once (`reviewing <repo> #<n> in the background; I will report the brief when
-ready.`). The brief or error then arrives in the session as a message without starting a model turn,
-ending with the saved `brief.md` and `findings.md` paths (and the PR worktree's path).
+ready.`). When the review ends, omh starts a turn in the session (after the current one, if the lead is
+busy) and the lead replies with the brief, or with why it failed. The brief ends with the saved `brief.md` and `findings.md` paths (and the PR worktree's path).
 
 - **Same PR, same commit:** a completed brief saved for this exact head commit is shown again. A new
   push changes the commit and starts a new review folder.
@@ -169,20 +169,23 @@ files.
 | Platform | PR metadata | Credential |
 | --- | --- | --- |
 | GitHub / GitHub Enterprise | `gh pr view <n> --repo <host>/<owner>/<repo>` | a `gh` CLI installed and logged in for that host |
-| Azure DevOps | Azure DevOps REST API (`…/_apis/git/repositories/<repo>/pullrequests/<n>?api-version=7.1`) with `curl` | the `AZURE_DEVOPS_EXT_PAT` environment variable |
+| Azure DevOps | Azure DevOps REST API (`…/_apis/git/repositories/<repo>/pullrequests/<n>?api-version=7.1`) with `curl` | the first that works: the `AZURE_DEVOPS_EXT_PAT` environment variable, git's own credential for the link's host (`git credential fill`), an `az login` session (cloud only) |
 
 - **GitHub:** without `gh`, or when it is not authenticated for that host, metadata is unavailable
   and the brief notes the description is missing.
-- **Azure DevOps:** a read-only (Code: read) personal access token is enough. It is passed to `curl`
+- **Azure DevOps:** with an HTTPS remote whose credential git has stored, or after `az login`, nothing
+  needs setting up; with an SSH remote, use `az login` or the token. None of them ever opens a
+  prompt, and a credential refused by the server is followed by the next one. For the variable, a
+  read-only (Code: read) personal access token is enough. The credential is passed to `curl`
   on standard input (never in argv, files or error messages), sent over HTTPS only with no
   redirects and a 15-second limit, and removed from every reviewer terminal's environment. Restart
-  the lead after changing it. HTTP 401/403, or a 203/sign-in redirect, means the token is missing,
-  expired or lacks read access.
+  the lead after changing the variable. HTTP 401/403, or a 203/sign-in redirect, means the named
+  credential is expired or lacks read access.
 - **Without metadata**, the review still runs when git can fetch the PR's commits: Stage 2 is
   skipped and the brief carries `未取得 PR 描述，舉證與言行一致未檢查`. If the code cannot be fetched
   either, the review fails and says why.
-- **Azure DevOps fetch fallback:** without `AZURE_DEVOPS_EXT_PAT`, omh can only use the PR merge ref
-  (`refs/pull/<n>/merge`). Closed PRs and PRs with merge conflicts may not have it; set the token so
+- **Azure DevOps fetch fallback:** without PR metadata, omh can only use the PR merge ref
+  (`refs/pull/<n>/merge`). Closed PRs and PRs with merge conflicts may not have it; set the token or run `az login` so
   omh can read the source branch name and fetch the PR head directly.
 
 > **Not tested against a real Azure DevOps server yet.** Everything described for Azure DevOps
@@ -332,7 +335,7 @@ closed and the recheck terminal stays open.
 | `a review for <repo> #<n> (<sha>) is already running` | Another review of the same PR and commit is in progress. Wait for it (or read its terminal), then run again. |
 | `worktree.directory must be outside the repository …` | Reviewers may not read the main checkout, so the PR worktree cannot be inside it. Set `worktree.directory` to a folder outside. |
 | `PR belongs to <repo>, …` | The link is not this repository, or there is no `origin`/`upstream` remote. Run the command from a checkout of that repository. |
-| `could not fetch … PR #<n> …` | Git could not fetch the PR (credentials, remote, or the PR is closed). For Azure DevOps conflicts or closed PRs, set `AZURE_DEVOPS_EXT_PAT` so omh can fetch the source branch. |
-| Brief says `未取得 PR 描述…` | Metadata was not fetched: install and log in `gh` for GitHub, or set `AZURE_DEVOPS_EXT_PAT` for Azure DevOps (HTTP 401/403 or a sign-in redirect means the token is missing, expired or lacks read access). |
+| `could not fetch … PR #<n> …` | Git could not fetch the PR (credentials, remote, or the PR is closed). For Azure DevOps conflicts or closed PRs, set `AZURE_DEVOPS_EXT_PAT` or run `az login` so omh can fetch the source branch. |
+| Brief says `未取得 PR 描述…` | Metadata was not fetched: install and log in `gh` for GitHub, or run `az login` or set `AZURE_DEVOPS_EXT_PAT` for Azure DevOps; `未檢視範圍` in the brief gives the reason (HTTP 401/403 or a sign-in redirect means the token is missing, expired or lacks read access). |
 | Brief is headed `# PR 審查簡報（未驗證）` | Stage 1 reviewer output failed JSON validation twice; read `findings.md` and `raw-stage1.txt`, then re-run with `again`. |
 | Quota errors during the review | `reviewer <profile> … hit quota limit` / `ran out of quota`: routing checks quota before picking, but a provider can run out mid-review. Wait for the reset or add a profile to the `reviewer` category, then run `again`. |

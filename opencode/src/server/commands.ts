@@ -6,10 +6,10 @@ import { randomUUID } from 'node:crypto'
 
 import { type Answer, approveRun, check, closeRun, listRuns, parseApproveArgs, planFile, quotaReport, status, teardown } from '../../../core/actions'
 import { cleanRun } from '../../../core/clean'
-import { reviewCommand } from '../../../core/review-run'
+import { reviewCommand, reviewTurnText } from '../../../core/review-run'
 import { kindText, routedSubagents } from '../../../core/config'
 import { config } from '../../../core/runtime'
-import { ulwPrompt } from '../../../core/text'
+import { handedOffText, ulwPrompt } from '../../../core/text'
 import { ensureLead, claimLead, leadSession } from './lead'
 
 type CommandInvocationLike = {
@@ -99,7 +99,7 @@ export async function deliverOmh(ctx: CommandHost, sessionID: string, args: stri
   await ensureLead(sessionID)
   const words = args.trim().split(/\s+/).filter(Boolean)
   const sub = words[0] ?? 'status'
-  const sendNote = (msg: string, description = 'oh-my-herdr /omh approve') =>
+  const sendNote = (msg: string, description = 'oh-my-herdr /omh approve', turn = false) =>
     ctx.session
       .synthetic({
         sessionID,
@@ -108,7 +108,7 @@ export async function deliverOmh(ctx: CommandHost, sessionID: string, args: stri
         id: `msg_omh_omh_${randomUUID()}`,
         description,
         metadata: { source: 'oh-my-herdr', command: 'omh' },
-        resume: false,
+        ...(turn ? {} : { resume: false }),
       })
       .catch(err => console.error(`[oh-my-herdr] /omh approve notify failed: ${(err as Error).message}`))
 
@@ -121,7 +121,7 @@ export async function deliverOmh(ctx: CommandHost, sessionID: string, args: stri
       const opened = answer.background(msg => void sendNote(msg)).catch((err): Answer => ({ ok: false, text: `approve failed: ${(err as Error).message}` }))
       if (leadSession() === sessionID) await claimLead(sessionID)
       await sendNote(text, 'oh-my-herdr /omh')
-      void opened.then(res => sendNote(res.text))
+      void opened.then(res => sendNote(res.ok ? handedOffText(res.text) : res.text))
       return text
     }
     const wake = answer.ok && answer.wake !== undefined
@@ -147,7 +147,7 @@ export async function deliverOmh(ctx: CommandHost, sessionID: string, args: stri
         .background(msg => void sendNote(msg, 'oh-my-herdr /omh review'))
         .catch((err): Answer => ({ ok: false, text: `review failed: ${(err as Error).message}` }))
       await sendNote(text, 'oh-my-herdr /omh review')
-      void done.then(res => sendNote(res.text, 'oh-my-herdr /omh review'))
+      void done.then(res => sendNote(reviewTurnText(res), 'oh-my-herdr /omh review', true)) // a turn, so the user is told
       return text
     }
     await sendNote(text, 'oh-my-herdr /omh review')

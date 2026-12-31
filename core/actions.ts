@@ -42,6 +42,7 @@ import {
   recordHistory,
   refreshQuota,
   refreshRun,
+  runNotes,
   rt,
   setWorker,
   startWatcher,
@@ -1012,7 +1013,7 @@ export async function passGate(waveId: number, note: string | undefined): Promis
 /** The lead reads the full table; /omh status shows a person the brief one unless asked for full. */
 export async function status(form: 'full' | 'brief' = 'full'): Promise<Answer> {
   const view = await refreshRun()
-  return ok((form === 'brief' ? statusBrief : statusText)(view, await workers()))
+  return ok((form === 'brief' ? statusBrief : statusText)(view, await workers(), await runNotes()))
 }
 
 /** Close a scout: mark it collected (or abandoned, with a quality note) and close its worker's pane. */
@@ -1326,6 +1327,8 @@ async function approveHere(target: string | null, rawRunId: string | undefined, 
       )
     }
   }
+  // A worktree lead is bound from its start (OMH_RUN): its first approval is not an "again".
+  const before = target !== null && (await hasText($, p.approval(target)))
   const a = await approvePlan(target ?? rawRunId)
   if (!a.ok || a.run === undefined) return a
   const run = a.run
@@ -1336,7 +1339,8 @@ async function approveHere(target: string | null, rawRunId: string | undefined, 
     : `Derive the waves from ${a.file} with omh_status action "plan", then dispatch the first wave.`
   // The same session approving again (after editing plan.md) keeps its binding.
   if (p.boundRun === run) {
-    return { ok: true, text: a.text, wake: `plan.md of ${run} approved again. ${next}` }
+    const what = before ? `plan.md of ${run} approved again.` : `plan.md approved (/omh approve). You lead run ${run}, working in ${p.root}.`
+    return { ok: true, text: a.text, wake: `${what} ${next}` }
   }
   await bindRun(run, p.root)
   return {

@@ -1,4 +1,4 @@
-// GENERATED FILE - do not edit; bundled from /graph/core by bun scripts/sync.ts (sources e1287c0ce976d669)
+// GENERATED FILE - do not edit; bundled from /graph/core by bun scripts/sync.ts (sources 30b773b783312258)
 // graph/core/layout.ts
 function directDeps(order, deps) {
   const above = new Map;

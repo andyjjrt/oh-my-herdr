@@ -1026,6 +1026,8 @@ describe('worktree approve through the mod', () => {
     const dirs = new Set<string>()
     const toasts: string[] = []
     const logs: string[] = []
+    const appends: string[] = []
+    on('session.append', (_$: any, e: any, next: any) => (appends.push(String(e.message?.content?.[0]?.text ?? '')), next(e)))
     on('ui.toast', (_$: any, e: any) => (toasts.push(String(e.message ?? e.text ?? '')), { value: undefined }))
     on('ui.log', (_$: any, e: any) => (logs.push(String(e.message ?? e.text ?? '')), { value: undefined }))
     const md = '# Feature\n'
@@ -1102,5 +1104,12 @@ describe('worktree approve through the mod', () => {
     expect(toasts.some(t => t.includes(`approved ${RUN}`) && t.includes(`/wt/work/${RUN}`))).toBe(true)
     expect(await omh($, 'runs')).not.toMatch(/this session, bound/)
     expect(mem.has(`${OMH_DIR}/current-run`)).toBe(false)
+    // The model is told as well, and omh_status names the run and its lead.
+    for (let i = 0; i < 30 && appends.length === 0; i++) await new Promise(r => setTimeout(r, 10))
+    expect(appends.some(t => t.includes(`approved ${RUN}`) && t.includes('handed off'))).toBe(true)
+    const shown = await tool($, { action: 'show' })
+    expect(shown).toContain('Led by other sessions')
+    expect(shown).toContain(RUN)
+    expect(shown).toContain('lead hc:t55')
   })
 })

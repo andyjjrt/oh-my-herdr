@@ -2,7 +2,7 @@
 
 import { describe, expect, test } from 'bun:test'
 
-import { approveRun, closeRun, draftPlan, listRuns, parseApproveArgs, pollApprovals } from '../actions'
+import { approveRun, closeRun, draftPlan, listRuns, parseApproveArgs, pollApprovals, status } from '../actions'
 import { Paths } from '../files'
 import { placement, spaceId, tabId } from '../hc'
 import type { ProcessRunResult } from '../host'
@@ -157,7 +157,15 @@ describe('approveRun: 5 routing cases', () => {
       const res = await approveRun('r1')
       expect(res.ok).toBe(true)
       expect(res.background).toBeUndefined()
-      expect(res.wake).toContain('approved again')
+      // A worktree lead is bound from its start: the first approval is not an "again".
+      expect(res.wake).toContain('You lead run r1')
+      expect(res.wake).not.toContain('again')
+      // Approved but no plan.json yet: the lead must see its run, not "No run in progress".
+      const shown = (await status()).text
+      expect(shown).toContain('Approved, no waves yet')
+      expect(shown).toContain(`${w.omh}/runs/r1/plan.md`)
+      expect(shown).not.toContain('No run in progress')
+      expect((await approveRun('r1')).wake).toContain('approved again')
       expect(w.files.has(`${w.omh}/runs/r1/plan.md`)).toBe(true)
     } finally {
       w.restore()
