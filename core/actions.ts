@@ -52,6 +52,7 @@ import {
   workers,
 } from './runtime'
 import { handoffPrompt, statusBrief, statusText } from './text'
+import { markLead, readUsage, recordUsage, usageLine, usageTable } from './usage'
 import { ensureWorktree, existingWorktree, linkedWorktreeOf, mainCheckout, repoName, runSetup, sendLeadPrompt, startLead, trackedChanges, waitForLead } from './worktree'
 
 export type Answer = { ok: boolean; text: string }
@@ -595,6 +596,7 @@ export async function dispatch(a: DispatchArgs): Promise<Answer> {
       return fail(`prompt failed for '${worker.name}': ${(err as Error).message}${err instanceof HerdrError && err.code === 'agent_blocked' ? ` — it is waiting on a dialog; read it with \`${readCommand(worker)}\` and ask the user` : ''}`)
     }
   }
+  if (scout) await markLead('scout', null, { task: task.id, at: now })
   await refreshRun()
   return ok(
     [
@@ -744,6 +746,7 @@ export async function draftPlan(markdown: string, name?: string, edits?: DraftEd
   await refreshRun()
   const lines = markdown.trim().split('\n').length
   await logEvent('draft', run, { lines, digest: draftDigest(markdown) })
+  await markLead('draft', run)
   if (another) {
     return ok(
       `draft written for run ${run}: ${p.draft(run)} (${lines} lines). It is not approved yet. This session stays bound to ${p.boundRun}. Tell the user: \`/omh approve ${run}\` opens a worktree and a new lead for it (keeping this session on ${p.boundRun}). Then END YOUR TURN.`,
@@ -1013,14 +1016,19 @@ export async function passGate(waveId: number, note: string | undefined): Promis
   const gates = await readGates($, p, run)
   gates.add(waveId)
   await writeJson($, p.gates(run), { passed: [...gates].sort((x, y) => x - y), ...(note ? { notes: { [waveId]: note } } : {}) })
+  await markLead('gate', run, { wave: waveId })
   const after = await refreshRun()
-  return ok(after?.current == null ? `gate ${waveId} passed. Every wave is done: run the final acceptance check, report, and omh_teardown.` : `gate ${waveId} passed. Wave ${after.current} may start now.`)
+  const next = after?.current == null ? `gate ${waveId} passed. Every wave is done: run the final acceptance check, report, and omh_teardown.` : `gate ${waveId} passed. Wave ${after.current} may start now.`
+  const usage = await recordUsage(run)
+  return ok(usage === null ? next : `${next}\n${usageLine(usage, `wave ${waveId}`)}`)
 }
 
 /** The lead reads the full table; /omh status shows a person the brief one unless asked for full. */
 export async function status(form: 'full' | 'brief' = 'full'): Promise<Answer> {
   const view = await refreshRun()
-  return ok((form === 'brief' ? statusBrief : statusText)(view, await workers(), await runNotes()))
+  const text = (form === 'brief' ? statusBrief : statusText)(view, await workers(), await runNotes())
+  const usage = view === null ? null : await readUsage(view.id)
+  return ok(usage === null ? text : `${text}\n\n${form === 'brief' ? usageLine(usage) : usageTable(usage)}`)
 }
 
 /** Close a scout: mark it collected (or abandoned, with a quality note) and close its worker's pane. */
@@ -1340,6 +1348,7 @@ async function approveHere(target: string | null, rawRunId: string | undefined, 
   if (!a.ok || a.run === undefined) return a
   const run = a.run
   await logEvent('approved', run, { file: a.file, ...(force && { force: true }) })
+  await markLead('approved', run)
   // A plan.json that already exists means this is a re-approval: the waves are derived, so the lead carries on.
   const next = (await $.fs.exists(p.plan(run)))
     ? `plan.json already exists: continue the current wave (omh_status shows it); call omh_status action "plan" again only if the edit changed the tasks.`
@@ -1464,6 +1473,7 @@ export async function approveRun(runId?: string, optsOrForce: boolean | ApproveO
   const lock = await acquireLaunchLock($, lockDir, opts.lockStaleMs ?? LAUNCH_LOCK_STALE_MS)
   if (lock === null) return alreadyOpening(run)
   rt.handingOff.add(run)
+  await markLead('approved', run) // what this session spent on the plan; the new lead marks its own start
 
   const absOmh = p.omh.startsWith('/') ? p.omh : `${p.root.replace(/\/+$/, '')}/${p.omh}`
   const pollMs = Math.max(1, opts.pollMs ?? 1_000)
@@ -1689,7 +1699,9 @@ export async function finishRun(): Promise<Answer> {
   if (open.length > 0) return fail(`wave(s) ${open.map(w => w.id).join(', ')} of run ${run} have no passed gate yet: verify them and use omh_status action "gate" first`)
   await writeJson($, `${p.run(run)}/finished.json`, { at: await iso() })
   await logEvent('finished', run)
-  return ok(`run ${run} finished. The user closes it with /omh close (nothing is merged or removed).`)
+  await markLead('finished', run)
+  const usage = await recordUsage(run)
+  return ok(`run ${run} finished. The user closes it with /omh close (nothing is merged or removed).${usage === null ? '' : `\n${usageLine(usage)}`}`)
 }
 
 /**
@@ -1717,6 +1729,7 @@ export async function closeRun(runId?: string, force = false): Promise<Answer> {
   if (names.length > 0) lines.push((await teardown(names)).text)
   await writeJson($, `${p.run(run)}/closed.json`, { at: await iso(), forced: force })
   await logEvent('closed', run, { forced: force })
+  await recordUsage(run) // the last chance to count an unfinished run, before the agents delete their logs
   await remove($, p.runStatus(run)) // a closed run leaves the status summary
   if (p.boundRun === run) await unbindRun()
   else await refreshRun()

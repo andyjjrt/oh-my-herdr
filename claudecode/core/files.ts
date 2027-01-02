@@ -17,6 +17,8 @@
 //   .omh/runs/<run>/plan.approved      digest of the plan.md the user approved
 //   .omh/runs/<run>/plan.json          the plan (core/plan.ts)
 //   .omh/runs/<run>/gates.json         { "passed": [1, 2] }
+//   .omh/runs/<run>/usage.json         tokens per phase, worker task and model (core/usage.ts)
+//   .omh/lead-marks.jsonl              when a lead passed a milestone, and its transcript (core/usage.ts)
 //   .omh/runs/<run>/<task>/brief.md    what the worker was told
 //   .omh/runs/<run>/<task>/result.md   what the worker reported
 //   .omh/runs/<run>/<task>/dispatch.json  intent, category, rationale, profile, times, outcome
@@ -119,6 +121,14 @@ export class Paths {
   }
   gates(run: string) {
     return `${this.run(run)}/gates.json`
+  }
+  /** The run's token counts (RunUsage in core/usage.ts). */
+  usage(run: string) {
+    return `${this.run(run)}/usage.json`
+  }
+  /** Milestones of every lead in this project, one JSON object per line (LeadMark in core/usage.ts). */
+  get leadMarks() {
+    return `${this.omh}/lead-marks.jsonl`
   }
   task(run: string, task: string) {
     return `${this.run(run)}/${task}`

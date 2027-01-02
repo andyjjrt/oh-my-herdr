@@ -25,6 +25,14 @@
   decision counts and `[new]`; re-pasting an existing PR link points to `/omh review <number>`
   instead of printing the brief.
 
+- **Token counts per run.** When a gate passes and when a run is finished or closed, omh counts the
+  tokens its lead and workers used, from the agents' own session logs, and keeps them in
+  `runs/<run>/usage.json` by phase (planning, each wave, finish), task and model. The gate and finish
+  answers give a line, `omh_status` and `/omh status full` the whole table. Claude Code, senpi, pi and
+  agy workers are counted, and a Claude Code lead (an estimate, split by time); whatever cannot be
+  counted, such as opencode sessions, is listed as unknown, never as 0. Runs started before this
+  version show their workers only.
+
 ### Fixed
 
 - **Next / previous agent in the Herdr app no longer jumps around omh terminals.** Leads, workers and

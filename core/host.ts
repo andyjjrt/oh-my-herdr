@@ -177,6 +177,8 @@ export type Engine = {
     messages: () => Promise<SessionMessage[]>
     /** Whether the lead is in the middle of its own turn, so a wake-up would only wait in a queue. Absent: not known. */
     busy?: () => Promise<boolean>
+    /** The lead's own transcript file, for counting its tokens. Absent or null: not known. */
+    log?: () => Promise<string | null>
   }
   state: {
     run: Cell<OmhRunView | null>

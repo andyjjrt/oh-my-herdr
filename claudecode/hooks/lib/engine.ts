@@ -110,6 +110,7 @@ export function bind($: EngineInterface, env: Partial<Record<EnvName, string>>, 
         const status = (await $.session.info()).state?.status
         return status === 'busy' || status === 'waiting'
       },
+      log: async () => (await $.session.info()).transcriptPath || null,
     },
     state: {
       run: { get: () => read($, RUN), set: fn => update($, RUN, fn) },

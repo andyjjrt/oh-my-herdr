@@ -195,6 +195,7 @@ Overtime is not a phase. It is an attention alert layered on `dispatched` and `r
 ├── status.json                  summary for custom status lines (current run + `runs` + `overview`)
 ├── tab.json                     omh-workers tabs for an unbound session
 ├── events.jsonl                 append-only lifecycle log (one JSON object per line)
+├── lead-marks.jsonl             when each lead passed a milestone, and its transcript file (for token counts)
 ├── approvals/<run>              drop file containing a draft digest to approve externally
 ├── agents/<worker>.json         worker state: pane or agent:<id>, profile, current task
 ├── reviews/<id>/                /omh review output: brief.md, findings.md, homework.md, findings.json, state.json, stage*.json (kept; independent of runs)
@@ -208,10 +209,15 @@ Overtime is not a phase. It is an attention alert layered on `dispatched` and `r
     │   ├── plan.md · plan.approved  approved plan and its digest
     │   ├── plan.v<n>.md             previous approved plans after a replan
     │   ├── plan.json · gates.json
+    │   ├── usage.json               tokens by phase, lead / worker task and model
     │   └── <task>/brief.md · result.md · dispatch.json · verified.json | abandoned.json
     └── _scout/<scout>/          read-only scouts (same task files + collected.json)
 ```
 
 - **`events.jsonl`:** Each line has `{ at, run, event, session, … }` with events `draft`, `approved`, `bound`, `unbound`, `wave_settled`, `alert`, `blocked_report`, `blocked_check`, `finished`, `closed`, and `approval_rejected`. An overtime reminder is an `alert` event with the `overtime` verdict. A `blocked_check` event holds `worker`, `task`, `check` (0 = first judgement), `result` (`held`, `raised`, `recovered`, or `error`), and the `probability`, or the `reason` when there is none (a failed request, `recheck-limit`, `check-disabled`; `recovered` has neither); it never holds screen text.
 - **Quality history:** Every verified or abandoned task also appends one line (intent, profile, duration, outcome, and the lead's quality note) to `~/.local/state/oh-my-herdr/history.jsonl`.
+- **Tokens:** `usage.json` is counted again from the agents' own session logs each time a gate passes and when the run is finished or closed (`core/usage.ts`, `scripts/omh-usage.py`, which only reads). `omh_status` shows it, and the gate and finish answers give one line.
+  - *Workers:* a log is matched by the prompt omh sent, which names the brief, so re-dispatches, reused workers and a Claude worker's own subagents are all covered. Claude Code, senpi, pi and agy logs are read; opencode workers are not, and count as unknown.
+  - *Lead:* only a Claude Code lead. Its tokens, its own subagents' included, go to the milestone they led up to (draft and approval: `planning`; gate n: `wave n`; finish: `finish`). This is an estimate: other talk in the same session is counted too, and the reply after `finish` is not.
+  - *Not known is never 0:* `unknown` lists tasks, attempts or a lead that could not be counted. Agents delete old logs, so a count once made is kept. `/omh review` sessions are not counted.
 - **PR reviews:** `.omh/reviews/<id>/` holds what `/omh review <PR link>` produced (`brief.md`, `findings.md`, `findings.json` including the reviewer's `lean` on each decision, `homework.md` when there is homework, `reply-previous.md` when a reply draft was set aside for a re-run, `state.json`, `stage1.json`, `stage2.json`, `recheck.json` and raw outputs). It is keyed by platform, repository, PR number and head commit, separate from `runs/`, and listed by `/omh review` (unread ones `[new]`). A finished review shows a one-line notice and adds its PR number to the host's unread-review state cell (`state.reviews`), drawn as `✉ #42` in the status surface; opening the discussion (`/omh review <number|id>`) records `openedAt` and clears it. The detached PR worktree lives under `worktree.directory` (`<directory>/<repo>/<id>`), beside the `in-<id>` (prompts, diff, `plans/` with copies of the newest approved plans, and `talk/` for the discussion) and `out-<id>` (reviewer JSON and the discussion's `reply.md`) folders, and is kept until the user removes it with `git worktree remove`. Reviews and the discussion are read-only, start in the main checkout, and never touch run state; the optional `.omh/review.md` project rules are read from the main checkout only. See [review.md](review.md).
