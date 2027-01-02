@@ -17,7 +17,8 @@ in sibling repos under `../` and stay independent:
 | the document store: storage, REST, MCP, auth, events, `spool-client` | `../spool` |
 | something weftline's core or plugin protocol does not offer (hooks, triggers, tool binding, …) | `../weftline` |
 | the weftline ↔ omh integration: the spool directory protocol (`bridge/PROTOCOL.md`), `omh-bridge`, the scribe / trigger weftline plugins | `bridge/` |
-| orchestration itself, or the generic `.omh/` contract | here, outside `bridge/` |
+| measuring whether omh is worth its cost: tasks, graders, harness, cost ledger | `bench/` |
+| orchestration itself, or the generic `.omh/` contract | here, outside `bridge/` and `bench/` |
 
 - **Decide where a change belongs before you edit.** Implement it in that place, and don't add a
   workaround in omh for something another project should provide. When a request mixes concerns, do
@@ -30,6 +31,9 @@ in sibling repos under `../` and stay independent:
   tags, never on the plugin's own tags. `bridge/` uses omh only through the `.omh/` contract: never through `core/` code or
   other `.omh/` files. It is its own Rust / Python project with its own README and checks
   (below).
+- **`bench/` is optional and one-way.** It may run omh and read `.omh/`, but nothing outside it
+  imports, builds, tests or ships it. Agents under test never run inside this repository, and never
+  see a `grading.md`.
 - **No dependencies on sibling repos.** Outside `bridge/`: no imports, packages, path or git
   dependencies, build steps, tests, docs or config keys that need or name spool or weftline.
   `bridge/` may depend on them (path dependencies on `../../spool`, `../../weftline`).
@@ -62,6 +66,8 @@ in sibling repos under `../` and stay independent:
 - `docs/` — user docs; `CHANGELOG.md` — release notes.
 - `bridge/` — optional weftline ↔ omh integration over spool (Rust daemon `daemon/`, weftline
   plugins `weftline/`, `PROTOCOL.md`). Not part of the plugin; see `bridge/README.md`.
+- `bench/` — the experiment comparing omh with a single agent (design in `bench/README.md`). Not part
+  of the plugin.
 
 ## Checks
 
