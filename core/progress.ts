@@ -2,7 +2,7 @@
 // in its status line or panel — and each maps the tones to its own colours. Pure.
 
 import { runProgress } from './plan'
-import type { OmhOverview, OmhQuota, OmhRunView, OmhTaskStatus } from './types'
+import type { OmhOverview, OmhQuota, OmhRunView, OmhTaskStatus, OmhUnreadReview } from './types'
 
 export type Tone = 'base' | 'muted' | 'accent' | 'warning' | 'error' | 'success' | 'info'
 export type Segment = { text: string; tone: Tone; bold?: boolean }
@@ -87,5 +87,25 @@ export function overviewSegments(overview: OmhOverview | null): Segment[] | null
 
 export function overviewLine(overview: OmhOverview | null): string | null {
   const segs = overviewSegments(overview)
+  return segs === null ? null : segs.map(s => s.text).join('')
+}
+
+/**
+ * Unread finished-review mark: `✉ #42` for one, `✉ #42 #43` for two or three (repeated numbers
+ * shown once), `✉ 4` for four or more; null when there is none.
+ */
+export function reviewSegments(list: OmhUnreadReview[] | null | undefined): Segment[] | null {
+  if (!Array.isArray(list) || list.length === 0) return null
+  const numbers: number[] = []
+  for (const review of list) {
+    if (review && typeof review.number === 'number' && !numbers.includes(review.number)) numbers.push(review.number)
+  }
+  if (numbers.length === 0) return null
+  const text = numbers.length <= 3 ? `✉ ${numbers.map(n => `#${n}`).join(' ')}` : `✉ ${numbers.length}`
+  return [{ text, tone: 'accent' }]
+}
+
+export function reviewLine(list: OmhUnreadReview[] | null | undefined): string | null {
+  const segs = reviewSegments(list)
   return segs === null ? null : segs.map(s => s.text).join('')
 }

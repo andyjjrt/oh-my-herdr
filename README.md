@@ -96,7 +96,7 @@ senpi                            # then run /login → OpenCode Go
 | `/omh status` | Show a quick summary of the current run (`/omh status full` lists every task and worker) |
 | `/omh plan` | Toggle a side-by-side preview of the current plan next to the lead |
 | `/omh approve [run] [here] [force]` | Approve the draft and hand the run to a new lead in its own git worktree (`here` approves in this session; `force` takes over a run and implies `here`) |
-| `/omh review <PR link> [again]` | Review a GitHub or Azure DevOps PR of this repo in the background and get a one-page decision brief (`again` re-runs; bare `/omh review` lists saved reviews) |
+| `/omh review [<PR link> \| <number>] [again]` | Review a GitHub or Azure DevOps PR of this repo in the background: a one-line notice and `✉ #42` status mark lead to a one-page brief of decisions for you and copyable homework for the author; `/omh review <number>` (or a full review id) opens a separate read-only discussion and drafts your reply (bare `/omh review` lists saved reviews; `again` re-runs) |
 | `/omh runs` | List every run with its state, lead, and checkout |
 | `/omh close [run] [force]` | Close a run, tear down its workers, and print its worktree path and branch (`force` closes an unfinished run) |
 | `/omh clean [run]` | Remove a closed run's worktree: closes its lead and deletes the worktree and its merged branch (bare `/omh clean` lists what is left) |
@@ -129,7 +129,7 @@ All commands work in both Claude Code and opencode. In opencode's TUI, read-only
 | --- | --- |
 | [Configuration](docs/configuration.md) | Profiles, task categories, panes vs. subagents, worker tabs, `herdr` vs. `hc`, and plugin options |
 | [opencode](docs/opencode.md) | Using `oh-my-herdr` with opencode, TUI behavior, and opt-in child sessions (`oc-subagent`) |
-| [PR review](docs/review.md) | `/omh review <PR link>`: the one-page decision brief, `.omh/review.md` project rules, access and safety |
+| [PR review](docs/review.md) | `/omh review`: decisions needing your judgement, author homework, the read-only discussion and reply draft, `.omh/review.md` project rules, access and safety |
 | [Quota](docs/quota.md) | How subscription quotas are checked and how to add your own provider script |
 | [Status line](docs/status-line.md) | Customizing progress display and integrating with your own Claude Code status line |
 | [Architecture](docs/architecture.md) | How the shared core, host adapters, worker state machine, guards, and `.omh/` files work |

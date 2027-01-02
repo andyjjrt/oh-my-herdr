@@ -5,7 +5,10 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import { approveRun, check, closeRun, closeTask, collect, dispatch, draftPlan, extendTask, finishRun, listRuns, parseApproveArgs, passGate, planFile, pollApprovals, quotaReport, recheckTask, spawn, status, teardown, writePlan, type Answer } from '../core/actions'
 import { cleanRun } from '../core/clean'
-import { reviewCommand, reviewTurnText } from '../core/review-run'
+import { notify as herdrNotify } from '../core/herdr'
+import { sanitizeInline } from '../core/review'
+import { refreshUnreadReviews, reviewNotice, type ReviewAnswer } from '../core/review-run'
+import { reviewCommand } from '../core/review-talk'
 import { parseDraftEdits } from '../core/plan'
 import { BOARD_ID, boardView } from './lib/board'
 import { bind, leadTurn, readEnv } from './lib/engine'
@@ -244,13 +247,14 @@ export const register: Register = (on, options) => {
     await Promise.all([
       ...TOOLS.map(t => $.tool.register({ name: t.name, description: t.description, inputSchema: t.inputSchema as unknown as Record<string, unknown>, isDeferred: false }).catch(() => undefined)),
       $.command.register({ name: 'ulw', description: 'oh-my-herdr: ultrawork — plan, fan out to worker agents, verify', argumentHint: '<goal>' }).catch(() => undefined),
-      $.command.register({ name: 'omh', description: 'oh-my-herdr: status | plan | approve | review | runs | close | clean | quota | check | board | teardown', argumentHint: 'status [full]|plan|approve [run] [here] [force]|review [<url> [again]]|runs|close [run] [force]|clean [run]|quota|check|board|teardown', immediate: true }).catch(() => undefined),
+      $.command.register({ name: 'omh', description: 'oh-my-herdr: status | plan | approve | review | runs | close | clean | quota | check | board | teardown', argumentHint: 'status [full]|plan|approve [run] [here] [force]|review [<url|number> [again]]|runs|close [run] [force]|clean [run]|quota|check|board|teardown', immediate: true }).catch(() => undefined),
     ])
     // Reattaching watchers reads herdr and the disk: keep it out of the session's start.
     engine.clock.after(0, () => {
       void (async () => {
         await reconcile()
         await refreshRun()
+        await refreshUnreadReviews()
         await flushWake()
         await refreshQuota()
       })().catch(err => engine.ui.log(`oh-my-herdr: start failed: ${(err as Error).message}`))
@@ -264,6 +268,7 @@ export const register: Register = (on, options) => {
           if (d.wake !== undefined) wakeLead($, engine, d.wake)
         }
         await refreshOverview() // the status line reads its atom, so a change redraws it
+        await refreshUnreadReviews() // another session may have finished or opened one
       })().catch(() => undefined)
     })
     engine.clock.every(120_000, () => {
@@ -347,24 +352,29 @@ export const register: Register = (on, options) => {
       case 'review': {
         const answer = await reviewCommand(e.args.trim().split(/\s+/).slice(1))
         if (answer.background) {
-          const notify = (msg: string) => {
-            $.ui.toast(msg.split('\n')[0] ?? msg)
+          const isReview = answer.kind === 'review'
+          const progress = (msg: string) => {
+            const first = sanitizeInline(msg.split('\n')[0] ?? msg, 140)
+            if (first) $.ui.toast(first)
             $.ui.log(`oh-my-herdr: ${msg}`)
           }
           void answer
-            .background(notify)
-            .catch((err): Answer => ({ ok: false, text: `review failed: ${(err as Error).message}` }))
-            .then(res => {
-              notify(res.ok ? 'PR review ready' : res.text)
-              // An appended row is not shown to the user and waits for their next prompt: start a turn that answers with it.
-              const engine = host()
-              const text = reviewTurnText(res)
-              engine.clock.after(0, () => {
-                engine.prompt.submit({ text }).catch(async err => {
-                  $.ui.toast(`oh-my-herdr: could not report the PR review: ${(err as Error).message}`)
-                  await engine.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } }).catch(() => undefined)
-                })
-              })
+            .background(progress)
+            .catch((err): ReviewAnswer => ({ ok: false, text: `review failed: ${(err as Error).message}` }))
+            .then(async res => {
+              if (isReview) {
+                const line = reviewNotice(res)
+                $.ui.toast(line)
+                $.ui.log(`oh-my-herdr: ${res.ok ? line : res.text}`)
+                const engine = host()
+                if (engine.options.notifyHuman) {
+                  await herdrNotify(engine, 'oh-my-herdr', line, res.ok ? 'done' : 'request').catch(() => undefined)
+                }
+              } else {
+                const first = sanitizeInline(res.text.split('\n')[0] ?? res.text, 140)
+                if (first) $.ui.toast(first)
+                $.ui.log(`oh-my-herdr: ${res.text}`)
+              }
             })
             .catch(() => undefined)
         }
@@ -399,7 +409,7 @@ export const register: Register = (on, options) => {
         return { text: r.isPlaced ? 'board opened' : `board will show when there is room${'reason' in r && r.reason ? ` (${r.reason})` : ''}` }
       }
       default:
-        return { text: 'usage: /omh status [full] | plan | approve [run] [here] [force] | review [<url> [again]] | runs | close [run] [force] | clean [run] | quota | check | board | teardown' }
+        return { text: 'usage: /omh status [full] | plan | approve [run] [here] [force] | review [<url|number> [again]] | runs | close [run] [force] | clean [run] | quota | check | board | teardown' }
     }
   }).catch(() => ({ text: 'oh-my-herdr: the command failed; see the debug log' }))
 

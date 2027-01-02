@@ -8,7 +8,7 @@
 // The Claude Code binding is claudecode/hooks/lib/engine.ts. A host supplies its own binding, then
 // installs it as `rt.$`; core/runtime.ts and the rest of core use only these members.
 
-import type { OmhBoundRun, OmhOverview, OmhQuota, OmhRunView, OmhWake, OmhWorker } from './types'
+import type { OmhBoundRun, OmhOverview, OmhQuota, OmhRunView, OmhUnreadReview, OmhWake, OmhWorker } from './types'
 
 /** Where the run's progress shows (`display`). */
 export type Display = 'statusline' | 'panel' | 'off'
@@ -188,6 +188,8 @@ export type Engine = {
     quota: Cell<Record<string, OmhQuota>>
     /** Optional: the worktree overview, for a host that redraws when a cell changes. */
     overview?: Cell<OmhOverview | null>
+    /** Optional: finished PR reviews not opened yet, for a host that redraws when a cell changes. */
+    reviews?: Cell<OmhUnreadReview[]>
     continueCount: Cell<number>
     wake: Cell<OmhWake>
     /** The run this session follows. `{ run: null }` is an explicit unbind. */

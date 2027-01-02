@@ -3,12 +3,12 @@
 // tones to theme colours. The progress line is shared with Claude Code (core/progress.ts); the
 // board mirrors claudecode/hooks/lib/board.tsx.
 
-import { overviewSegments, progressSegments, type Segment, type Tone } from '../../../core/progress'
+import { overviewSegments, progressSegments, reviewSegments, type Segment, type Tone } from '../../../core/progress'
 import { isSubagentWorker } from '../../../core/subagent'
 import type { OmhOverview, OmhQuota, OmhRunView, OmhTaskStatus, OmhWorker } from '../../../core/types'
 import type { Snapshot } from '../rpc/protocol'
 
-export { progressBar, shortRun, quotaHint, overviewSegments, overviewLine, type Tone, type Segment } from '../../../core/progress'
+export { progressBar, shortRun, quotaHint, overviewSegments, overviewLine, reviewSegments, reviewLine, type Tone, type Segment } from '../../../core/progress'
 
 export type OverviewSnapshot = Snapshot & { overview?: OmhOverview | null }
 
@@ -20,7 +20,11 @@ export type OverviewSnapshot = Snapshot & { overview?: OmhOverview | null }
  */
 export function statusSegments(snap: OverviewSnapshot | null): Segment[] | null {
   if (snap === null || !snap.active) return null
-  return progressSegments(snap.run, snap.quota) ?? overviewSegments(snap.overview ?? null)
+  const base = progressSegments(snap.run, snap.quota) ?? overviewSegments(snap.overview ?? null)
+  const mark = reviewSegments(snap.reviews ?? [])
+  if (mark === null) return base
+  if (base === null) return [{ text: 'omh ', tone: 'accent', bold: true }, ...mark]
+  return [...base, { text: ' · ', tone: 'muted' }, ...mark]
 }
 
 export function statusLine(snap: OverviewSnapshot | null): string | null {

@@ -9,6 +9,7 @@ import type { Engine, EnvName, Options, Timer } from '../../../core/host'
 import { Paths } from '../../../core/files'
 import { config, dropLostBinding, flushWake, otherLiveLead, readLead, reconcile, refreshOverview, refreshQuota, refreshRun, rt, stopWatcher, writeLeadFile } from '../../../core/runtime'
 import { pollApprovals } from '../../../core/actions'
+import { refreshUnreadReviews } from '../../../core/review-run'
 import { promptOwnTerminal } from '../../../core/worktree'
 import { optionsOf } from '../../../core/runtime'
 import { installCommands, type CommandHost } from './commands'
@@ -145,6 +146,7 @@ async function startTimers(context: ServerContext, engine: Engine): Promise<Time
       void (async () => {
         await reconcile()
         await refreshRun()
+        await refreshUnreadReviews()
         if (rt.$?.lead.session) await flushWake()
         await refreshQuota()
       })().catch(err => logFailure(engine, 'start failed', err))
@@ -163,6 +165,7 @@ async function startTimers(context: ServerContext, engine: Engine): Promise<Time
           else await promptOwnTerminal(engine, drop.wake).catch(err => logFailure(engine, 'could not wake the new lead', err))
         }
         await refreshOverview()
+        await refreshUnreadReviews()
       })().catch(() => undefined)
     }),
   )

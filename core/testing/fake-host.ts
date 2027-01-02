@@ -20,7 +20,7 @@ import type {
   SubagentCapability,
   Timer,
 } from '../host'
-import type { OmhBoundRun, OmhQuota, OmhRunView, OmhWake, OmhWorker } from '../types'
+import type { OmhBoundRun, OmhQuota, OmhRunView, OmhUnreadReview, OmhWake, OmhWorker } from '../types'
 
 export type FakeProcess = (
   argv: readonly string[],
@@ -50,6 +50,7 @@ export type FakeHostOptions = {
     run?: OmhRunView | null
     workers?: Record<string, OmhWorker>
     quota?: Record<string, OmhQuota>
+    reviews?: OmhUnreadReview[]
     continueCount?: number
     wake?: OmhWake
     bound?: OmhBoundRun | { run: null } | null
@@ -228,6 +229,7 @@ export function fakeHost(options: FakeHostOptions = {}): FakeHost {
       run: fakeCell(options.state?.run ?? null),
       workers: fakeCell(options.state?.workers ?? {}),
       quota: fakeCell(options.state?.quota ?? {}),
+      reviews: fakeCell(options.state?.reviews ?? []),
       continueCount: fakeCell(options.state?.continueCount ?? 0),
       wake: fakeCell(options.state?.wake ?? { sections: [], settleKey: '' }),
       bound: fakeCell(options.state?.bound ?? null),

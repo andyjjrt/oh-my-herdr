@@ -36,7 +36,8 @@ export async function runOmh(api: OmhApi, input: string | undefined, sessionID: 
   try {
     const out = await api.command({ args, ...(sessionID ? { sessionID } : {}) })
     if (out.ok && out.open !== undefined) return { kind: 'panel', name: PANEL[out.open] }
-    if (out.ok && (MUTATING as readonly string[]).includes(out.sub)) {
+    const isReviewList = out.sub === 'review' && args.split(/\s+/).filter(Boolean).length <= 1
+    if (out.ok && (MUTATING as readonly string[]).includes(out.sub) && !isReviewList) {
       const first = out.text.split('\n').find(l => l.trim() !== '')?.trim() ?? 'done'
       return { kind: 'toast', title: `/omh ${out.sub}`, text: first }
     }

@@ -104,9 +104,15 @@ describe('TUI /omh over RPC', () => {
       expect(fake.synthetic[0].sessionID).toBe('ses_1')
 
       const review = await runOmh(api, 'review', 'ses_1')
-      expect(review).toMatchObject({ kind: 'toast', title: '/omh review' })
+      expect(review).toMatchObject({ kind: 'text', title: '/omh review', ok: true })
+      expect((review as any).text).toContain('no PR reviews yet')
       expect(fake.synthetic).toHaveLength(2)
       expect(fake.synthetic[1].resume).toBe(false)
+
+      const reviewNum = await runOmh(api, 'review 42', 'ses_1')
+      expect(reviewNum).toMatchObject({ kind: 'toast', title: '/omh review' })
+      expect(fake.synthetic).toHaveLength(3)
+      expect(fake.synthetic[2].resume).toBe(false)
       expect(fake.prompts).toEqual([])
     } finally {
       await fake.close()

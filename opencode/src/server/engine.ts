@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url'
 
 import { setConfigHost } from '../../../core/config'
 import type { Cell, Engine, EnvName, FsEntry, FsStat, HttpInit, HttpResponse, Options, ProcessRunInit, ProcessRunResult, ProcessSpawnChunk, ProcessSpawnRequest, SessionMessage, Timer } from '../../../core/host'
-import type { OmhBoundRun, OmhQuota, OmhRunView, OmhWake, OmhWorker } from '../../../core/types'
+import type { OmhBoundRun, OmhQuota, OmhRunView, OmhUnreadReview, OmhWake, OmhWorker } from '../../../core/types'
 import { wakeNow } from './wake'
 
 /** The part of an opencode Plugin.Context this adapter uses; tests can fake it. */
@@ -242,6 +242,7 @@ export function stateCells(context: EngineContext, scope: string): Engine['state
     run: stored<OmhRunView | null>(context, key('run'), null),
     workers: stored<Record<string, OmhWorker>>(context, key('workers'), {}),
     quota: stored<Record<string, OmhQuota>>(context, key('quota'), {}),
+    reviews: stored<OmhUnreadReview[]>(context, key('reviews'), []),
     continueCount: stored<number>(context, key('continueCount'), 0),
     wake: stored<OmhWake>(context, key('wake'), { sections: [], settleKey: '' }),
     bound: stored<OmhBoundRun | { run: null } | null>(context, key('bound'), null),

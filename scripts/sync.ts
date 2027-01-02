@@ -43,6 +43,7 @@ declare module 'claude-code' {
       workers: Shaped<Record<string, OmhWorker>>
       quota: Shaped<Record<string, OmhQuota>>
       overview: Shaped<OmhOverview | null>
+      reviews: Shaped<OmhUnreadReview[]>
       continueCount: number
       /** Wake-ups not yet sent to the lead, and the last wave state it was told about. Kept here so a reload loses neither. */
       wake: Shaped<OmhWake>

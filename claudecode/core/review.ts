@@ -12,6 +12,8 @@ import { table } from './md'
 
 export const BRIEF_MAX_LINES = 60
 export const BRIEF_MAX_CHARS = 3600
+export const STAGE1_MAX_DECISIONS = 5
+export const STAGE2_MAX_DECISIONS = 3
 export const MAX_REVIEWER_JSON_CHARS = 256 * 1024
 const MAX_JSON_SCANS = 50
 export const MAX_RULES_CHARS = 64 * 1024
@@ -770,6 +772,17 @@ export type ReviewFinding = {
   needsAuthorEvidence?: boolean
 }
 
+export type ReviewDecision = {
+  id: string
+  title: string
+  chosen: string
+  alternative: string
+  affected: string
+  whyHuman: string
+  citation: Citation
+  lean: string
+}
+
 export type ReadingMapItem = {
   citation: Citation
   reason: string
@@ -784,6 +797,7 @@ export type Stage1Output = {
   prType: string
   dataFlow: string[]
   findings: ReviewFinding[]
+  decisions: ReviewDecision[]
   mustRead: ReadingMapItem[]
   skippable: SkippableFile[]
   reviewedScope: string[]
@@ -803,6 +817,7 @@ export type Stage2Output = {
   mismatches: BehaviourMismatch[]
   missingEvidence: string[]
   findings: ReviewFinding[]
+  decisions?: ReviewDecision[]
   replyQuestions: string[]
 }
 
@@ -1007,6 +1022,54 @@ function parseFindingsArray(raw: unknown, fieldName: string, errors: string[], s
   return out
 }
 
+function parseDecisionsArray(
+  raw: unknown,
+  fieldName: string,
+  errors: string[],
+  max: number,
+): ReviewDecision[] {
+  if (!Array.isArray(raw)) {
+    errors.push(`${fieldName}: must be an array`)
+    return []
+  }
+  if (raw.length > max) {
+    errors.push(`${fieldName}: must have at most ${max} items (got ${raw.length})`)
+  }
+  const seenIds = new Set<string>()
+  const out: ReviewDecision[] = []
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i]
+    const p = `${fieldName}[${i}]`
+    if (!isRecord(item)) {
+      errors.push(`${p}: must be an object`)
+      continue
+    }
+    const id = typeof item.id === 'string' ? item.id.trim() : ''
+    if (!id) errors.push(`${p}.id: must be a non-empty string`)
+    else if (seenIds.has(id)) errors.push(`${p}.id: duplicate decision id '${id}'`)
+    else seenIds.add(id)
+
+    const title = typeof item.title === 'string' ? item.title.trim() : ''
+    if (!title) errors.push(`${p}.title: must be a non-empty string`)
+    const chosen = typeof item.chosen === 'string' ? item.chosen.trim() : ''
+    if (!chosen) errors.push(`${p}.chosen: must be a non-empty string`)
+    const alternative = typeof item.alternative === 'string' ? item.alternative.trim() : ''
+    if (!alternative) errors.push(`${p}.alternative: must be a non-empty string`)
+    const affected = typeof item.affected === 'string' ? item.affected.trim() : ''
+    if (!affected) errors.push(`${p}.affected: must be a non-empty string`)
+    const whyHuman = typeof item.whyHuman === 'string' ? item.whyHuman.trim() : ''
+    if (!whyHuman) errors.push(`${p}.whyHuman: must be a non-empty string`)
+    const citation = parseCitation(item.citation, `${p}.citation`, errors)
+    const lean = typeof item.lean === 'string' ? item.lean.trim() : ''
+    if (!lean) errors.push(`${p}.lean: must be a non-empty string`)
+
+    if (id && title && chosen && alternative && affected && whyHuman && citation && lean) {
+      out.push({ id, title, chosen, alternative, affected, whyHuman, citation, lean })
+    }
+  }
+  return out
+}
+
 function parseStringArray(
   raw: unknown,
   fieldName: string,
@@ -1048,6 +1111,9 @@ export function validateStage1(raw: string | unknown): ValidationResult<Stage1Ou
 
   const dataFlow = parseStringArray(r.dataFlow, 'dataFlow', errors, { min: 3, max: 5 })
   const findings = parseFindingsArray(r.findings, 'findings', errors, new Set())
+  const decisions = r.decisions !== undefined
+    ? parseDecisionsArray(r.decisions, 'decisions', errors, STAGE1_MAX_DECISIONS)
+    : []
 
   const mustRead: ReadingMapItem[] = []
   if (!Array.isArray(r.mustRead)) {
@@ -1097,7 +1163,7 @@ export function validateStage1(raw: string | unknown): ValidationResult<Stage1Ou
   if (errors.length > 0) return { ok: false, errors }
   return {
     ok: true,
-    value: { prType, dataFlow, findings, mustRead, skippable, reviewedScope, notReviewedScope },
+    value: { prType, dataFlow, findings, decisions, mustRead, skippable, reviewedScope, notReviewedScope },
   }
 }
 
@@ -1142,6 +1208,9 @@ export function validateStage2(raw: string | unknown): ValidationResult<Stage2Ou
 
   const missingEvidence = parseStringArray(r.missingEvidence, 'missingEvidence', errors)
   const findings = r.findings !== undefined ? parseFindingsArray(r.findings, 'findings', errors, new Set()) : []
+  const decisions = r.decisions !== undefined
+    ? parseDecisionsArray(r.decisions, 'decisions', errors, STAGE2_MAX_DECISIONS)
+    : undefined
   const replyQuestions = parseStringArray(r.replyQuestions, 'replyQuestions', errors, { max: 3 })
 
   if (errors.length > 0) return { ok: false, errors }
@@ -1152,6 +1221,7 @@ export function validateStage2(raw: string | unknown): ValidationResult<Stage2Ou
       mismatches,
       missingEvidence,
       findings,
+      ...(decisions !== undefined ? { decisions } : {}),
       replyQuestions,
     },
   }
@@ -1422,6 +1492,15 @@ export type RejectedFinding = {
   reason: string
 }
 
+export type VerifiedDecision = ReviewDecision & {
+  verifiedVersion: FileVersion
+}
+
+export type RejectedDecision = {
+  decision: ReviewDecision
+  reason: string
+}
+
 /** Verify every finding's citation; invalid citations are returned separately with their reasons. */
 export async function verifyFindings(
   findings: readonly ReviewFinding[],
@@ -1439,6 +1518,28 @@ export async function verifyFindings(
       verified.push({ ...f, citation: res.citation, verifiedVersion: res.version })
     } else {
       rejected.push({ finding: f, reason: res.reason })
+    }
+  }
+  return { verified, rejected }
+}
+
+/** Verify every decision's citation; invalid citations are returned separately with their reasons. */
+export async function verifyDecisions(
+  decisions: readonly ReviewDecision[],
+  prFiles: readonly DiffFile[],
+  reader: FileReader,
+): Promise<{ verified: VerifiedDecision[]; rejected: RejectedDecision[] }> {
+  const byPath = indexPrFiles(prFiles)
+  const cache = new Map<string, number | null>()
+  const verified: VerifiedDecision[] = []
+  const rejected: RejectedDecision[] = []
+
+  for (const d of decisions) {
+    const res = await verifyCitationWithCache(d.citation, byPath, reader, cache)
+    if (res.ok) {
+      verified.push({ ...d, citation: res.citation, verifiedVersion: res.version })
+    } else {
+      rejected.push({ decision: d, reason: res.reason })
     }
   }
   return { verified, rejected }
@@ -1543,30 +1644,41 @@ function safeFenceFor(content: string): string {
 
 // ------------------------------------------------------------------ recommended action & brief rendering
 
-export type RecommendedAction = '未發現紅燈' | '資訊不足，先補證據' | '需人工確認紅燈'
+export type RecommendedAction =
+  | '先退回作者'
+  | '需要你決定'
+  | '資訊不足，先補證據'
+  | '沒有需要你決定的事'
 
 export const MISSING_DESCRIPTION_NOTICE = '未取得 PR 描述，舉證與言行一致未檢查'
+export const NO_DECISIONS_NOTICE = '沒有找到需要你決定的事（這不代表可以直接核准）'
+const HOMEWORK_ITEM_CHARS = 2000
+const HOMEWORK_GREETING = '感謝提交這個 PR，以下幾點想請你協助確認或調整：'
 
 /** Compute the decision card's recommended action deterministically from verified state. */
 export function computeRecommendedAction(args: {
   verifiedRedCount: number
+  decisionCount?: number
   rejectedRedCount?: number
+  rejectedDecisionCount?: number
   descriptionAvailable: boolean
   evidenceCompleteness?: EvidenceCompleteness
   missingEvidenceCount?: number
   incomplete?: boolean
 }): RecommendedAction {
-  if (args.verifiedRedCount > 0) return '需人工確認紅燈'
+  if (args.verifiedRedCount > 0) return '先退回作者'
+  if ((args.decisionCount ?? 0) > 0) return '需要你決定'
   if (
     !args.descriptionAvailable ||
     (args.rejectedRedCount ?? 0) > 0 ||
+    (args.rejectedDecisionCount ?? 0) > 0 ||
     args.evidenceCompleteness !== 'complete' || // absent when stage 2 failed: nothing was compared
     args.incomplete === true ||
     (args.missingEvidenceCount ?? 0) > 0
   ) {
     return '資訊不足，先補證據'
   }
-  return '未發現紅燈'
+  return '沒有需要你決定的事'
 }
 
 const RISK_LABEL: Record<RiskLevel, string> = {
@@ -1604,6 +1716,9 @@ export type BriefInput = {
   notReviewedScope: readonly string[]
   /** Some changed code was not reviewed (diff cut, or a changed file the reviewer skipped): never "no red flags". */
   incomplete?: boolean
+  decisions?: readonly ReviewDecision[]
+  decisionsNote?: string
+  rejectedDecisions?: readonly RejectedDecision[]
   dataFlow: readonly string[]
   mismatches?: readonly BehaviourMismatch[]
   missingEvidence?: readonly string[]
@@ -1617,6 +1732,7 @@ export type BriefInput = {
 
 export type RenderedBrief = {
   brief: string
+  homework: string
   fullFindings: string
   action: RecommendedAction
   truncated: boolean
@@ -1634,10 +1750,32 @@ function formatFindingLine(f: ReviewFinding, detailLimit: number = MAX_INLINE_CH
   return `- ${icon} ${formatCitation(f.citation)} **${sanitizeInline(f.title, 100)}**：${sanitizeInline(f.detail, detailLimit)}${tag}`
 }
 
+function formatDecisionLines(
+  d: ReviewDecision,
+  index: number,
+  titleLimit: number,
+  fieldLimit: number,
+): string[] {
+  // Never render `lean` here: it is reserved for interactive discussion after the user responds.
+  return [
+    `**${index + 1}. ${sanitizeInline(d.title, titleLimit)}**（${formatCitation(d.citation)}）`,
+    `- 選擇：${sanitizeInline(d.chosen, fieldLimit)}；另一條路：${sanitizeInline(d.alternative, fieldLimit)}`,
+    `- 影響：${sanitizeInline(d.affected, fieldLimit)}`,
+    `- 為何需人工判斷：${sanitizeInline(d.whyHuman, fieldLimit)}`,
+  ]
+}
+
+function formatHomeworkFinding(f: ReviewFinding, detailLimit: number = MAX_INLINE_CHARS): string {
+  const label = f.severity === 'red' ? '[需修正]' : '[建議確認]'
+  const tag = f.needsAuthorEvidence ? '（請補充舉證）' : ''
+  return `- ${label} ${formatCitation(f.citation)} **${sanitizeInline(f.title, 100)}**：${sanitizeInline(f.detail, detailLimit)}${tag}`
+}
+
 function buildDecisionCard(
   input: BriefInput,
   action: RecommendedAction,
   cellLimit: number = 140,
+  heading: string = '## 3. 決策卡',
 ): string[] {
   const completeness = input.descriptionAvailable
     ? COMPLETENESS_LABEL[input.evidenceCompleteness ?? 'missing']
@@ -1650,7 +1788,7 @@ function buildDecisionCard(
   if (!input.descriptionAvailable && !notReviewedParts.includes(MISSING_DESCRIPTION_NOTICE)) {
     notReviewedParts.push(MISSING_DESCRIPTION_NOTICE)
   }
-  const rejectedCount = input.rejectedFindings?.length ?? 0
+  const rejectedCount = (input.rejectedFindings?.length ?? 0) + (input.rejectedDecisions?.length ?? 0)
   if (rejectedCount > 0) {
     notReviewedParts.push(`${rejectedCount} 項引用無效未列入驗證結果（見完整報告）`)
   }
@@ -1659,27 +1797,44 @@ function buildDecisionCard(
       ? sanitizeInline(notReviewedParts.join('、'), cellLimit, { escapePipe: false })
       : '無'
 
+  const decisionCount = input.decisions?.length ?? 0
   const tbl = table(
     ['欄位', '內容'],
     [
       ['類型', sanitizeInline(input.prType, 60, { escapePipe: false })],
       ['風險', RISK_LABEL[input.risk]],
       ['建議動作', action],
+      ['需要你決定', `${decisionCount} 項`],
       ['舉證完整度', completeness],
       ['已檢視範圍', reviewed],
       ['未檢視範圍', notReviewed],
     ],
   )
-  return ['## 1. 決策卡', ...tbl.split('\n')]
+  return [heading, ...tbl.split('\n')]
 }
 
 function buildFullFindings(input: BriefInput, action: RecommendedAction): string {
   const reds = input.findings.filter(f => f.severity === 'red')
   const yellows = input.findings.filter(f => f.severity === 'yellow')
+  const decisions = input.decisions ?? []
+  const decisionSection: string[] = ['## 需要你決定']
+  if (decisions.length > 0) {
+    for (let i = 0; i < decisions.length; i++) {
+      decisionSection.push(...formatDecisionLines(decisions[i]!, i, 120, MAX_INLINE_CHARS))
+    }
+  } else {
+    decisionSection.push(`- ${NO_DECISIONS_NOTICE}`)
+  }
+  if (input.decisionsNote?.trim()) {
+    decisionSection.push(`- 註：${sanitizeInline(input.decisionsNote, 200)}`)
+  }
+
   const out: string[] = [
     '# PR 審查完整報告',
     '',
-    ...buildDecisionCard(input, action, 240),
+    ...buildDecisionCard(input, action, 240, '## 決策卡'),
+    '',
+    ...decisionSection,
     '',
     '## 紅燈',
     ...(reds.length > 0 ? reds.map(f => formatFindingLine(f, MAX_INLINE_CHARS)) : ['- 無']),
@@ -1712,9 +1867,17 @@ function buildFullFindings(input: BriefInput, action: RecommendedAction): string
     }
   }
 
-  if (input.rejectedFindings && input.rejectedFindings.length > 0) {
+  const hasRejected =
+    (input.rejectedDecisions && input.rejectedDecisions.length > 0) ||
+    (input.rejectedFindings && input.rejectedFindings.length > 0)
+  if (hasRejected) {
     out.push('', '## 未通過引用驗證的項目（未驗證）')
-    for (const r of input.rejectedFindings) {
+    for (const r of input.rejectedDecisions ?? []) {
+      out.push(
+        `- [決定] ${sanitizeInline(r.decision.title, 100)} (${sanitizeInline(`${r.decision.citation.file}:${r.decision.citation.line}`, 120)}) — 略過原因：${sanitizeInline(r.reason, 180)}`,
+      )
+    }
+    for (const r of input.rejectedFindings ?? []) {
       const sev = r.finding.severity === 'red' ? '紅燈' : '黃燈'
       out.push(
         `- [${sev}] ${sanitizeInline(r.finding.title, 100)} (${sanitizeInline(`${r.finding.citation.file}:${r.finding.citation.line}`, 120)}) — 略過原因：${sanitizeInline(r.reason, 180)}`,
@@ -1760,19 +1923,24 @@ function buildFullFindings(input: BriefInput, action: RecommendedAction): string
 }
 
 /**
- * Render the one-page Traditional Chinese decision brief plus the complete findings output.
- * Enforces `BRIEF_MAX_LINES` and `BRIEF_MAX_CHARS`; the decision card always survives truncation,
- * and red findings are never dropped silently.
+ * Render the one-page Traditional Chinese decision brief, the copyable homework message,
+ * and the complete findings output. Enforces `BRIEF_MAX_LINES` and `BRIEF_MAX_CHARS`;
+ * decisions are never dropped, the decision card survives truncation, and red findings
+ * are never dropped silently.
  */
 export function renderBrief(input: BriefInput): RenderedBrief {
   const reds = input.findings.filter(f => f.severity === 'red')
   const yellows = input.findings.filter(f => f.severity === 'yellow')
+  const decisions = input.decisions ?? []
+  const decisionsNote = input.decisionsNote?.trim() ?? ''
   const rejectedRedCount = (input.rejectedFindings ?? []).filter(r => r.finding.severity === 'red').length
 
   const action = computeRecommendedAction({
     ...(input.incomplete ? { incomplete: true } : {}),
     verifiedRedCount: reds.length,
+    decisionCount: decisions.length,
     rejectedRedCount,
+    rejectedDecisionCount: input.rejectedDecisions?.length ?? 0,
     descriptionAvailable: input.descriptionAvailable,
     evidenceCompleteness: input.evidenceCompleteness,
     missingEvidenceCount: input.missingEvidence?.length ?? 0,
@@ -1780,7 +1948,33 @@ export function renderBrief(input: BriefInput): RenderedBrief {
 
   const fullFindings = buildFullFindings(input, action)
 
-  // Prepare section item arrays so we can trim lowest-priority items cleanly when over budget.
+  // Prepare homework lines in author-facing order: red -> yellow -> missing evidence -> reply questions.
+  const homeworkRedLines = reds.map(f => formatHomeworkFinding(f))
+  const homeworkYellowLines = yellows.map(f => formatHomeworkFinding(f))
+  const homeworkMissingLines = (input.missingEvidence ?? []).map(
+    e => `- [請補充舉證] ${sanitizeInline(e)}`,
+  )
+  const homeworkQuestionLines = (input.replyQuestions ?? []).map(
+    q => `- [想請教] ${sanitizeInline(q)}`,
+  )
+  const allHomeworkItems = [
+    ...homeworkRedLines,
+    ...homeworkYellowLines,
+    ...homeworkMissingLines,
+    ...homeworkQuestionLines,
+  ]
+  // The saved message is pasted as is, so its items keep their full text; only the brief's copy is cut short.
+  const homework =
+    allHomeworkItems.length > 0
+      ? [
+          HOMEWORK_GREETING,
+          ...[...reds, ...yellows].map(f => formatHomeworkFinding(f, HOMEWORK_ITEM_CHARS)),
+          ...(input.missingEvidence ?? []).map(e => `- [請補充舉證] ${sanitizeInline(e, HOMEWORK_ITEM_CHARS)}`),
+          ...(input.replyQuestions ?? []).map(q => `- [想請教] ${sanitizeInline(q, HOMEWORK_ITEM_CHARS)}`),
+        ].join('\n')
+      : ''
+
+  // Prepare other section item arrays so we can trim lowest-priority items cleanly when over budget.
   const flowLines = input.dataFlow.slice(0, 5).map((step, i) => `${i + 1}. ${sanitizeInline(step)}`)
   const mismatchLines: string[] = []
   if (!input.descriptionAvailable) {
@@ -1791,56 +1985,59 @@ export function renderBrief(input: BriefInput): RenderedBrief {
       const tag = m.needsAuthorEvidence ? ' [需作者舉證]' : ''
       mismatchLines.push(`- 未提及的行為變更：${sanitizeInline(m.summary)}${loc}${tag}`)
     }
-    for (const e of input.missingEvidence ?? []) {
-      mismatchLines.push(`- 缺少舉證：[需作者舉證] ${sanitizeInline(e)}`)
-    }
   }
 
-  const redLines = reds.map(f => formatFindingLine(f))
-  const yellowLines = yellows.map(f => formatFindingLine(f))
   const mustReadLines = input.mustRead
     .slice(0, 3)
     .map(m => `- 必讀：${formatCitation(m.citation)} — ${sanitizeInline(m.reason, 160)}`)
   const skippableLines = input.skippable.map(
     s => `- 可略過：\`${sanitizeInline(s.file, 140).replace(/`/g, '')}\` — ${sanitizeInline(s.reason, 140)}`,
   )
-  const questionLines = (input.replyQuestions ?? [])
-    .slice(0, 3)
-    .map((q, i) => `${i + 1}. ${sanitizeInline(q)}`)
 
-  let keepRed = redLines.length
-  let keepYellow = yellowLines.length
+  let keepRed = homeworkRedLines.length
+  let keepYellow = homeworkYellowLines.length
+  let keepMissingEvidence = homeworkMissingLines.length
+  let keepQuestions = homeworkQuestionLines.length
   let keepSkip = skippableLines.length
   let keepMismatch = mismatchLines.length
-  let keepQuestions = questionLines.length
   let keepMustRead = mustReadLines.length
   let keepFlow = flowLines.length
   let cardCellLimit = 140
+  let decisionTitleLimit = 100
+  let decisionFieldLimit = 160
+  let decisionsNoteLimit = 160
+  let decisionsShortened = false
 
   const assemble = (): string => {
-    const s1 = buildDecisionCard(input, action, cardCellLimit)
-
-    const s2: string[] = ['## 2. 實際資料流與語意落差']
-    if (keepFlow > 0) s2.push(...flowLines.slice(0, keepFlow))
-    else s2.push('- （已移至完整報告）')
-    if (keepMismatch > 0) s2.push(...mismatchLines.slice(0, keepMismatch))
-    if (mismatchLines.length > keepMismatch) {
-      s2.push(`- …另有 ${mismatchLines.length - keepMismatch} 項語意落差／缺少舉證（見完整報告）`)
-    }
-
-    const s3: string[] = ['## 3. 紅黃燈']
-    if (redLines.length === 0 && yellowLines.length === 0) {
-      s3.push('- 無紅黃燈項目')
+    const s1: string[] = ['## 1. 需要你決定']
+    if (decisions.length > 0) {
+      for (let i = 0; i < decisions.length; i++) {
+        s1.push(...formatDecisionLines(decisions[i]!, i, decisionTitleLimit, decisionFieldLimit))
+      }
     } else {
-      if (keepRed > 0) s3.push(...redLines.slice(0, keepRed))
-      if (redLines.length > keepRed) {
-        s3.push(`- ⚠️ 另有 ${redLines.length - keepRed} 項紅燈超出單頁上限，請務必檢視完整報告`)
-      }
-      if (keepYellow > 0) s3.push(...yellowLines.slice(0, keepYellow))
-      if (yellowLines.length > keepYellow) {
-        s3.push(`- …另有 ${yellowLines.length - keepYellow} 項黃燈（見完整報告）`)
-      }
+      s1.push(`- ${NO_DECISIONS_NOTICE}`)
     }
+    if (decisionsNote) {
+      s1.push(`- 註：${sanitizeInline(decisionsNote, decisionsNoteLimit)}`)
+    }
+
+    const s2: string[] = ['## 2. 給作者的功課']
+    const keptHomework = [
+      ...homeworkRedLines.slice(0, keepRed),
+      ...homeworkYellowLines.slice(0, keepYellow),
+      ...homeworkMissingLines.slice(0, keepMissingEvidence),
+      ...homeworkQuestionLines.slice(0, keepQuestions),
+    ]
+    if (allHomeworkItems.length === 0) {
+      s2.push('- 目前沒有需要退回作者處理的項目')
+    } else if (keptHomework.length > 0) {
+      s2.push(HOMEWORK_GREETING, ...keptHomework)
+    } else {
+      s2.push('- （功課內容超出單頁上限，請見完整報告）')
+    }
+
+    const s3 = buildDecisionCard(input, action, cardCellLimit, '## 3. 決策卡')
+    // Internal status and truncation notes stay under the decision card, never inside copyable homework.
     if (input.recheck) {
       const removedN = input.recheck.removed?.length ?? 0
       const downgradedN = input.recheck.downgraded?.length ?? 0
@@ -1853,19 +2050,34 @@ export function renderBrief(input: BriefInput): RenderedBrief {
         s3.push(`- ⚠️ 紅燈未經複查（${sanitizeInline(input.recheck.reason ?? '複查未完成', 80)}）`)
       }
     }
-
-    const s4: string[] = ['## 4. 最小閱讀地圖']
-    if (keepMustRead > 0) s4.push(...mustReadLines.slice(0, keepMustRead))
-    else s4.push('- 無必讀範圍')
-    if (keepSkip > 0) s4.push(...skippableLines.slice(0, keepSkip))
-    if (skippableLines.length > keepSkip) {
-      s4.push(`- …另有 ${skippableLines.length - keepSkip} 個可略過檔案（見完整報告）`)
+    if (homeworkRedLines.length > keepRed) {
+      s3.push(`- ⚠️ 另有 ${homeworkRedLines.length - keepRed} 項紅燈超出單頁上限，請務必檢視完整報告`)
+    }
+    if (homeworkYellowLines.length > keepYellow) {
+      s3.push(`- …另有 ${homeworkYellowLines.length - keepYellow} 項黃燈（見完整報告）`)
+    }
+    if (homeworkMissingLines.length > keepMissingEvidence) {
+      s3.push(`- …另有 ${homeworkMissingLines.length - keepMissingEvidence} 項缺少舉證（見完整報告）`)
+    }
+    if (homeworkQuestionLines.length > keepQuestions) {
+      s3.push(`- …另有 ${homeworkQuestionLines.length - keepQuestions} 個回覆問題（見完整報告）`)
     }
 
-    const s5: string[] = ['## 5. 回覆草稿']
-    if (keepQuestions > 0) s5.push(...questionLines.slice(0, keepQuestions))
-    else if (questionLines.length > 0) s5.push(`- …另有 ${questionLines.length} 個回覆問題（見完整報告）`)
-    else s5.push('- 無需額外提問')
+    const s4: string[] = ['## 4. 實際資料流與語意落差']
+    if (keepFlow > 0) s4.push(...flowLines.slice(0, keepFlow))
+    else s4.push('- （已移至完整報告）')
+    if (keepMismatch > 0) s4.push(...mismatchLines.slice(0, keepMismatch))
+    if (mismatchLines.length > keepMismatch) {
+      s4.push(`- …另有 ${mismatchLines.length - keepMismatch} 項語意落差（見完整報告）`)
+    }
+
+    const s5: string[] = ['## 5. 最小閱讀地圖']
+    if (keepMustRead > 0) s5.push(...mustReadLines.slice(0, keepMustRead))
+    else s5.push('- 無必讀範圍')
+    if (keepSkip > 0) s5.push(...skippableLines.slice(0, keepSkip))
+    if (skippableLines.length > keepSkip) {
+      s5.push(`- …另有 ${skippableLines.length - keepSkip} 個可略過檔案（見完整報告）`)
+    }
 
     return ['# PR 審查簡報', '', ...s1, '', ...s2, '', ...s3, '', ...s4, '', ...s5].join('\n')
   }
@@ -1875,33 +2087,50 @@ export function renderBrief(input: BriefInput): RenderedBrief {
 
   let brief = assemble()
 
-  // Trim in priority order: skippable -> yellow -> mismatches -> questions -> mustRead -> flow -> red (with explicit warning) -> card cell width.
+  // Trim in priority order: skippable -> yellow -> mismatches -> missing evidence -> questions ->
+  // mustRead -> flow -> red (with explicit warning) -> card cell width -> decision field widths.
+  // Decisions themselves are never dropped.
   while (!fits(brief)) {
     if (keepSkip > 0) keepSkip--
     else if (keepYellow > 0) keepYellow--
     else if (keepMismatch > 0) keepMismatch--
+    else if (keepMissingEvidence > 0) keepMissingEvidence--
     else if (keepQuestions > 0) keepQuestions--
     else if (keepMustRead > 1) keepMustRead--
     else if (keepFlow > 1) keepFlow--
     else if (keepRed > 0) keepRed--
     else if (cardCellLimit > 40) cardCellLimit = Math.max(40, cardCellLimit - 20)
-    else break
+    else if (
+      (decisions.length > 0 || decisionsNote.length > 0) &&
+      (decisionFieldLimit > 20 || decisionTitleLimit > 20 || decisionsNoteLimit > 20)
+    ) {
+      decisionFieldLimit = Math.max(20, decisionFieldLimit - 20)
+      decisionTitleLimit = Math.max(20, decisionTitleLimit - 10)
+      decisionsNoteLimit = Math.max(20, decisionsNoteLimit - 20)
+      decisionsShortened = true
+    } else break
     brief = assemble()
   }
 
   const omitted = {
-    red: redLines.length - keepRed,
-    yellow: yellowLines.length - keepYellow,
+    red: homeworkRedLines.length - keepRed,
+    yellow: homeworkYellowLines.length - keepYellow,
     skippable: skippableLines.length - keepSkip,
     other:
       (mismatchLines.length - keepMismatch) +
-      (questionLines.length - keepQuestions) +
+      (homeworkMissingLines.length - keepMissingEvidence) +
+      (homeworkQuestionLines.length - keepQuestions) +
       (mustReadLines.length - keepMustRead) +
       (flowLines.length - keepFlow),
   }
-  const truncated = omitted.red > 0 || omitted.yellow > 0 || omitted.skippable > 0 || omitted.other > 0
+  const truncated =
+    omitted.red > 0 ||
+    omitted.yellow > 0 ||
+    omitted.skippable > 0 ||
+    omitted.other > 0 ||
+    decisionsShortened
 
-  return { brief, fullFindings, action, truncated, omitted }
+  return { brief, homework, fullFindings, action, truncated, omitted }
 }
 
 export type RawFallbackInput = {
@@ -1993,6 +2222,7 @@ export function renderRawFallback(input: RawFallbackInput): RenderedBrief {
 
   return {
     brief,
+    homework: '',
     fullFindings,
     action,
     truncated,

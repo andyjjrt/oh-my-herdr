@@ -9,13 +9,21 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import type { ProcessRunInit, ProcessRunResult } from '../host'
 import { Paths } from '../files'
 import {
+  buildStage1Prompt,
+  buildStage2Prompt,
+  findReview,
   listReviews,
+  markReviewOpened,
   parseReviewArgs,
-  reviewCommand,
+  refreshUnreadReviews,
   reviewFolderName,
+  reviewNotice,
   startReview,
+  unreadReviews,
   type ReviewState,
 } from '../review-run'
+import { reviewCommand } from '../review-talk'
+import type { ReviewDecision } from '../review'
 import { rt } from '../runtime'
 import { fakeHost, type FakeHost, type FakeProcess } from '../testing/fake-host'
 
@@ -348,14 +356,19 @@ function extractOutputPath(instruction: string): string {
 }
 
 const REVIEW_ID = reviewFolderName({ platform: 'github', repo: 'app', repoLabel: 'github.com/acme/app', number: 42 }, SHA_HEAD)
+const IN_DIR = `/wt/app/in-${REVIEW_ID}`
+const OUT_DIR = `/wt/app/out-${REVIEW_ID}`
 const REVIEW_DIR = `${OMH_DIR}/reviews/${REVIEW_ID}`
 
 describe('parseReviewArgs and reviewFolderName', () => {
-  test('parses url and again flag in either order', () => {
-    expect(parseReviewArgs([])).toEqual({ url: null, again: false })
-    expect(parseReviewArgs([PR_URL])).toEqual({ url: PR_URL, again: false })
-    expect(parseReviewArgs([PR_URL, 'again'])).toEqual({ url: PR_URL, again: true })
-    expect(parseReviewArgs(['again', PR_URL])).toEqual({ url: PR_URL, again: true })
+  test('parses url, ref (number, #number, review id), and again flag in either order', () => {
+    expect(parseReviewArgs([])).toEqual({ url: null, ref: null, again: false })
+    expect(parseReviewArgs([PR_URL])).toEqual({ url: PR_URL, ref: null, again: false })
+    expect(parseReviewArgs([PR_URL, 'again'])).toEqual({ url: PR_URL, ref: null, again: true })
+    expect(parseReviewArgs(['again', PR_URL])).toEqual({ url: PR_URL, ref: null, again: true })
+    expect(parseReviewArgs(['42'])).toEqual({ url: null, ref: '42', again: false })
+    expect(parseReviewArgs(['#42'])).toEqual({ url: null, ref: '#42', again: false })
+    expect(parseReviewArgs([REVIEW_ID])).toEqual({ url: null, ref: REVIEW_ID, again: false })
   })
 
   test('reviewFolderName is safe and disambiguates repos with the same short name', () => {
@@ -406,7 +419,7 @@ describe('review-run: happy path, caching, again, new commit, and list', () => {
     const res = await ans.background!(m => reports.push(m))
     expect(res.ok).toBe(true)
     expect(res.text).toContain('# PR 審查簡報')
-    expect(res.text).toContain('需人工確認紅燈')
+    expect(res.text).toContain('先退回作者')
     expect(res.text).toContain('移除 1 項紅燈')
     expect(res.text).toContain('降級 1 項紅燈為黃燈')
     expect(res.text).toContain('.omh/review.md warnings')
@@ -473,11 +486,15 @@ describe('review-run: happy path, caching, again, new commit, and list', () => {
     expect(await h.$.state.wake.get()).toEqual({ sections: ['keep-me'], settleKey: 'k1' })
     expect([...h.$.files.keys()].some(k => k.includes('/runs/') || k.endsWith('events.jsonl') || k.includes('/agents/'))).toBe(false)
 
-    // Same commit is cached (no new reviewer launched).
+    // Same commit is cached (no new reviewer launched), and does not print the brief.
     const prevRuns = h.hcRuns.length
     const cachedAns = await startReview(PR_URL, { pollMs: 10, sleep: h.sleep })
     const cachedRes = await cachedAns.background!(() => {})
     expect(cachedRes.ok).toBe(true)
+    expect(cachedRes.text).not.toContain('# PR 審查簡報')
+    expect(cachedRes.text).toContain('0 件事需要你決定')
+    expect(cachedRes.text).toContain('/omh review 42')
+    expect(cachedRes.text).toContain('again')
     expect(cachedRes.text).toContain('Saved brief:')
     expect(h.hcRuns.length).toBe(prevRuns)
 
@@ -489,11 +506,12 @@ describe('review-run: happy path, caching, again, new commit, and list', () => {
     expect(h.$.files.has(`${WT_DIR}/app/in-${REVIEW_ID}/prompt-stage2-retry.md`)).toBe(false)
     expect(h.hcRuns.length).toBeGreaterThan(prevRuns)
 
-    // `/omh review` lists the completed review.
+    // `/omh review` lists the completed review with decision count and unread marker.
     const listed = await listReviews()
     expect(listed.ok).toBe(true)
     expect(listed.text).toContain('github #42')
     expect(listed.text).toContain('done')
+    expect(listed.text).toContain('[new]')
   })
 
   test('new head commit starts a new review instead of returning old commit brief', async () => {
@@ -816,7 +834,7 @@ describe('review-run: failure paths and security guards', () => {
     }
 
     const claude = settings(await argvFor('claude'))
-    expect(claude.allow).toEqual([`Read(/${WT_DIR}/app/${REVIEW_ID}/**)`, `Read(/${WT_DIR}/app/in-${REVIEW_ID}/**)`, `Edit(/${out}/**)`])
+    expect(claude.allow).toEqual([`Read(/${WT_DIR}/app/${REVIEW_ID}/**)`, `Read(/${WT_DIR}/app/in-${REVIEW_ID}/**)`, `Read(/${out}/**)`, `Edit(/${out}/**)`])
     expect(claude.deny).toEqual(expect.arrayContaining([`Read(/${MAIN_ROOT}/**)`, `Edit(/${MAIN_ROOT}/**)`]))
 
     const agy = settings(await argvFor('agy'))
@@ -925,5 +943,520 @@ describe('review-run: failure paths and security guards', () => {
     const bad = await reviewCommand(['not-a-url'])
     expect(bad.ok).toBe(false)
     expect(bad.text).toContain('invalid PR URL')
+  })
+})
+
+function makeDecision(n: number, file = 'src/auth.ts', line = 2): ReviewDecision {
+  return {
+    id: `d${n}`,
+    title: `決策項目 ${n}`,
+    chosen: `採用方案 A${n}`,
+    alternative: `改用方案 B${n}`,
+    affected: `受影響的使用者 ${n}`,
+    whyHuman: `repo 無法判斷產品優先順序 ${n}`,
+    citation: { file, line, scope: 'pr' },
+    lean: `UNIQUE_LEAN_MARKER_${n}`,
+  }
+}
+
+describe('review-run: decisions, plan context, homework, notice, unread and lookup', () => {
+  test('candidates reach Stage 2 inside untrusted markers; invalid decision citation rejected; lean only in findings.json; homework.md written and removed', async () => {
+    let s2Prompt = ''
+    const s1Decisions = [makeDecision(1, 'src/auth.ts', 2), makeDecision(2, 'src/auth.ts', 3)]
+    const s2Decisions = [
+      makeDecision(1, 'src/auth.ts', 2),
+      makeDecision(2, 'src/ghost.ts', 99), // invalid citation -> rejected
+    ]
+
+    const h = setupHarness({
+      onSend: (_pane, text, $) => {
+        const out = extractOutputPath(text)
+        if (out.endsWith('/stage1.json')) {
+          $.files.set(out, JSON.stringify({ ...STAGE1_VALID, findings: [], decisions: s1Decisions }))
+        } else if (out.endsWith('/stage2.json')) {
+          s2Prompt = $.files.get(`${WT_DIR}/app/in-${REVIEW_ID}/prompt-stage2.md`) ?? ''
+          $.files.set(
+            out,
+            JSON.stringify({
+              evidenceCompleteness: 'complete',
+              mismatches: [],
+              missingEvidence: ['缺少效能數據'],
+              findings: [],
+              decisions: s2Decisions,
+              replyQuestions: ['請確認是否需要向後相容？'],
+            }),
+          )
+        }
+      },
+    })
+
+    const res = await (await startReview(PR_URL, { pollMs: 10, sleep: h.sleep, nonce: 'DEC123' })).background!(() => {})
+    expect(res.ok).toBe(true)
+    expect(res.review).toEqual({
+      id: REVIEW_ID,
+      prNumber: 42,
+      action: '需要你決定',
+      decisionCount: 1,
+    })
+
+    // Stage 2 received Stage 1 candidates inside untrusted markers and no mention of plans (none exist).
+    expect(s2Prompt).toContain('<<<OMH_UNTRUSTED_STAGE1_DECISIONS_DEC123>>>')
+    expect(s2Prompt).toContain('決策項目 1')
+    expect(s2Prompt).not.toContain('Approved project plans')
+
+    // Valid decision in brief; invalid citation rejected and counted; lean never in brief, findings.md, or homework.md.
+    const briefMd = h.$.files.get(`${REVIEW_DIR}/brief.md`)!
+    const findingsMd = h.$.files.get(`${REVIEW_DIR}/findings.md`)!
+    const homeworkMd = h.$.files.get(`${REVIEW_DIR}/homework.md`)!
+    const findingsJson = JSON.parse(h.$.files.get(`${REVIEW_DIR}/findings.json`)!)
+    const state = JSON.parse(h.$.files.get(`${REVIEW_DIR}/state.json`)!) as ReviewState
+
+    expect(briefMd).toContain('決策項目 1')
+    expect(briefMd).not.toContain('決策項目 2')
+    expect(briefMd).toContain('1 項引用無效未列入驗證結果')
+    for (const text of [briefMd, findingsMd, homeworkMd]) {
+      expect(text).not.toContain('UNIQUE_LEAN_MARKER_')
+    }
+    expect(findingsJson.decisions).toHaveLength(1)
+    expect(findingsJson.decisions[0].lean).toBe('UNIQUE_LEAN_MARKER_1')
+    expect(findingsJson.rejectedDecisions).toHaveLength(1)
+    expect(findingsJson.rejectedDecisions[0].decision.lean).toBe('UNIQUE_LEAN_MARKER_2')
+    expect(homeworkMd).toContain('缺少效能數據')
+    expect(homeworkMd).toContain('請確認是否需要向後相容？')
+    expect(state.homeworkPath).toBe(`${REVIEW_DIR}/homework.md`)
+    expect(state.decisionCount).toBe(1)
+    expect(state.title).toBe('SECRET_TITLE_DO_NOT_LEAK_TO_STAGE1')
+    expect(state.notify).toBe(true)
+
+    // Re-running with nothing for homework removes the old homework.md and omits homeworkPath.
+    const h2 = setupHarness({
+      extraFiles: [[`${REVIEW_DIR}/homework.md`, 'OLD HOMEWORK']],
+      onSend: (_pane, text, $) => {
+        const out = extractOutputPath(text)
+        if (out.endsWith('/stage1.json')) $.files.set(out, JSON.stringify({ ...STAGE1_VALID, findings: [], decisions: [] }))
+        else if (out.endsWith('/stage2.json')) {
+          $.files.set(out, JSON.stringify({ evidenceCompleteness: 'complete', mismatches: [], missingEvidence: [], findings: [], decisions: [], replyQuestions: [] }))
+        }
+      },
+    })
+    const res2 = await (await startReview(PR_URL, { again: true, pollMs: 10, sleep: h2.sleep })).background!(() => {})
+    expect(res2.ok).toBe(true)
+    expect(h2.$.files.has(`${REVIEW_DIR}/homework.md`)).toBe(false)
+    const state2 = JSON.parse(h2.$.files.get(`${REVIEW_DIR}/state.json`)!) as ReviewState
+    expect(state2.homeworkPath).toBeUndefined()
+    expect(state2.decisionCount).toBe(0)
+  })
+
+  test('decision merge cases: stage 2 empty list wins; stage 2 skipped, failed, or missing decisions falls back to first 3 of stage 1 with note', async () => {
+    const fourCandidates = [1, 2, 3, 4].map(n => makeDecision(n, 'src/auth.ts', n))
+
+    // Case 1: Stage 2 explicitly returns empty `decisions: []` -> 0 decisions, no not-compared note.
+    const hEmpty = setupHarness({
+      onSend: (_pane, text, $) => {
+        const out = extractOutputPath(text)
+        if (out.endsWith('/stage1.json')) $.files.set(out, JSON.stringify({ ...STAGE1_VALID, findings: [], decisions: fourCandidates }))
+        else $.files.set(out, JSON.stringify({ evidenceCompleteness: 'complete', mismatches: [], missingEvidence: [], findings: [], decisions: [], replyQuestions: [] }))
+      },
+    })
+    const rEmpty = await (await startReview(PR_URL, { pollMs: 10, sleep: hEmpty.sleep })).background!(() => {})
+    expect(rEmpty.ok).toBe(true)
+    expect(rEmpty.review?.decisionCount).toBe(0)
+    expect(hEmpty.$.files.get(`${REVIEW_DIR}/brief.md`)).not.toContain('未對照 PR 描述')
+
+    // Case 2: Stage 2 skipped (no PR description) -> first 3 from Stage 1 + note.
+    const hSkipped = setupHarness({
+      ghMeta: null,
+      onSend: (_pane, text, $) => {
+        const out = extractOutputPath(text)
+        if (out.endsWith('/stage1.json')) $.files.set(out, JSON.stringify({ ...STAGE1_VALID, findings: [], decisions: fourCandidates }))
+      },
+    })
+    const rSkipped = await (await startReview(PR_URL, { pollMs: 10, sleep: hSkipped.sleep })).background!(() => {})
+    expect(rSkipped.ok).toBe(true)
+    expect(rSkipped.review?.decisionCount).toBe(3)
+    const skippedBrief = hSkipped.$.files.get(`${REVIEW_DIR}/brief.md`)!
+    expect(skippedBrief).toContain('決策項目 3')
+    expect(skippedBrief).not.toContain('決策項目 4')
+    expect(skippedBrief).toContain('未對照 PR 描述')
+
+    // Case 3: Stage 2 fails -> first 3 from Stage 1 + note.
+    const hFailed = setupHarness({
+      onSend: (pane, text, $) => {
+        const out = extractOutputPath(text)
+        if (out.endsWith('/stage1.json')) $.files.set(out, JSON.stringify({ ...STAGE1_VALID, findings: [], decisions: fourCandidates }))
+        else hFailed.paneStatuses.set(pane, 'gone')
+      },
+    })
+    const rFailed = await (await startReview(PR_URL, { pollMs: 10, sleep: hFailed.sleep })).background!(() => {})
+    expect(rFailed.ok).toBe(true)
+    expect(rFailed.review?.decisionCount).toBe(3)
+    expect(hFailed.$.files.get(`${REVIEW_DIR}/brief.md`)).toContain('未對照 PR 描述')
+
+    // Case 4: Stage 2 omits `decisions` field -> first 3 from Stage 1 + note.
+    const hOmitted = setupHarness({
+      onSend: (_pane, text, $) => {
+        const out = extractOutputPath(text)
+        if (out.endsWith('/stage1.json')) $.files.set(out, JSON.stringify({ ...STAGE1_VALID, findings: [], decisions: fourCandidates }))
+        else $.files.set(out, JSON.stringify({ evidenceCompleteness: 'complete', mismatches: [], missingEvidence: [], findings: [], replyQuestions: [] }))
+      },
+    })
+    const rOmitted = await (await startReview(PR_URL, { pollMs: 10, sleep: hOmitted.sleep })).background!(() => {})
+    expect(rOmitted.ok).toBe(true)
+    expect(rOmitted.review?.decisionCount).toBe(3)
+    expect(hOmitted.$.files.get(`${REVIEW_DIR}/brief.md`)).toContain('未對照 PR 描述')
+  })
+
+  test('plan context: cleared before Stage 1, copied only after Stage 1, approved only, respects count (5) and size (60k) limits', async () => {
+    const plansDir = `${WT_DIR}/app/in-${REVIEW_ID}/plans`
+    let plansSeenInStage1: string[] = []
+    let plansSeenInStage2: string[] = []
+    let stage2Prompt = ''
+
+    const extraFiles: Array<[string, string]> = [
+      // Stale plan from a previous run: must be cleared before Stage 1!
+      [`${plansDir}/stale-old-plan.md`, 'STALE'],
+      // Unapproved plan (no plan.approved): must be ignored.
+      [`${OMH_DIR}/runs/20261229-unapproved/plan.md`, 'UNAPPROVED'],
+      // Oversized approved plan (61,000 chars): does not fit, must be skipped so older ones are tried.
+      [`${OMH_DIR}/runs/20261228-huge/plan.approved`, 'ok'],
+      [`${OMH_DIR}/runs/20261228-huge/plan.md`, 'H'.repeat(61_000)],
+      // 6 approved plans that fit -> newest 5 copied, oldest (20261221) omitted by count limit.
+      [`${OMH_DIR}/runs/20261227-p6/plan.approved`, 'ok'],
+      [`${OMH_DIR}/runs/20261227-p6/plan.md`, 'plan 6 body'],
+      [`${OMH_DIR}/runs/20261226-p5/plan.approved`, 'ok'],
+      [`${OMH_DIR}/runs/20261226-p5/plan.md`, 'plan 5 body'],
+      [`${OMH_DIR}/runs/20261225-p4/plan.approved`, 'ok'],
+      [`${OMH_DIR}/runs/20261225-p4/plan.md`, 'plan 4 body'],
+      [`${OMH_DIR}/runs/20261224-p3/plan.approved`, 'ok'],
+      [`${OMH_DIR}/runs/20261224-p3/plan.md`, 'plan 3 body'],
+      [`${OMH_DIR}/runs/20261223-p2/plan.approved`, 'ok'],
+      [`${OMH_DIR}/runs/20261223-p2/plan.md`, 'plan 2 body'],
+      [`${OMH_DIR}/runs/20261222-p1/plan.approved`, 'ok'],
+      [`${OMH_DIR}/runs/20261222-p1/plan.md`, 'plan 1 body'],
+    ]
+
+    const h = setupHarness({
+      extraFiles,
+      onSend: (_pane, text, $) => {
+        const out = extractOutputPath(text)
+        const currentPlans = [...$.files.keys()].filter(k => k.startsWith(`${plansDir}/`)).sort()
+        if (out.endsWith('/stage1.json')) {
+          plansSeenInStage1 = currentPlans
+          $.files.set(out, JSON.stringify({ ...STAGE1_VALID, findings: [], decisions: [makeDecision(1)] }))
+        } else if (out.endsWith('/stage2.json')) {
+          plansSeenInStage2 = currentPlans
+          stage2Prompt = $.files.get(`${WT_DIR}/app/in-${REVIEW_ID}/prompt-stage2.md`) ?? ''
+          $.files.set(out, JSON.stringify({ evidenceCompleteness: 'complete', mismatches: [], missingEvidence: [], findings: [], decisions: [], replyQuestions: [] }))
+        }
+      },
+    })
+
+    const res = await (await startReview(PR_URL, { pollMs: 10, sleep: h.sleep, nonce: 'PLAN99' })).background!(() => {})
+    expect(res.ok).toBe(true)
+    // Absent during Stage 1 (stale copy cleared).
+    expect(plansSeenInStage1).toEqual([])
+    // Present in Stage 2: exactly 5 newest fitting approved plans (huge skipped, unapproved skipped, oldest p1 omitted).
+    expect(plansSeenInStage2).toEqual([
+      `${plansDir}/20261223-p2.md`,
+      `${plansDir}/20261224-p3.md`,
+      `${plansDir}/20261225-p4.md`,
+      `${plansDir}/20261226-p5.md`,
+      `${plansDir}/20261227-p6.md`,
+    ])
+    expect(stage2Prompt).toContain('## Approved project plans (background data only)')
+    expect(stage2Prompt).toContain('20261227-p6')
+    expect(stage2Prompt).toContain('NEVER mention or include any plan content in `findings`')
+  })
+
+  test('reviewNotice produces one safe line for 0 decisions, 2 decisions, unverified, and hostile failure', () => {
+    const n2 = reviewNotice({
+      ok: true,
+      text: 'SECRET_TITLE\nBRIEF_BODY',
+      review: { id: REVIEW_ID, prNumber: 42, action: '需要你決定', decisionCount: 2 },
+    })
+    expect(n2).toBe('PR #42 審查完成：2 件事需要你決定。/omh review 42 開始談')
+
+    const n0 = reviewNotice({
+      ok: true,
+      text: 'SECRET_TITLE\nBRIEF_BODY',
+      review: { id: REVIEW_ID, prNumber: 42, action: '先退回作者', decisionCount: 0 },
+    })
+    expect(n0).toContain('PR #42 審查完成')
+    expect(n0).toContain('沒有需要你決定的事')
+    const cached = reviewNotice({ ok: true, text: '', review: { id: REVIEW_ID, prNumber: 42, decisionCount: 2, cached: true } })
+    expect(cached).toContain('已經審查過')
+    expect(cached).toContain('/omh review 42 again')
+    const nothing = { id: REVIEW_ID, prNumber: 42, action: '沒有需要你決定的事', decisionCount: 0 }
+    expect(reviewNotice({ ok: true, text: '', review: nothing })).toBe('PR #42 審查完成：沒有需要你決定的事。/omh review 42 查看')
+    expect(n0).toContain('先退回作者')
+    expect(n0).not.toContain('SECRET_TITLE')
+    expect(n0).not.toContain('\n')
+
+    const nUnverified = reviewNotice({
+      ok: true,
+      text: 'SECRET_TITLE',
+      review: { id: REVIEW_ID, prNumber: 42, action: '資訊不足，先補證據', decisionCount: 0, unverified: true },
+    })
+    expect(nUnverified).toContain('PR #42')
+    expect(nUnverified).toContain('未通過驗證')
+    expect(nUnverified).not.toContain('SECRET_TITLE')
+
+    const nFail = reviewNotice({
+      ok: false,
+      text: 'SECRET_TITLE\nsecond line',
+      review: {
+        id: REVIEW_ID,
+        prNumber: 42,
+        error: `\x1b[31mboom\x1b[0m\u202E ${'x'.repeat(200)}\nScreen:\nLEAKED_SCREEN`,
+      },
+    })
+    expect(nFail).toStartWith('PR #42 審查失敗：')
+    expect(nFail).not.toContain('\n')
+    expect(nFail).not.toContain('\x1b')
+    expect(nFail).not.toContain('\u202E')
+    expect(nFail).not.toContain('LEAKED_SCREEN')
+    expect(nFail).not.toContain('SECRET_TITLE')
+    expect(nFail.length).toBeLessThan(160)
+  })
+
+  test('unreadReviews, refreshUnreadReviews, markReviewOpened, old state files, and again clearing openedAt', async () => {
+    const h = setupHarness({
+      onSend: (_pane, text, $) => {
+        const out = extractOutputPath(text)
+        if (out.endsWith('/stage1.json')) $.files.set(out, JSON.stringify({ ...STAGE1_VALID, findings: [], decisions: [makeDecision(1)] }))
+        else $.files.set(out, JSON.stringify({ evidenceCompleteness: 'complete', mismatches: [], missingEvidence: [], findings: [], decisions: [makeDecision(1)], replyQuestions: [] }))
+      },
+    })
+    // Seed an old pre-update state.json (no `notify`, no `decisionCount`, no `openedAt`).
+    const oldId = 'github-app-054101-7-aaaaaaaaaaaa'
+    h.$.files.set(
+      `${OMH_DIR}/reviews/${oldId}/state.json`,
+      JSON.stringify({
+        id: oldId,
+        platform: 'github',
+        repoLabel: 'github.com/acme/app',
+        url: 'https://github.com/acme/app/pull/7',
+        prNumber: 7,
+        headCommit: 'aaaaaaaaaaaa',
+        mergeBase: SHA_MB,
+        targetBranch: 'main',
+        targetBranchInferred: false,
+        worktreePath: null,
+        status: 'done',
+        stage: 'done',
+        startedAt: '2026-12-20T00:00:00.000Z',
+        updatedAt: '2026-12-20T00:01:00.000Z',
+        action: '未發現紅燈',
+        terminals: [],
+      }),
+    )
+
+    // Old state file is NOT unread, but still lists cleanly.
+    expect(await unreadReviews()).toEqual([])
+    const listedBefore = await listReviews()
+    expect(listedBefore.text).toContain('github #7')
+    expect(listedBefore.text).not.toContain('[new]')
+
+    // Completing a review marks it unread and refreshes $.state.reviews.
+    const res = await (await startReview(PR_URL, { pollMs: 10, sleep: h.sleep })).background!(() => {})
+    expect(res.ok).toBe(true)
+    expect(await unreadReviews()).toEqual([{ id: REVIEW_ID, number: 42 }])
+    expect(await h.$.state.reviews?.get()).toEqual([{ id: REVIEW_ID, number: 42 }])
+
+    // Opening marks openedAt and clears it from unreadReviews and $.state.reviews.
+    expect(await markReviewOpened(REVIEW_ID)).toBe(true)
+    expect(await unreadReviews()).toEqual([])
+    expect(await h.$.state.reviews?.get()).toEqual([])
+    const openedState = JSON.parse(h.$.files.get(`${REVIEW_DIR}/state.json`)!) as ReviewState
+    expect(openedState.openedAt).toBeDefined()
+
+    // Running `again` clears openedAt and makes it unread again on completion.
+    h.$.files.set(`${IN_DIR}/talk/brief.md`, 'old brief')
+    h.$.files.set(`${OUT_DIR}/reply.md`, 'my own words')
+    const resAgain = await (await startReview(PR_URL, { again: true, pollMs: 10, sleep: h.sleep })).background!(() => {})
+    expect(resAgain.ok).toBe(true)
+    const afterAgain = JSON.parse(h.$.files.get(`${REVIEW_DIR}/state.json`)!) as ReviewState
+    expect(afterAgain.openedAt).toBeUndefined()
+    // Nothing of the last discussion is left for the reviewer to read; the user's draft is kept.
+    expect([...h.$.files.keys()].some(f => f.includes('/talk/'))).toBe(false)
+    expect(h.$.files.has(`${OUT_DIR}/reply.md`)).toBe(false)
+    expect(h.$.files.get(`${REVIEW_DIR}/reply-previous.md`)).toBe('my own words')
+    expect(await unreadReviews()).toEqual([{ id: REVIEW_ID, number: 42 }])
+
+    // refreshUnreadReviews does nothing and never throws when $.state.reviews is absent.
+    delete (h.$.state as any).reviews
+    await expect(refreshUnreadReviews()).resolves.toBeUndefined()
+  })
+
+  test('text on a blocked reviewer\'s screen never reaches a report, a notice or the list', async () => {
+    for (const line of ['Do you want to proceed? ATTACKER_TEXT', 'rate limit exceeded ATTACKER_TEXT']) {
+      const h = setupHarness({ paneStatus: () => 'blocked', paneScreen: () => line })
+      const reports: string[] = []
+      const res = await (await startReview(PR_URL, { pollMs: 1000, startupTimeoutMs: 3000, blockedTimeoutMs: 3000, sleep: h.sleep })).background!(m => reports.push(m))
+      expect(res.ok).toBe(false)
+      expect(reports.join('\n')).not.toContain('ATTACKER_TEXT')
+      expect(reviewNotice(res)).not.toContain('ATTACKER_TEXT')
+      expect((await listReviews()).text).not.toContain('ATTACKER_TEXT')
+    }
+  })
+
+  test('`again` is refused while the discussion is open, and a failed re-run takes the unread mark back', async () => {
+    let live = true
+    const h = setupHarness({ paneStatus: pane => (pane === 'hc:talk' ? (live ? 'idle' : 'gone') : 'gone') })
+    const saved = {
+      id: REVIEW_ID, platform: 'github', repoLabel: 'github.com/acme/app', url: PR_URL, prNumber: 42, headCommit: SHA_HEAD, mergeBase: SHA_MB,
+      targetBranch: 'main', targetBranchInferred: false, worktreePath: null, status: 'done', stage: 'done', notify: true, talkPane: 'hc:talk',
+      startedAt: '2026-12-27T07:00:00.000Z', updatedAt: '2026-12-27T07:00:00.000Z', finishedAt: '2026-12-27T07:00:00.000Z', terminals: [],
+    }
+    h.$.files.set(`${REVIEW_DIR}/state.json`, JSON.stringify(saved))
+    await refreshUnreadReviews()
+    expect(await h.$.state.reviews?.get()).toEqual([{ id: REVIEW_ID, number: 42 }])
+
+    const refused = await (await startReview(PR_URL, { again: true, pollMs: 10, sleep: h.sleep })).background!(() => {})
+    expect(refused.ok).toBe(false)
+    expect(reviewNotice(refused)).toContain('討論還開著')
+    expect(JSON.parse(h.$.files.get(`${REVIEW_DIR}/state.json`)!)).toEqual(saved)
+
+    live = false
+    const failed = await (await startReview(PR_URL, { again: true, pollMs: 10, sleep: h.sleep })).background!(() => {})
+    expect(failed.ok).toBe(false)
+    expect(await h.$.state.reviews?.get()).toEqual([])
+  })
+
+  test('only the newest completed review of a PR is unread', async () => {
+    const h = setupHarness()
+    const seed = (id: string, at: string) =>
+      h.$.files.set(`${OMH_DIR}/reviews/${id}/state.json`, JSON.stringify({
+        id, platform: 'github', repoLabel: 'github.com/acme/app', url: PR_URL, prNumber: 42, headCommit: SHA_HEAD, status: 'done', notify: true,
+        startedAt: at, updatedAt: at, finishedAt: at, terminals: [],
+      }))
+    const [oldId, newId] = ['github-app-054101-42-aaaaaaaaaaaa', 'github-app-054101-42-bbbbbbbbbbbb']
+    seed(oldId, '2026-12-25T00:00:00.000Z')
+    seed(newId, '2026-12-26T00:00:00.000Z')
+    expect(await unreadReviews()).toEqual([{ id: newId, number: 42 }])
+    await markReviewOpened(newId)
+    expect(await unreadReviews()).toEqual([])
+    expect((await listReviews()).text).not.toContain('[new]')
+  })
+
+  test('the red recheck finds no approved plan and no stage 2 text in the folders it can read', async () => {
+    let seen: string[] | null = null
+    const h = setupHarness({
+      extraFiles: [
+        [`${OMH_DIR}/runs/20261201-secret/plan.md`, 'PLAN_TEXT'],
+        [`${OMH_DIR}/runs/20261201-secret/plan.approved`, ''],
+      ],
+      onSend: (_pane, text, $) => {
+        const out = extractOutputPath(text)
+        if (out.endsWith('/stage1.json')) $.files.set(out, JSON.stringify(STAGE1_VALID))
+        else if (out.endsWith('/stage2.json')) $.files.set(out, JSON.stringify({ ...STAGE2_VALID, missingEvidence: ['FROM_PLAN_TEXT'] }))
+        else {
+          seen = [...$.files].filter(([f]) => f.startsWith(`${IN_DIR}/`) || f.startsWith(`${OUT_DIR}/`)).map(([f, c]) => `${f}\n${c}`)
+          $.files.set(out, JSON.stringify(RECHECK_VALID))
+        }
+      },
+    })
+    expect((await (await startReview(PR_URL, { pollMs: 10, sleep: h.sleep })).background!(() => {})).ok).toBe(true)
+    expect(seen).not.toBeNull()
+    expect(seen!.join('\n')).not.toContain('PLAN_TEXT')
+  })
+
+  test('findReview and reviewCommand handle number, #number, id, ambiguous repos, running/failed/interrupted, none, and ../ traversal', async () => {
+    const h = setupHarness({ paneStatus: pane => (pane === 'hc:dead' ? 'gone' : 'idle') })
+    const seed = (id: string, patch: Partial<ReviewState>) => {
+      h.$.files.set(
+        `${OMH_DIR}/reviews/${id}/state.json`,
+        JSON.stringify({
+          id,
+          platform: 'github',
+          repoLabel: 'github.com/acme/app',
+          url: PR_URL,
+          prNumber: 42,
+          headCommit: SHA_HEAD,
+          mergeBase: SHA_MB,
+          targetBranch: 'main',
+          targetBranchInferred: false,
+          worktreePath: `${WT_DIR}/app/${id}`,
+          status: 'done',
+          stage: 'done',
+          startedAt: '2026-12-27T07:00:00.000Z',
+          updatedAt: '2026-12-27T07:00:00.000Z',
+          finishedAt: '2026-12-27T07:01:00.000Z',
+          action: '需要你決定',
+          decisionCount: 2,
+          briefPath: `${OMH_DIR}/reviews/${id}/brief.md`,
+          fullFindingsPath: `${OMH_DIR}/reviews/${id}/findings.md`,
+          terminals: [],
+          ...patch,
+        }),
+      )
+    }
+
+    // Two commits of PR #42 in the same repo -> newest completed wins.
+    const old42 = 'github-app-054101-42-111111111111'
+    const new42 = 'github-app-054101-42-222222222222'
+    seed(old42, { finishedAt: '2026-12-27T07:01:00.000Z', decisionCount: 1 })
+    seed(new42, { finishedAt: '2026-12-27T07:05:00.000Z', decisionCount: 2 })
+
+    const byNum = await findReview('42')
+    expect(byNum.kind).toBe('found')
+    if (byNum.kind === 'found') expect(byNum.state.id).toBe(new42)
+
+    const byHash = await findReview('#42')
+    expect(byHash.kind).toBe('found')
+    if (byHash.kind === 'found') expect(byHash.state.id).toBe(new42)
+
+    const byId = await findReview(old42)
+    expect(byId.kind).toBe('found')
+    if (byId.kind === 'found') expect(byId.state.id).toBe(old42)
+
+    // A number opens the discussion; with `again` it reviews the same PR once more.
+    const cmdFound = await reviewCommand(['#42'])
+    expect(cmdFound.text).toContain('PR #42')
+    expect(cmdFound.text).not.toContain('reviewing')
+    const cmdAgain = await reviewCommand(['42', 'again'])
+    expect(cmdAgain.ok).toBe(true)
+    expect(cmdAgain.text).toContain('reviewing github.com/acme/app #42')
+    expect(cmdAgain.text).toContain('re-run')
+
+    // Ambiguous: two repos share PR #55.
+    const repoA55 = 'github-app-aaaaaa-55-111111111111'
+    const repoB55 = 'github-app-bbbbbb-55-222222222222'
+    seed(repoA55, { prNumber: 55, repoLabel: 'github.com/orgA/app' })
+    seed(repoB55, { prNumber: 55, repoLabel: 'github.com/orgB/app' })
+    const ambig = await findReview('55')
+    expect(ambig.kind).toBe('ambiguous')
+    if (ambig.kind === 'ambiguous') {
+      expect(ambig.matches.map(m => m.id).sort()).toEqual([repoA55, repoB55].sort())
+    }
+    const cmdAmbig = await reviewCommand(['55'])
+    expect(cmdAmbig.ok).toBe(false)
+    expect(cmdAmbig.text).toContain(repoA55)
+    expect(cmdAmbig.text).toContain(repoB55)
+
+    // Not-done: running, failed, interrupted.
+    const freshIso = new Date(h.nowVal.t - 5_000).toISOString()
+    seed('github-app-054101-60-111111111111', { prNumber: 60, status: 'running', updatedAt: freshIso, finishedAt: undefined, terminals: ['hc:live'] })
+    seed('github-app-054101-61-111111111111', { prNumber: 61, status: 'failed', finishedAt: undefined, error: 'boom' })
+    seed('github-app-054101-62-111111111111', { prNumber: 62, status: 'running', updatedAt: freshIso, finishedAt: undefined, terminals: ['hc:dead'] })
+
+    const r60 = await findReview('60')
+    expect(r60.kind).toBe('not-done')
+    if (r60.kind === 'not-done') expect(r60.status).toBe('running')
+
+    const r61 = await findReview('61')
+    expect(r61.kind).toBe('not-done')
+    if (r61.kind === 'not-done') expect(r61.status).toBe('failed')
+
+    const r62 = await findReview('62')
+    expect(r62.kind).toBe('not-done')
+    if (r62.kind === 'not-done') expect(r62.status).toBe('interrupted')
+
+    // None & untrusted traversal inputs.
+    expect((await findReview('999')).kind).toBe('none')
+    expect((await findReview('../config.json')).kind).toBe('none')
+    expect((await findReview('../../etc/passwd')).kind).toBe('none')
+    expect((await findReview('a/b')).kind).toBe('none')
+    expect(await markReviewOpened('../config.json')).toBe(false)
   })
 })

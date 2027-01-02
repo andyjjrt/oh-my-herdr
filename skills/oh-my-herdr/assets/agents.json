@@ -18,14 +18,14 @@
     "\"background\": regexes on the last 3 screen lines that mean \"at its prompt, but its own background commands still run\":",
     "such a worker is not called idle-no-result until \"background_seconds\" (default 600) have passed.",
     "\"review_args\": the read-only launch for /omh review. They replace \"args\" there and come after the profile's own, so they win.",
-    "Extra placeholders: {pr_worktree}, {review_in} (prompts and diff, read) and {review_out} (the only folder a reviewer may write).",
+    "Extra placeholders: {pr_worktree}, {review_in} (prompts and diff, read) and {review_out} (read, and the only folder a reviewer may write).",
     "claude: absolute paths need a double slash, and only Edit(path) rules cover the Write tool. senpi: one --permission flag, last match wins.",
     "None may read or write the main checkout they start in. agy: deny beats allow. An agent without review_args is never used for a review.",
     "\"trust\": \"claude-json\" on claude: before a claude pane worker starts, omh checks ~/.claude.json (read-only) for a trusted",
     "cwd, parent or main checkout and fails fast with how to trust one, instead of waiting out the startup timeout on its trust dialog."
   ],
   "claude":   { "launch": "herdr-kind", "kind": "claude",   "bin": "claude", "reports": ["herdr", "hc"], "trust": "claude-json",
-                "review_args": ["--tools", "Read,Glob,Grep,Write", "--strict-mcp-config", "--disable-slash-commands", "--permission-mode", "dontAsk", "--settings", "{\"permissions\":{\"allow\":[\"Read(/{pr_worktree}/**)\",\"Read(/{review_in}/**)\",\"Edit(/{review_out}/**)\"],\"deny\":[\"Read(/{root}/**)\",\"Edit(/{root}/**)\",\"Edit(/{pr_worktree}/**)\"]}}"] },
+                "review_args": ["--tools", "Read,Glob,Grep,Write", "--strict-mcp-config", "--disable-slash-commands", "--permission-mode", "dontAsk", "--settings", "{\"permissions\":{\"allow\":[\"Read(/{pr_worktree}/**)\",\"Read(/{review_in}/**)\",\"Read(/{review_out}/**)\",\"Edit(/{review_out}/**)\"],\"deny\":[\"Read(/{root}/**)\",\"Edit(/{root}/**)\",\"Edit(/{pr_worktree}/**)\"]}}"] },
   "pi":       { "launch": "herdr-kind", "kind": "pi",       "bin": "pi", "reports": ["herdr", "hc"] },
   "senpi":    { "launch": "command",    "command": ["senpi"], "detect_as": "pi", "bin": "senpi",
                 "reports": ["herdr", "hc"], "min_version": { "hc": "2026.11.21" }, "version_cmd": ["senpi", "--version"],
@@ -36,6 +36,6 @@
   "agy":      { "launch": "herdr-kind", "kind": "agy", "bin": "agy", "reports": ["herdr", "hc"], "version_cmd": ["agy", "--version"],
                 "background": ["· \\d+ task\\(s\\)"],
                 "args": ["--settings", "{\"trustedWorkspaces\":[\"{cwd}\"],\"permissions\":{\"allow\":[\"write_file({omh_dir})\"]}}"],
-                "review_args": ["--mode", "accept-edits", "--settings", "{\"trustedWorkspaces\":[\"{cwd}\"],\"permissions\":{\"allow\":[\"read_file({pr_worktree})\",\"read_file({review_in})\",\"write_file({review_out})\"],\"deny\":[\"command(*)\",\"read_url(*)\",\"execute_url(*)\",\"mcp(*)\",\"read_file({root})\",\"write_file({root})\",\"write_file({pr_worktree})\"]}}"] },
+                "review_args": ["--mode", "accept-edits", "--settings", "{\"trustedWorkspaces\":[\"{cwd}\"],\"permissions\":{\"allow\":[\"read_file({pr_worktree})\",\"read_file({review_in})\",\"read_file({review_out})\",\"write_file({review_out})\"],\"deny\":[\"command(*)\",\"read_url(*)\",\"execute_url(*)\",\"mcp(*)\",\"read_file({root})\",\"write_file({root})\",\"write_file({pr_worktree})\"]}}"] },
   "oc-subagent": { "launch": "subagent", "host": "opencode", "kind": "general", "model": "opencode-go/deepseek-v4.1-flash" }
 }

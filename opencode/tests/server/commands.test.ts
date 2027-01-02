@@ -141,15 +141,32 @@ describe('commands', () => {
     }
   })
 
-  test('when the background review ends, its result resumes the session so the user is told', async () => {
+  test('when the background review ends, it sends a one-line notice with resume: false (never starts a model turn)', async () => {
     const { fake } = await setup({ tools: false })
     try {
       const omh = fake.commands.find(command => command.name === 'omh')!
       await omh.execute({ sessionID: 'ses_rev', prompt: { text: 'review https://github.com/a/b/pull/1' }, delivery: 'queue' })
       const last = () => fake.synthetic.at(-1)!
-      for (let i = 0; i < 100 && !String(last()?.text).includes('/omh review failed'); i++) await new Promise(r => setTimeout(r, 10))
-      expect(last().text).toContain('/omh review failed')
-      expect(last().resume).toBeUndefined()
+      for (let i = 0; i < 100 && !String(last()?.text).includes('PR #1 審查失敗：'); i++) await new Promise(r => setTimeout(r, 10))
+      expect(last().text).toStartWith('PR #1 審查失敗：')
+      expect(last().text).not.toContain('\n')
+      expect(fake.synthetic.every(m => m.resume === false)).toBe(true)
+      expect(fake.prompts).toEqual([])
+    } finally {
+      await fake.close()
+    }
+  })
+
+  test('/omh review <number> opens/reports a saved review with resume: false and never starts a model turn', async () => {
+    const { fake } = await setup({ tools: false })
+    try {
+      const omh = fake.commands.find(command => command.name === 'omh')!
+      await omh.execute({ sessionID: 'ses_rev_num', prompt: { text: 'review 42' }, delivery: 'queue' })
+      const last = fake.synthetic.at(-1)!
+      expect(last.sessionID).toBe('ses_rev_num')
+      expect(last.text).toContain('42')
+      expect(last.resume).toBe(false)
+      expect(fake.prompts).toEqual([])
     } finally {
       await fake.close()
     }

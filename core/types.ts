@@ -82,6 +82,9 @@ export type OmhOverview = {
   draft: boolean
 }
 
+/** A finished PR review the user has not opened yet; the status surfaces show its number. */
+export type OmhUnreadReview = { id: string; number: number }
+
 /** One active run in .omh/status.json's summary. */
 export type OmhRunSummary = {
   id: string

@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+### Added
+
+- **`/omh review` asks only for the decisions that need you.** Each review now returns 0–3
+  decisions that need human judgement — trade-offs the repository and PR description cannot answer;
+  bugs, missing tests, style, linter issues and pre-existing problems stay in the author's
+  homework, never in decisions. The one-page brief leads with `需要你決定`, then a copyable
+  `給作者的功課` message (full text in `homework.md`), then the decision card, data flow and reading
+  map. Recommended actions are `先退回作者`, `需要你決定`, `資訊不足，先補證據` and
+  `沒有需要你決定的事`; finding no decisions is not an approval. The reviewer's own `lean` stays
+  in `findings.json`, never in the brief, and the newest 5 approved plans (60,000 characters at
+  most) are given to stage 2 and the discussion only — sent to the reviewer's
+  model and kept out of author homework by prompt rules, not a hard check. Reviews remain
+  independent of runs; closing the session that started one stops it.
+- **A finished review no longer starts a turn.** omh shows one omh-authored line (a toast and, in
+  herdr with `notifyHuman`, a desktop notification in Claude Code; a `resume: false` message in
+  opencode) and an unread `✉ #42` mark in the status line, panel or opencode TUI until you open
+  the review; no PR text reaches the main agent. `/omh review <number>` (also `#<number>`, a full
+  review id, or `again`) opens a separate read-only discussion in a new tab that walks the
+  decisions one at a time, holds back the reviewer's leaning until you answer, and saves a reply
+  draft in your words to `out-<id>/reply.md` — never posted. `/omh review` lists saved reviews with
+  decision counts and `[new]`; re-pasting an existing PR link points to `/omh review <number>`
+  instead of printing the brief.
+
 ### Fixed
 
 - **Next / previous agent in the Herdr app no longer jumps around omh terminals.** Leads, workers and
@@ -15,9 +38,6 @@
   tabs in the app's layout document; tabs you changed yourself are left alone. `"hc": { "grid": false }`
   turns this off: a tab then takes two workers, side by side. Workers started at the same moment no longer
   overfill a tab.
-- **`/omh review` reports its result.** The brief (or error) was added to the conversation without a
-  turn, so the user saw only a "PR review ready" toast and had to ask. It now starts a turn and the
-  lead replies with the brief, in Claude Code and opencode.
 - **Azure DevOps PR descriptions without a token.** When `AZURE_DEVOPS_EXT_PAT` is not set or is
   refused, omh uses the credential git already has for that host, then an `az login` session, so the
   PR title and description are reviewed instead of skipped. The credential goes only to the link's

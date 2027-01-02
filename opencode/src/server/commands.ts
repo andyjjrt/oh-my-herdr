@@ -6,7 +6,9 @@ import { randomUUID } from 'node:crypto'
 
 import { type Answer, approveRun, check, closeRun, listRuns, parseApproveArgs, planFile, quotaReport, status, teardown } from '../../../core/actions'
 import { cleanRun } from '../../../core/clean'
-import { reviewCommand, reviewTurnText } from '../../../core/review-run'
+import { sanitizeInline } from '../../../core/review'
+import { reviewNotice, type ReviewAnswer } from '../../../core/review-run'
+import { reviewCommand } from '../../../core/review-talk'
 import { kindText, routedSubagents } from '../../../core/config'
 import { config } from '../../../core/runtime'
 import { handedOffText, ulwPrompt } from '../../../core/text'
@@ -73,7 +75,7 @@ export async function omhText(args: string): Promise<string> {
     case 'approve':
       return '/omh approve needs an open session' // deliverOmh handles it: it may open a worktree in the background
     case 'review':
-      return words.length <= 1 ? (await reviewCommand([])).text : '/omh review <link> needs an open session'
+      return words.length <= 1 ? (await reviewCommand([])).text : '/omh review <url|number> needs an open session'
     case 'runs':
       return (await listRuns()).text
     case 'close': {
@@ -90,7 +92,7 @@ export async function omhText(args: string): Promise<string> {
     case 'board':
       return 'the board is drawn by the opencode TUI part; this server command has no pane to open'
     default:
-      return 'usage: /omh status [full] | plan | approve [run] [here] [force] | review [<url> [again]] | runs | close [run] [force] | clean [run] | quota | check | board | teardown'
+      return 'usage: /omh status [full] | plan | approve [run] [here] [force] | review [<url|number> [again]] | runs | close [run] [force] | clean [run] | quota | check | board | teardown'
   }
 }
 
@@ -99,7 +101,7 @@ export async function deliverOmh(ctx: CommandHost, sessionID: string, args: stri
   await ensureLead(sessionID)
   const words = args.trim().split(/\s+/).filter(Boolean)
   const sub = words[0] ?? 'status'
-  const sendNote = (msg: string, description = 'oh-my-herdr /omh approve', turn = false) =>
+  const sendNote = (msg: string, description = 'oh-my-herdr /omh approve') =>
     ctx.session
       .synthetic({
         sessionID,
@@ -108,7 +110,7 @@ export async function deliverOmh(ctx: CommandHost, sessionID: string, args: stri
         id: `msg_omh_omh_${randomUUID()}`,
         description,
         metadata: { source: 'oh-my-herdr', command: 'omh' },
-        ...(turn ? {} : { resume: false }),
+        resume: false,
       })
       .catch(err => console.error(`[oh-my-herdr] /omh approve notify failed: ${(err as Error).message}`))
 
@@ -143,11 +145,26 @@ export async function deliverOmh(ctx: CommandHost, sessionID: string, args: stri
     const answer = await reviewCommand(words.slice(1))
     const text = short(answer.text)
     if (answer.background) {
+      const isReview = answer.kind === 'review'
       const done = answer
-        .background(msg => void sendNote(msg, 'oh-my-herdr /omh review'))
-        .catch((err): Answer => ({ ok: false, text: `review failed: ${(err as Error).message}` }))
+        .background(msg => {
+          const line = sanitizeInline(msg.split('\n')[0] ?? msg, 140)
+          if (line) void sendNote(line, 'oh-my-herdr /omh review')
+          console.log(`[oh-my-herdr] ${msg}`)
+        })
+        .catch((err): ReviewAnswer => ({ ok: false, text: `review failed: ${(err as Error).message}` }))
       await sendNote(text, 'oh-my-herdr /omh review')
-      void done.then(res => sendNote(reviewTurnText(res), 'oh-my-herdr /omh review', true)) // a turn, so the user is told
+      void done.then(res => {
+        if (isReview) {
+          const line = reviewNotice(res)
+          if (!res.ok) console.error(`[oh-my-herdr] ${res.text}`)
+          return sendNote(line, 'oh-my-herdr /omh review') // resume: false — never start a turn
+        }
+        if (!res.ok) console.error(`[oh-my-herdr] ${res.text}`)
+        // A failure may quote the reviewer's screen: only its first line enters the conversation.
+        const note = res.ok ? res.text : sanitizeInline(res.text.split('\n')[0] ?? '', 200)
+        return sendNote(note, 'oh-my-herdr /omh review') // resume: false
+      })
       return text
     }
     await sendNote(text, 'oh-my-herdr /omh review')

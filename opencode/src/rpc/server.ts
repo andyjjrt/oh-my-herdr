@@ -11,12 +11,14 @@ const errText = (err: unknown) => (err instanceof Error ? err.message : String(e
 export async function snapshot(): Promise<Snapshot> {
   const $ = rt.$
   if ($ === null || rt.paths === null) return { ...EMPTY_SNAPSHOT, display: rt.options.display }
-  const [run, workers, quota] = await Promise.all([
+  const reviews = $.state.reviews ? $.state.reviews.get().catch(() => []) : Promise.resolve([])
+  const [run, workers, quota, unread] = await Promise.all([
     $.state.run.get().catch(() => null),
     $.state.workers.get().catch(() => ({})),
     $.state.quota.get().catch(() => ({})),
+    reviews,
   ])
-  return { active: true, display: rt.options.display, run, workers, quota }
+  return { active: true, display: rt.options.display, run, workers, quota, reviews: unread }
 }
 
 export async function plan(): Promise<PlanOutput> {

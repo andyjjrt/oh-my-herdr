@@ -4,14 +4,14 @@
 //   omh.command  { args, sessionID? } -> { ok, sub, text, open? }
 //                the immediate /omh subcommands (status, quota, check, runs, board, plan) answer from
 //                core; a mutating one (approve, close, teardown) goes through T5's server command.
-//   omh.snapshot {} -> { active, display, run, workers, quota }
+//   omh.snapshot {} -> { active, display, run, workers, quota, reviews }
 //                what the status slot, the board and the toasts draw; polled by the TUI.
 //   omh.plan     {} -> { file, markdown }   the plan pane's text, read fresh.
 
 import { Rpc } from '@opencode/plugin'
 
 import type { Display } from '../../../core/host'
-import type { OmhQuota, OmhRunView, OmhWorker } from '../../../core/types'
+import type { OmhQuota, OmhRunView, OmhUnreadReview, OmhWorker } from '../../../core/types'
 
 const anyObject = { type: 'object', additionalProperties: true } as const
 
@@ -46,6 +46,7 @@ export const OmhRpc = Rpc.define({
           run: {},
           workers: anyObject,
           quota: anyObject,
+          reviews: { type: 'array' },
         },
         required: ['active', 'display', 'workers', 'quota'],
         additionalProperties: true,
@@ -69,7 +70,7 @@ export type Immediate = (typeof IMMEDIATE)[number]
 /** Subcommands that change state; they keep going through the server command (T5). */
 export const MUTATING = ['approve', 'review', 'close', 'clean', 'teardown'] as const
 
-export const USAGE = 'usage: /omh status [full] | plan | approve [run] [here] [force] | review [<url> [again]] | runs | close [run] [force] | clean [run] | quota | check | board | teardown'
+export const USAGE = 'usage: /omh status [full] | plan | approve [run] [here] [force] | review [<url|number> [again]] | runs | close [run] [force] | clean [run] | quota | check | board | teardown'
 
 export type CommandInput = { args?: string; sessionID?: string }
 /** `open` names the panel the TUI should toggle (board, plan). */
@@ -82,11 +83,13 @@ export type Snapshot = {
   run: OmhRunView | null
   workers: Record<string, OmhWorker>
   quota: Record<string, OmhQuota>
+  /** Finished PR reviews not opened yet; absent from an older server. */
+  reviews?: OmhUnreadReview[]
 }
 
 export type PlanOutput = { file: string | null; markdown: string | null }
 
-export const EMPTY_SNAPSHOT: Snapshot = { active: false, display: 'statusline', run: null, workers: {}, quota: {} }
+export const EMPTY_SNAPSHOT: Snapshot = { active: false, display: 'statusline', run: null, workers: {}, quota: {}, reviews: [] }
 
 /**
  * What the TUI calls. The real one wraps `context.client.rpc(OmhRpc)`; tests pass a fake transport
